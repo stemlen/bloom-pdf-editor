@@ -11,28 +11,36 @@ import type { Media } from './model';
 export async function mediaFor(item: ImageItem, page: PDFPageInfo, objects: Map<string, PDFObject>): Promise<Media | null> {
   const stream = getResource(page.resources, 'XObject', item.name, objects);
   if (!(stream instanceof PDFStream)) return null;
-  return streamToMedia(stream, objects);
+  return streamToMedia(stream, objects, item);
 }
 
-const cache = new WeakMap<PDFStream, Promise<Media | null>>();
+type Paint = Pick<ImageItem, 'fillColor' | 'fillAlpha'>;
+
+/** Per image, one result for each colour and opacity it is painted with. */
+const cache = new WeakMap<PDFStream, Map<string, Promise<Media | null>>>();
 let nextKey = 1;
 
-function streamToMedia(stream: PDFStream, objects: Map<string, PDFObject>): Promise<Media | null> {
-  let job = cache.get(stream);
+function streamToMedia(stream: PDFStream, objects: Map<string, PDFObject>, paint: Paint): Promise<Media | null> {
+  const stencil = String(stream.dict.get('ImageMask') ?? stream.dict.get('IM') ?? '') !== '';
+  const look = `${stencil ? paint.fillColor?.join() : ''}/${paint.fillAlpha ?? 1}`;
+  let jobs = cache.get(stream);
+  if (!jobs) cache.set(stream, jobs = new Map());
+  let job = jobs.get(look);
   if (!job) {
-    job = convert(stream, objects).catch((err) => {
+    job = convert(stream, objects, paint).catch((err) => {
       console.warn('[docx] Skipped an image:', err);
       return null;
     });
-    cache.set(stream, job);
+    jobs.set(look, job);
   }
   return job;
 }
 
-async function convert(stream: PDFStream, objects: Map<string, PDFObject>): Promise<Media | null> {
+async function convert(stream: PDFStream, objects: Map<string, PDFObject>, paint: Paint): Promise<Media | null> {
   const key = `image${nextKey++}`;
   const filters = stream.getFilters();
-  const masked = stream.dict.has('SMask') || stream.dict.has('Mask') || stream.dict.has('Decode');
+  const alpha = paint.fillAlpha ?? 1;
+  const masked = alpha < 1 || stream.dict.has('SMask') || stream.dict.has('Mask') || stream.dict.has('Decode');
   if (/^DCT/.test(filters[filters.length - 1] ?? '') && !masked) {
     const bytes = stream.getBytes();
     // Word shows CMYK JPEGs from PDFs with inverted colours: decode those.
@@ -40,7 +48,16 @@ async function convert(stream: PDFStream, objects: Map<string, PDFObject>): Prom
   }
   const image = await decodeImage(stream, objects);
   if (!image || image.width <= 0 || image.height <= 0) return null;
-  return { bytes: encodePng(image.data, image.width, image.height), ext: 'png', key };
+  let data = image.data;
+  const tint = image.stencil ? paint.fillColor?.map((c) => Math.round(c * 255)) : undefined;
+  if (tint || alpha < 1) {
+    data = new Uint8ClampedArray(data);
+    for (let i = 0; i < data.length; i += 4) {
+      if (tint) { data[i] = tint[0]; data[i + 1] = tint[1]; data[i + 2] = tint[2]; }
+      data[i + 3] *= alpha;
+    }
+  }
+  return { bytes: encodePng(data, image.width, image.height), ext: 'png', key };
 }
 
 export function encodePng(rgba: Uint8ClampedArray, width: number, height: number): Uint8Array {

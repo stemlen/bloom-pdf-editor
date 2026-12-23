@@ -379,7 +379,7 @@ function pageMargins(models: PageModel[], repeats: Repeats): Margins[] {
     // Leave some slack under the last line, so small differences between
     // readers never push it onto a page of its own.
     const free = H - Math.max(...bottoms, H * 0.3);
-    const bottom = repeats.footer ? Math.max(H - footerTop + 2, Math.min(free - 14, 72)) : clamp(free - 40, 14, 72);
+    const bottom = repeats.footer ? Math.max(H - footerTop + 2, Math.min(free - 14, 72)) : Math.min(clamp(free - 40, 14, 72), Math.max(0, free - 2));
     groups.set(key, { left, right, top, bottom, header, footer: Math.max(0, H - footerEnd) });
   }
   return models.map(m => groups.get(keyOf(m))!);

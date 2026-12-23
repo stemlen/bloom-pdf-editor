@@ -5748,6 +5748,11 @@ export default function EditorPage() {
   const handleSplitCurrentPage = useCallback(async () => {
     if (!doc || !engineRef.current) return;
     await settleEdits();
+    if (isEncryptedDocument(doc) && !(await confirmDialog({
+      title: 'Save this page without a password?',
+      description: 'This PDF is protected, but the page you save on its own will open for anyone.',
+      confirmLabel: 'Save without password',
+    }))) return;
     try {
       setIsSaving(true);
       const exportDoc = await createExportDocWithOverlays(
@@ -5773,7 +5778,7 @@ export default function EditorPage() {
     await settleEdits();
     const ok = await confirmDialog({
       title: 'Split into separate files?',
-      description: `This downloads ${doc.pages.length} PDF files, one for each page.`,
+      description: `This downloads ${doc.pages.length} PDF files, one for each page.${isEncryptedDocument(doc) ? ' This PDF is protected, but the separate files will open for anyone.' : ''}`,
       confirmLabel: `Download ${doc.pages.length} files`,
     });
     if (!ok) return;
@@ -7046,22 +7051,23 @@ export default function EditorPage() {
                 {/* Transform panel, outside the rotated frame so it stays upright (BE-309) */}
                 {isActive && (
                   <div
-                    className="absolute bg-popover text-foreground rounded-lg p-2 shadow-xl border border-border text-xs flex flex-col gap-2 z-30 w-28"
+                    className="absolute bg-popover text-foreground rounded-lg p-2 shadow-xl border border-border text-xs flex flex-col gap-2 z-30 w-32"
                     style={{ left: panelLeft, top: panelTop }}
                     onClick={e => e.stopPropagation()}
                     onPointerDown={e => e.stopPropagation()}
                   >
-                    <div className="text-[9px] text-muted-foreground font-bold uppercase tracking-wider mb-0.5">Transform</div>
+                    <div className="text-[12px] font-semibold">Size and turn</div>
                     <div className="flex items-center justify-between gap-1">
                       <span className="text-muted-foreground w-3 text-center">W</span>
                       <input
                         type="number"
+                        aria-label="Width"
                         value={Math.round(fi.pdfWidth)}
                         onChange={e => {
                           const newW = parseFloat(e.target.value);
                           if (newW > 0) updateFloatingImages(prev => prev.map(p => p.id === fi.id ? { ...p, pdfWidth: newW } : p), 'resize-image');
                         }}
-                        className="w-10 bg-muted rounded px-1 py-0.5 text-right no-spinners outline-none focus:ring-1 focus:ring-primary"
+                        className="w-14 bg-muted rounded px-1.5 py-0.5 text-right no-spinners outline-none focus:ring-1 focus:ring-primary"
                         step="1"
                       />
                       <span className="text-muted-foreground text-[10px]">pt</span>
@@ -7070,12 +7076,13 @@ export default function EditorPage() {
                       <span className="text-muted-foreground w-3 text-center">H</span>
                       <input
                         type="number"
+                        aria-label="Height"
                         value={Math.round(fi.pdfHeight)}
                         onChange={e => {
                           const newH = parseFloat(e.target.value);
                           if (newH > 0) updateFloatingImages(prev => prev.map(p => p.id === fi.id ? { ...p, pdfHeight: newH } : p), 'resize-image');
                         }}
-                        className="w-10 bg-muted rounded px-1 py-0.5 text-right no-spinners outline-none focus:ring-1 focus:ring-primary"
+                        className="w-14 bg-muted rounded px-1.5 py-0.5 text-right no-spinners outline-none focus:ring-1 focus:ring-primary"
                         step="1"
                       />
                       <span className="text-muted-foreground text-[10px]">pt</span>
@@ -7084,12 +7091,13 @@ export default function EditorPage() {
                       <span className="text-muted-foreground w-3 text-center">↻</span>
                       <input
                         type="number"
+                        aria-label="Turn (degrees)"
                         value={Math.round(rot)}
                         onChange={e => {
                           const val = (parseFloat(e.target.value) || 0) % 360;
                           updateFloatingImages(prev => prev.map(p => p.id === fi.id ? { ...p, rotation: (val + 360) % 360 } : p), 'rotate-image');
                         }}
-                        className="w-10 bg-muted rounded px-1 py-0.5 text-right no-spinners outline-none focus:ring-1 focus:ring-primary"
+                        className="w-14 bg-muted rounded px-1.5 py-0.5 text-right no-spinners outline-none focus:ring-1 focus:ring-primary"
                       />
                       <button
                         type="button"

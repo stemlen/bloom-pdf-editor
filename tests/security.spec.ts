@@ -108,6 +108,22 @@ test("edit and download a password-protected PDF: content and protection are kep
   expect(errors.filter((e) => !/password/i.test(e))).toEqual([]);
 });
 
+test("saving one page of a protected PDF says the password is dropped", async ({ page }) => {
+  await unlock(page, fx("encrypted.pdf"), "bloom123");
+  const save = async () => {
+    await page.getByRole("button", { name: "Page options" }).click();
+    await page.getByRole("menuitem", { name: "Save this page as a PDF" }).click();
+  };
+  await save();
+  await expect(page.getByText("Save this page without a password?")).toBeVisible();
+  await page.getByRole("button", { name: "Cancel" }).click();
+  await save();
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Save without password" }).click();
+  const bytes = readFileSync(await (await download).path());
+  expect((await openWithPdfJs(bytes)).text.trim().length).toBeGreaterThan(0);
+});
+
 test("remove the password from an opened PDF", async ({ page }) => {
   // Used to decrypt the already-decrypted objects a second time.
   const original = await openWithPdfJs(readFileSync(fx("encrypted.pdf")), "bloom123");
