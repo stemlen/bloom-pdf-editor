@@ -7,7 +7,7 @@
 
 import { describe, it, expect } from 'vitest';
 import { charCodeToUnicode, type FontData } from '../fonts/font-parser';
-import { shouldUseFlowDraw, shouldPackLine } from '../flow';
+import { shouldUseFlowDraw } from '../flow';
 import type { TextLine } from '../flow/types';
 import type { TextRun, GlyphPosition } from '../content/interpreter';
 import { identityMatrix } from '../render/graphics-state';
@@ -167,10 +167,8 @@ describe('flow-draw: certificate form rows', () => {
   it('does not pack INSTITUTE NAME / FATHER\'S NAME label lines', () => {
     const institute = lineFrom('INSTITUTE NAME: J.S.S. ACADEMY OF TECHNICAL EDUCATION,GAUTAM BUDDH NAGAR');
     expect(shouldUseFlowDraw(institute)).toBe(false);
-    expect(shouldPackLine(institute)).toBe(false);
 
     const father = lineFrom("FATHER'S NAME: DHIRENDRA KUMAR SINGH");
     expect(shouldUseFlowDraw(father)).toBe(false);
-    expect(shouldPackLine(father)).toBe(false);
   });
 });

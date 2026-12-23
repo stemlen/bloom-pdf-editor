@@ -254,7 +254,13 @@ export interface PathItem {
   fillColor: [number, number, number] | null;
   strokeAlpha: number;
   fillAlpha: number;
+  /** In page units, like the path. */
   lineWidth: number;
+  lineCap?: number;
+  lineJoin?: number;
+  miterLimit?: number;
+  dash?: number[];
+  dashPhase?: number;
   paintType: 'stroke' | 'fill' | 'both' | 'none';
   x: number;
   y: number;
@@ -1042,6 +1048,9 @@ export function interpretPage(
     if (currentPath.length === 0) return;
 
     const bounds = computePathBounds(currentPath);
+    // Widths are written in the drawing's own units; the path is already in the page's.
+    const { a, b, c, d } = gs.ctm;
+    const scale = Math.sqrt(Math.abs(a * d - b * c));
     displayList.push({
       type: 'path',
       segments: [...currentPath],
@@ -1049,7 +1058,11 @@ export function interpretPage(
       fillColor: paintType === 'stroke' ? null : [...gs.fillColor] as [number, number, number],
       strokeAlpha: gs.strokeAlpha,
       fillAlpha: gs.fillAlpha,
-      lineWidth: gs.lineWidth,
+      lineWidth: gs.lineWidth * scale,
+      lineCap: gs.lineCap,
+      lineJoin: gs.lineJoin,
+      miterLimit: gs.miterLimit,
+      ...(gs.dashPattern.length ? { dash: gs.dashPattern.map((v) => v * scale), dashPhase: gs.dashPhase * scale } : {}),
       paintType,
       blendMode: gs.blendMode,
       softMask: gs.softMask,
@@ -1411,8 +1424,8 @@ function showTextString(
     if (glyphWidth1000 === undefined && isComposite) {
       glyphWidth1000 = font?.widths.get(charCode);
     }
-    if (glyphWidth1000 === undefined && unicode && font?.widths) {
-      // If widths were populated from TTF cmap, they are keyed by Unicode, not charCode/CID
+    // Composite fonts list widths by glyph number: a character code would find another glyph's.
+    if (glyphWidth1000 === undefined && !isComposite && unicode && font?.widths) {
       const unicodeCodePoint = unicode.charCodeAt(0);
       glyphWidth1000 = font.widths.get(unicodeCodePoint);
     }

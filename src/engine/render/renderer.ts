@@ -20,8 +20,7 @@
 
 import { parsePDF, getPageContentBytes, resolveRef, getResource } from '../parser/parser';
 import { interpretPage, type DisplayItem, type TextRun, type PathItem, type ImageItem, type FormItem, type ShadingItem, type GlyphPosition, type ClipPathNode } from '../content/interpreter';
-import { buildDocumentFlow, buildFlowDrawIndex, type DocumentFlow, type TextLine } from '../flow';
-import type { FlowGlyphDraw } from '../flow/flow-draw';
+import { buildDocumentFlow, type DocumentFlow, type TextLine } from '../flow';
 import { loadPageFonts, type FontData } from '../fonts/font-parser';
 import { isTrueTypeFontData } from '../fonts/truetype-parser';
 import { getCSSFontFamily, getStandardFont } from '../fonts/standard14';
@@ -168,8 +167,6 @@ export async function renderPageToCanvas(
     await prepareType3Images(fonts, objects);
   }
 
-  const flowDraw = buildFlowDrawIndex(documentFlow.lines, fonts);
-  const drawnJustifiedRuns = new Set<TextRun>();
   const softMaskMap = await buildSoftMaskMap(interpreted.displayList, page, objects, options);
 
   // Render display list
@@ -182,7 +179,7 @@ export async function renderPageToCanvas(
         break;
       case 'text':
         if (renderText && !item.invisible) {
-          drawTextRunWithFlow(ctx, item, fonts, flowDraw, drawnJustifiedRuns, softMaskMap);
+          drawTextRun(ctx, item, fonts, softMaskMap);
         }
         break;
       case 'image':
@@ -578,7 +575,16 @@ function drawPath(
     if (item.paintType === 'stroke' || item.paintType === 'both') {
       if (item.strokeColor) {
         ctx.strokeStyle = rgbToCSSColor(item.strokeColor, item.strokeAlpha);
-        ctx.lineWidth = item.lineWidth;
+        // Hairlines stay visible: never thinner than most of a screen pixel.
+        const { a, b, c, d } = ctx.getTransform();
+        ctx.lineWidth = Math.max(item.lineWidth, 0.7 / (Math.sqrt(Math.abs(a * d - b * c)) || 1));
+        ctx.lineCap = (['butt', 'round', 'square'] as const)[item.lineCap ?? 0] ?? 'butt';
+        ctx.lineJoin = (['miter', 'round', 'bevel'] as const)[item.lineJoin ?? 0] ?? 'miter';
+        ctx.miterLimit = item.miterLimit || 10;
+        if (item.dash?.some((v) => v > 0)) {
+          ctx.setLineDash(item.dash);
+          ctx.lineDashOffset = item.dashPhase ?? 0;
+        }
         ctx.stroke();
       }
     }
@@ -610,229 +616,6 @@ function cssFontFamilyName(baseFont: string): string {
 function isDingbatOrSymbolFamily(baseFont: string): boolean {
   const lower = (stripFontSubsetPrefix(baseFont) || baseFont).toLowerCase();
   return lower.includes('zapf') || lower.includes('dingbat') || lower === 'symbol' || lower.endsWith('symbol');
-}
-
-type FlowDrawIndex = ReturnType<typeof buildFlowDrawIndex>;
-
-function drawTextRunWithFlow(
-  ctx: CanvasRenderingContext2D,
-  run: TextRun,
-  fonts: Map<string, FontData>,
-  flowDraw: FlowDrawIndex,
-  drawnJustifiedRuns: Set<TextRun>,
-  maskMap: Map<PDFDict, HTMLCanvasElement> = new Map(),
-): void {
-  if (drawnJustifiedRuns.has(run)) return;
-
-  const line = flowDraw.runToLine.get(run);
-  if (line && flowDraw.justifiedLines.has(line)) {
-    drawJustifiedTextLine(ctx, line, flowDraw, fonts, drawnJustifiedRuns, maskMap);
-    return;
-  }
-
-  drawTextRun(ctx, run, fonts, maskMap);
-}
-
-function drawJustifiedTextLine(
-  ctx: CanvasRenderingContext2D,
-  line: TextLine,
-  flowDraw: FlowDrawIndex,
-  fonts: Map<string, FontData>,
-  drawnJustifiedRuns: Set<TextRun>,
-  maskMap: Map<PDFDict, HTMLCanvasElement> = new Map(),
-): void {
-  const drawMap = flowDraw.drawMaps.get(line);
-  if (!drawMap) {
-    for (let r = 0; r < line.runs.length; r++) {
-      drawTextRun(ctx, line.runs[r], fonts, maskMap);
-      drawnJustifiedRuns.add(line.runs[r]);
-    }
-    return;
-  }
-
-  for (let r = 0; r < line.runs.length; r++) {
-    const run = line.runs[r];
-    const positions = drawMap.get(run);
-    if (positions && positions.length > 0) {
-      drawTextRunAtPositions(ctx, run, fonts, positions, maskMap);
-    } else {
-      drawTextRun(ctx, run, fonts, maskMap);
-    }
-    drawnJustifiedRuns.add(run);
-  }
-}
-
-function drawTextRunAtPositions(
-  ctx: CanvasRenderingContext2D,
-  run: TextRun,
-  fonts: Map<string, FontData>,
-  positions: FlowGlyphDraw[],
-  maskMap: Map<PDFDict, HTMLCanvasElement> = new Map(),
-): void {
-  if (positions.length === 0) return;
-
-  const bounds = { x: run.x, y: run.y, width: run.width, height: run.height };
-  drawWithSoftMask(ctx, run.softMask, maskMap, bounds, () => {
-    ctx.save();
-    ctx.globalCompositeOperation = toCanvasBlendMode(run.blendMode);
-    applyClipPaths(ctx, run.clipPaths, bounds);
-
-    const fontData = fonts.get(run.fontName);
-    const fillColor = rgbToCSSColor(run.fillColor, run.fillAlpha);
-    const { family, weight, style } = getCanvasFontProperties(run.fontName, fontData);
-    ctx.fillStyle = fillColor;
-
-    if (usesGlyphOutlines(fontData)) {
-      // Exact embedded glyphs at their own PDF positions — no substitute-font
-      // width mismatch for flow positions to compensate.
-      drawOutlineRun(ctx, run, fontData, family, weight, style, fillColor);
-    } else if (fontData?.charProcs) {
-      // Type3 — must draw glyph-by-glyph
-      for (let i = 0; i < positions.length; i++) {
-        const glyph = positions[i].glyph;
-        if (glyph.unicode === ' ' || glyph.unicode === '\u00A0') continue;
-        const charName = type3CharName(fontData, glyph.charCode ?? glyph.unicode.charCodeAt(0));
-        if (charName) {
-          drawType3Glyph(
-            ctx, fontData, charName, positions[i].x, positions[i].f, run.fontSize
-          );
-        } else {
-          drawGlyph(ctx, glyph, run, family, weight, style, fillColor, positions[i].x, positions[i].f);
-        }
-      }
-    } else {
-      // Group glyphs into chunks; split on whitespace OR large/negative TJ gaps.
-      type Chunk = { start: number; end: number; text: string };
-      const chunks: Chunk[] = [];
-      let ci = 0;
-      const gapFrac = CHUNK_GAP_FRAC;
-
-      while (ci < positions.length) {
-        if (positions[ci].glyph.unicode === ' ' || positions[ci].glyph.unicode === '\u00A0') {
-          ci++;
-          continue;
-        }
-        const start = ci;
-        let text = positions[ci].glyph.unicode;
-        ci++;
-        while (
-          ci < positions.length &&
-          positions[ci].glyph.unicode !== ' ' &&
-          positions[ci].glyph.unicode !== '\u00A0'
-        ) {
-          const prev = positions[ci - 1];
-          const cur = positions[ci];
-          const gap = cur.x - (prev.x + prev.glyph.width);
-          const fs = cur.glyph.fontSize || run.fontSize || 12;
-          const isIndic =
-            hasIndicText(cur.glyph.unicode) ||
-            hasIndicText(prev.glyph.unicode) ||
-            isIndicCombiningChar(cur.glyph.unicode) ||
-            isIndicCombiningChar(prev.glyph.unicode);
-
-          if (isIndic) {
-            // Never split inside an Indic word across intra-word kerning/vowel gaps
-            if (gap > fs * 1.5) break;
-          } else {
-            if (gap > fs * gapFrac || gap < -fs * 0.02) break;
-          }
-          text += cur.glyph.unicode;
-          ci++;
-        }
-        if (text.length > 0) {
-          chunks.push({ start, end: ci, text });
-        }
-      }
-
-      const nextDrawable = (from: number): number => {
-        for (let i = from; i < positions.length; i++) {
-          const u = positions[i].glyph.unicode;
-          if (u !== ' ' && u !== '\u00A0') return i;
-        }
-        return -1;
-      };
-
-      for (const chunk of chunks) {
-        const firstPos = positions[chunk.start];
-        const { tRm } = firstPos.glyph;
-        const effFontSize = Math.sqrt(tRm.c * tRm.c + tRm.d * tRm.d);
-        if (effFontSize < 0.1) continue;
-
-        let originX = firstPos.x;
-        const isIndic = hasIndicText(chunk.text);
-        if (isIndic) {
-          let minX = Infinity;
-          for (let i = chunk.start; i < chunk.end; i++) {
-            if (positions[i].x < minX) minX = positions[i].x;
-          }
-          if (minX < Infinity) originX = minX;
-        }
-
-        let pdfSpan = chunkPdfSpan(
-          i => positions[i].x,
-          i => positions[i].glyph.width,
-          i => positions[i].glyph.fontSize || run.fontSize || 12,
-          chunk.start,
-          chunk.end,
-          positions.length,
-          nextDrawable,
-        );
-
-        if (isIndic && originX < firstPos.x) {
-          pdfSpan += (firstPos.x - originX);
-        }
-
-        ctx.save();
-        ctx.transform(
-          tRm.a / effFontSize, tRm.b / effFontSize,
-          tRm.c / effFontSize, tRm.d / effFontSize,
-          originX, firstPos.f,
-        );
-        ctx.scale(1, -1);
-
-        if (isBulletOnlyText(chunk.text)) {
-          fillBulletDot(ctx, effFontSize, pdfSpan, fillColor);
-          ctx.restore();
-          continue;
-        }
-
-        ctx.font = `${style} ${weight} ${effFontSize}px ${family}`;
-
-        const drawText = normalizeIndicText(chunk.text);
-        if (pdfSpan > 0.5 && drawText.length > 0) {
-          const browserWidth = ctx.measureText(drawText).width;
-          if (browserWidth > 0.1) {
-            const hScale = Math.abs(tRm.a) / effFontSize;
-            const expectedWidth = pdfSpan / (hScale || 1);
-            let ratio = expectedWidth / browserWidth;
-            // Clamp extreme ratios from missing FontFace / bad widths.
-            ratio = Math.max(0.4, Math.min(2.5, ratio));
-            if (Math.abs(ratio - 1) > 0.005) {
-              ctx.scale(ratio, 1);
-            }
-          }
-        }
-
-        ctx.fillText(drawText, 0, 0);
-
-        if (run.isUnderline) {
-          const underlineY = effFontSize * 0.15;
-          const underlineThickness = Math.max(1, effFontSize * 0.05);
-          const charWidth = ctx.measureText(chunk.text).width;
-          ctx.beginPath();
-          ctx.moveTo(0, underlineY);
-          ctx.lineTo(charWidth, underlineY);
-          ctx.lineWidth = underlineThickness;
-          ctx.strokeStyle = fillColor;
-          ctx.stroke();
-        }
-
-        ctx.restore();
-      }
-    }
-
-    ctx.restore();
-  });
 }
 
 import { drawType3Glyph, prepareType3Images, type3CharName } from './type3';

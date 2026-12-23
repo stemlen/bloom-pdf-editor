@@ -3,14 +3,12 @@
 import {
   interpretPage, type ClipPathNode, type GlyphPosition, type ImageItem, type PathItem, type ShadingItem, type TextRun,
 } from '../../content/interpreter';
-import { parseContentStream, type CSInstruction } from '../../content/operator-lexer';
 import { listPageLinks } from '../../editor/link';
-import { compileInstructions } from '../../editor/text-editor';
 import { buildDocumentFlow } from '../../flow';
 import { visualFontSize } from '../../flow/metrics';
 import { loadPageFonts, type FontData } from '../../fonts/font-parser';
 import { getPageContentBytes, getResource, resolveRef } from '../../parser/parser';
-import { PDFDict, PDFName, PDFNumber, PDFStream, type PDFDocumentData, type PDFPageInfo, type PDFRef } from '../../types';
+import { PDFDict, PDFStream, type PDFDocumentData, type PDFPageInfo, type PDFRef } from '../../types';
 import { loadMetrics, wordCharWidth, wordFontFor, type WordFont } from './fonts';
 import { gradientShape } from './gradient';
 import { mediaFor } from './media';
@@ -134,7 +132,7 @@ interface Layer { matrix: M; text: TextRun[]; fonts: Map<string, FontData>; item
 
 /** The page's content and that of every form placed on it (logos, stamps, embedded pages), in drawing order. */
 function readLayers(bytes: Uint8Array, page: PDFPageInfo, doc: PDFDocumentData, matrix: M, outer: Outer[], depth = 0): Layer[] {
-  const { displayList, textRuns } = interpretPage(scaleStrokes(bytes, page, doc.objects), page, doc.objects);
+  const { displayList, textRuns } = interpretPage(bytes, page, doc.objects);
   const layer = (text: TextRun[]): Layer => ({ matrix, text, fonts: text.length ? loadPageFonts(page.resources, doc.objects) : new Map(), items: [] });
   const out = [layer(textRuns)];
   for (const item of displayList) {
@@ -153,34 +151,6 @@ function readLayers(bytes: Uint8Array, page: PDFPageInfo, doc: PDFDocumentData, 
       [...outer, { clips: item.clipPaths, matrix }, ...boxClip(form.dict, inner)], depth + 1));
   }
   return out;
-}
-
-/** The interpreter reports line widths as written; restate them in the size they are drawn at. */
-function scaleStrokes(bytes: Uint8Array, page: PDFPageInfo, objects: PDFDocumentData['objects']): Uint8Array {
-  const instructions = parseContentStream(bytes);
-  if (!instructions.some(i => i.operator === 'cm')) return bytes;
-  const out: CSInstruction[] = [];
-  const stack: Array<[number, number, number]> = [];
-  let scale = 1;
-  let width = 1;
-  let written = 1;
-  for (const ins of instructions) {
-    const n = ins.operands.map(o => (o instanceof PDFNumber ? o.value : 0));
-    if (ins.operator === 'q') stack.push([scale, width, written]);
-    else if (ins.operator === 'Q') [scale, width, written] = stack.pop() ?? [scale, width, written];
-    else if (ins.operator === 'cm' && n.length === 6) scale *= Math.sqrt(Math.abs(n[0] * n[3] - n[1] * n[2]));
-    else if (ins.operator === 'w' && n.length === 1) { width = n[0]; written = n[0]; }
-    else if (ins.operator === 'gs' && ins.operands[0] instanceof PDFName) {
-      const state = getResource(page.resources, 'ExtGState', ins.operands[0].name, objects);
-      const set = state instanceof PDFDict ? state.getNumber('LW') : undefined;
-      if (set !== undefined) { width = set; written = set; }
-    } else if (/^(S|s|B|B\*|b|b\*)$/.test(ins.operator) && Math.abs(width * scale - written) > 1e-3) {
-      written = width * scale;
-      out.push({ operator: 'w', operands: [new PDFNumber(written)], offset: ins.offset });
-    }
-    out.push(ins);
-  }
-  return compileInstructions(out);
 }
 
 /** A form shows nothing outside its box. */
