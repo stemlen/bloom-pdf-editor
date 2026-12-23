@@ -31,6 +31,9 @@ import {
   extractImageItemDataUrl,
 } from './utils';
 import { PDFRef, getPageContentBytes, interpretPage, findTextMatches, textMatchBounds, buildDisplayListIndex, hitTestDisplayList, isSelectableDisplayItem, EditorHistory, captureHistoryEntry, restoreAnnotSnapshot, parseOverlaySnapshot, deleteObject, visualFontSize, resolveRunStyleFlags, transformObject, applyObjectTransform, distributeTextChangeToSegments, segmentAtIndex, createVisualSignature, hitTestSignature, moveSignature, resizeSignature, rotateSignature, setSignatureOpacity, setSignatureLocked, deleteSignature, updateSignature, getSignatureLibrary, DEFAULT_SIGNATURE_SIZE, detectSignatureFieldsOnPage, hitTestSignatureField, createSignatureFieldAtPoint, applySignatureFieldAppearanceAsync, getCertificateManager, signDocumentCryptographic, validateDocumentSignatures, enableLongTermValidation, getLtvStatus, listManagedSignatures, buildRevisionViewer, lockSignaturesAfterSigning, pushRecentSignatureId, orderLibraryByRecent, SIGNATURE_SHORTCUTS } from '@/engine';
+import { listRedactionMarks } from '@/engine/editor/redaction';
+import { restoreHistoryResources } from '@/engine/editing/editor-history';
+import { uprightPage } from '@/engine/writer/upright-page';
 import type { QuadTree, SelectableItem, EditableObject } from '@/engine';
 import { DEFAULT_TEXT_BOX_STYLE, insertTextBox, layoutTextBox, loadTextBoxFonts, resolveTextBoxStyle, unsupportedTextBoxChars, textBoxCssFamily, unsupportedStandardFontChars, type TextBoxAlign, type TextBoxList, type TextBoxStyle } from '@/engine/editor/text-box';
 
@@ -372,8 +375,6 @@ export default function EditorPage() {
   const thumbnailSourcesRef = useRef<PDFObject[][]>([]);
 
   const [activeTool, setActiveTool] = useState<EditorTool>('text');
-  /** Redaction marks placed on the current page and not applied yet. */
-  const [redactionMarkCount, setRedactionMarkCount] = useState(0);
   const isMobile = useIsMobile();
   const [panelChoice, setIsPanelOpen] = useState<boolean | null>(null);
   /** Options start open beside the page, and closed on phones where they would cover it. */
@@ -701,6 +702,12 @@ export default function EditorPage() {
     syncTxState();
   }, [doc, currentPage, syncTxState]);
 
+  /** Writes a page's /Rotate turn into the page (it looks the same) and into its undo snapshots. */
+  const makeUpright = useCallback(async (target: PDFDocumentData, pageIndex: number) => {
+    const alignSnapshot = await uprightPage(target, pageIndex);
+    if (alignSnapshot) historyRef.current.entries().forEach(alignSnapshot);
+  }, []);
+
   /**
    * History entries are per-page snapshots. Before changing a page other than
    * the one the latest entry describes, record that page's current state so
@@ -799,6 +806,7 @@ export default function EditorPage() {
     const page = doc.pages[entry.pageIndex];
     if (!page) return;
     await engine.updatePageContent(page.contentRefs, entry.contentBytes, doc.objects);
+    restoreHistoryResources(doc, entry);
     restoreAnnotSnapshot(page.dict, doc.objects, entry.annotSnapshot);
     setDrawnPaths(parseOverlaySnapshot<DrawnPath[]>(entry.overlays.drawnPathsJson));
     setFloatingTexts(parseOverlaySnapshot<FloatingText[]>(entry.overlays.floatingTextsJson));
@@ -811,6 +819,12 @@ export default function EditorPage() {
     syncTxState();
     setRenderKey((k) => k + 1);
   }, [doc, currentPage, syncTxState]);
+
+  /** Areas marked for redaction and not removed yet, on every page. */
+  const redactionMarks = useMemo(() => {
+    void renderKey;
+    return doc ? listRedactionMarks(doc) : [];
+  }, [doc, renderKey]);
 
   const bumpRender = useCallback(() => {
     setIsDirty(true);
@@ -1380,7 +1394,6 @@ export default function EditorPage() {
     setEditText('');
     setSelectedDisplayItem(null);
     setDisplayItems([]);
-    setRedactionMarkCount(0);
     /* eslint-enable react-hooks/set-state-in-effect */
     spatialIndexRef.current = null;
   }, [doc, currentPage, setEditingLine]);
@@ -1417,6 +1430,9 @@ export default function EditorPage() {
       setIsRendering(true);
       try {
         const engine = engineRef.current!;
+        // A turned page (/Rotate) is made upright first, so clicks find its text.
+        await makeUpright(doc!, currentPage);
+        if (cancelled) return;
         const result = await engine.renderPage(doc!, currentPage, { scale });
         if (cancelled) return;
         setRenderResult(result);
@@ -1580,7 +1596,7 @@ export default function EditorPage() {
     render();
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [doc, currentPage, scale, renderKey]);
+  }, [doc, currentPage, scale, renderKey, makeUpright]);
 
   // ── Draw overlay (caret, freehand paths) — NO boxes or highlights ──
   const drawOverlay = useCallback(() => {
@@ -2789,6 +2805,7 @@ export default function EditorPage() {
       const changes: { pageIndex: number; bytes: Uint8Array }[] = [];
       const missing: number[] = [];
       for (let p = 0; p < doc.pages.length; p++) {
+        await makeUpright(doc, p);
         const page = doc.pages[p];
         const bytes = engine.getPageContentBytes(page, doc.objects);
         const result = engine.findAndReplace(bytes, page, doc.objects, findText.trim(), replaceText, caseSensitive);
@@ -2821,7 +2838,7 @@ export default function EditorPage() {
     } finally {
       setSearchBusy(false);
     }
-  }, [doc, findText, replaceText, caseSensitive, pushEditorHistory]);
+  }, [doc, findText, replaceText, caseSensitive, pushEditorHistory, makeUpright]);
 
   const handleRecognizeText = useCallback(async () => {
     if (!doc || !engineRef.current) return;
@@ -3094,6 +3111,18 @@ export default function EditorPage() {
     setActiveFloatingTextId(newBox.id);
   }, [renderResult, updateFloatingTexts]);
 
+  const markForRedaction = useCallback((b: { x: number; y: number; width: number; height: number }) => {
+    if (!doc || !engineRef.current) return;
+    ensureHistoryBaseline(currentPage);
+    engineRef.current.markRedaction(doc, currentPage, [
+      b.x, b.y + b.height, b.x + b.width, b.y + b.height,
+      b.x, b.y, b.x + b.width, b.y,
+    ]);
+    pushEditorHistory('redact-mark');
+    setIsDirty(true);
+    setRenderKey(k => k + 1);
+  }, [doc, currentPage, ensureHistoryBaseline, pushEditorHistory, setIsDirty]);
+
   const handleCanvasClick = useCallback((e: React.MouseEvent) => {
     if (!renderResult || !doc) return;
     const wrapper = canvasContainerRef.current;
@@ -3261,23 +3290,23 @@ export default function EditorPage() {
         setSelectedSignatureId(null);
       }
     } else if (activeTool === 'redact') {
-      const hit = hitTestTextLine(pdfX, pdfY, renderResult.textLines);
-      if (hit && engineRef.current) {
-        const b = getLineBounds(hit);
-        try {
-          ensureHistoryBaseline(currentPage);
-          engineRef.current.markRedaction(doc, currentPage, [
-            b.x, b.y + b.height, b.x + b.width, b.y + b.height,
-            b.x, b.y, b.x + b.width, b.y,
-          ]);
-          pushEditorHistory('redact-mark');
-          setRedactionMarkCount(n => n + 1);
-          setIsDirty(true);
-          setRenderKey(k => k + 1);
-        } catch (err) {
-          console.warn('[Editor] Mark redaction failed:', err);
-        }
+      // The click that ends a drag: the box is already marked.
+      if (drawDraggedRef.current) {
+        drawDraggedRef.current = false;
+        return;
       }
+      const mark = redactionMarks.find(({ pageIndex, rect }) => pageIndex === currentPage
+        && pdfX >= rect.x && pdfX <= rect.x + rect.width && pdfY >= rect.y && pdfY <= rect.y + rect.height);
+      if (mark) {
+        ensureHistoryBaseline(currentPage);
+        engineRef.current?.removeAnnotationFromPage(doc.pages[currentPage].dict, mark.ref, doc.objects);
+        pushEditorHistory('redact-unmark');
+        setIsDirty(true);
+        setRenderKey(k => k + 1);
+        return;
+      }
+      const hit = hitTestTextLine(pdfX, pdfY, renderResult.textLines);
+      if (hit) markForRedaction(getLineBounds(hit));
     } else if (activeTool === 'addtext') {
       if (blurTimeoutRef.current) {
         clearTimeout(blurTimeoutRef.current);
@@ -4066,7 +4095,7 @@ export default function EditorPage() {
   }, []);
 
   const handleDrawStart = useCallback((e: React.MouseEvent) => {
-    if (activeTool !== 'draw' && activeTool !== 'highlight' && activeTool !== 'erase') return;
+    if (activeTool !== 'draw' && activeTool !== 'highlight' && activeTool !== 'erase' && activeTool !== 'redact') return;
     const overlay = overlayRef.current;
     if (!overlay) return;
 
@@ -4086,7 +4115,7 @@ export default function EditorPage() {
         setIsDirty(true);
         setRenderKey(k => k + 1);
       }
-    } else if (activeTool === 'draw' && drawMode !== 'freehand') {
+    } else if (activeTool === 'redact' || (activeTool === 'draw' && drawMode !== 'freehand')) {
       lastErasePosRef.current = null;
       shapeStartRef.current = { x, y };
       shapeEndRef.current = { x, y };
@@ -4120,7 +4149,7 @@ export default function EditorPage() {
     }
 
     // Shape drag preview
-    if (activeTool === 'draw' && drawMode !== 'freehand' && shapeStartRef.current) {
+    if ((activeTool === 'redact' || (activeTool === 'draw' && drawMode !== 'freehand')) && shapeStartRef.current) {
       if (Math.hypot(x - shapeStartRef.current.x, y - shapeStartRef.current.y) > 5) {
         drawDraggedRef.current = true;
       }
@@ -4131,7 +4160,13 @@ export default function EditorPage() {
         const dpr = window.devicePixelRatio || 1;
         ctx.save();
         ctx.scale(dpr, dpr);
-        strokeShapePreview(ctx, drawMode, shapeStartRef.current, { x, y }, drawColor, drawSize);
+        if (activeTool === 'redact') {
+          const from = shapeStartRef.current;
+          ctx.fillStyle = 'rgba(0, 0, 0, 0.35)';
+          ctx.fillRect(Math.min(from.x, x), Math.min(from.y, y), Math.abs(x - from.x), Math.abs(y - from.y));
+        } else {
+          strokeShapePreview(ctx, drawMode, shapeStartRef.current, { x, y }, drawColor, drawSize);
+        }
         ctx.restore();
       }
       return;
@@ -4196,6 +4231,21 @@ export default function EditorPage() {
       return;
     }
 
+    if (activeTool === 'redact') {
+      const page = doc?.pages[currentPage];
+      if (drawDraggedRef.current && shapeStartRef.current && shapeEndRef.current && page && renderResult) {
+        const [p, q] = [shapeStartRef.current, shapeEndRef.current].map(({ x, y }) =>
+          canvasToPdf(x, y, scale, renderResult.pageWidth, renderResult.pageHeight, page.mediaBox.x, page.mediaBox.y, page.rotate));
+        markForRedaction({
+          x: Math.min(p.pdfX, q.pdfX), y: Math.min(p.pdfY, q.pdfY),
+          width: Math.abs(p.pdfX - q.pdfX), height: Math.abs(p.pdfY - q.pdfY),
+        });
+      }
+      shapeStartRef.current = null;
+      shapeEndRef.current = null;
+      return;
+    }
+
     // Shape placement
     if (activeTool === 'draw' && drawMode !== 'freehand' && shapeStartRef.current && shapeEndRef.current) {
       if (drawDraggedRef.current) {
@@ -4249,7 +4299,7 @@ export default function EditorPage() {
     }
     currentDrawPath.current = [];
     drawDraggedRef.current = false;
-  }, [isDrawing, activeTool, drawMode, drawColor, drawSize, highlightColor, highlightSize, pushEditorHistory]);
+  }, [isDrawing, activeTool, drawMode, drawColor, drawSize, highlightColor, highlightSize, pushEditorHistory, markForRedaction, doc, currentPage, renderResult, scale]);
 
   const openLinkHover = useCallback((link: import('@/engine').PageLinkInfo) => {
     if (linkHoverTimerRef.current) {
@@ -4366,29 +4416,35 @@ export default function EditorPage() {
     setIsPanelOpen(!isMobile || !['select', 'text', 'addtext'].includes(tool));
   }, [scanPageLinks, isMobile]);
 
-  const handleApplyRedactions = useCallback(async () => {
-    if (!doc || !engineRef.current) return;
+  const handleApplyRedactions = useCallback(async (): Promise<boolean> => {
+    if (!doc || !engineRef.current) return false;
     const okRedact = await confirmDialog({
-      title: 'Apply redactions?',
-      description: 'The marked content on this page will be permanently removed. This can\'t be undone once you download the PDF.',
-      confirmLabel: 'Apply redactions',
+      title: 'Remove what you marked?',
+      description: 'The marked text and pictures are taken out of the PDF, not just covered. This can\'t be undone once you download it.',
+      confirmLabel: 'Remove for good',
       destructive: true,
     });
-    if (!okRedact) return;
+    if (!okRedact) return false;
     try {
       setIsSaving(true);
-      ensureHistoryBaseline(currentPage);
-      await engineRef.current.applyRedactions(doc, currentPage);
-      pushEditorHistory('apply-redactions');
-      setRedactionMarkCount(0);
+      const pages = [...new Set(redactionMarks.map((m) => m.pageIndex))];
+      for (const p of pages) if (!historyRef.current.hasPage(p)) pushEditorHistory('baseline', undefined, p);
+      const batchId = `redact-${Date.now()}`;
+      for (const p of pages) {
+        await engineRef.current.applyRedactions(doc, p);
+        pushEditorHistory('apply-redactions', undefined, p, batchId);
+      }
       setIsDirty(true);
       setRenderKey(k => k + 1);
+      setThumbnailKey(k => k + 1);
+      return true;
     } catch (err) {
-      setError(actionErrorMessage('Couldn\'t apply redactions', err));
+      setError(actionErrorMessage('Couldn\'t remove the marked content', err));
+      return false;
     } finally {
       setIsSaving(false);
     }
-  }, [doc, currentPage, ensureHistoryBaseline, pushEditorHistory, setIsDirty]);
+  }, [doc, redactionMarks, pushEditorHistory, setIsDirty]);
 
   const saveLinkFromPopover = useCallback(async (andClose = true) => {
     if (!doc || !engineRef.current || !selectedLink) {
@@ -5130,7 +5186,7 @@ export default function EditorPage() {
     setWatermarkImageAlpha(null);
   }, []);
 
-  const handleApplyWatermark = useCallback(() => {
+  const handleApplyWatermark = useCallback(async () => {
     if (!doc || !engineRef.current) return;
     try {
       let wm: Watermark;
@@ -5252,31 +5308,27 @@ export default function EditorPage() {
         };
       }
 
-      const results = engineRef.current.applyWatermarks(doc, [wm], () => engineRef.current!.getNextObjNum(doc));
-
-      const updatePromises: Promise<unknown>[] = [];
-      results.forEach((newBytes, pageIdx) => {
-        const page = doc.pages[pageIdx];
-        updatePromises.push(
-          engineRef.current!.updatePageContent(page.contentRefs, newBytes, doc.objects)
-        );
-      });
-
-      Promise.all(updatePromises).then(() => {
-        setDoc({ ...doc });
-        setRenderKey(k => k + 1);
-        setWatermarkLivePreview(false);
-        setIsDirty(true);
-        setShowApplySuccessModal(true);
-      }).catch(err => {
-        console.error('[Editor] Apply watermark failed:', err);
-        setError(actionErrorMessage('Couldn\'t apply the watermark', err));
-      });
+      const engine = engineRef.current;
+      const targets = pageIndices?.length ? pageIndices : doc.pages.map((_, i) => i);
+      for (const p of targets) if (doc.pages[p]) await makeUpright(doc, p);
+      for (const p of targets) {
+        if (doc.pages[p] && !historyRef.current.hasPage(p)) pushEditorHistory('baseline', undefined, p);
+      }
+      const batchId = `watermark-${Date.now()}`;
+      for (const [p, bytes] of engine.applyWatermarks(doc, [wm], () => engine.getNextObjNum(doc))) {
+        await engine.updatePageContent(doc.pages[p].contentRefs, bytes, doc.objects);
+        pushEditorHistory('watermark', undefined, p, batchId);
+      }
+      setDoc({ ...doc });
+      setRenderKey(k => k + 1);
+      setWatermarkLivePreview(false);
+      setIsDirty(true);
+      setShowApplySuccessModal(true);
     } catch (e) {
       console.error('[Editor] Apply watermark failed:', e);
       setError(actionErrorMessage('Couldn\'t apply the watermark', e));
     }
-  }, [doc, watermarkType, watermarkText, watermarkFontName, watermarkOpacity, watermarkRotation, watermarkSize, watermarkPosition, watermarkMosaic, watermarkPageFrom, watermarkPageTo, watermarkLayer, watermarkColor, watermarkShapeColor, watermarkShapeType, watermarkImageBytes, watermarkImageDims, watermarkImageFile, watermarkImageAlpha, watermarkBlendMode]);
+  }, [doc, watermarkType, watermarkText, watermarkFontName, watermarkOpacity, watermarkRotation, watermarkSize, watermarkPosition, watermarkMosaic, watermarkPageFrom, watermarkPageTo, watermarkLayer, watermarkColor, watermarkShapeColor, watermarkShapeType, watermarkImageBytes, watermarkImageDims, watermarkImageFile, watermarkImageAlpha, watermarkBlendMode, makeUpright, pushEditorHistory]);
 
   // ── Signature handlers ──
   const resolveSignatureImage = useCallback((sig: VisualSignature): string | null => {
@@ -5430,6 +5482,8 @@ export default function EditorPage() {
   const handleDownload = useCallback(async () => {
     if (!doc || !engineRef.current) return;
     await settleEdits();
+    // A mark only covers: don't let a file leave with the words still under it.
+    if (redactionMarks.length > 0 && !(await handleApplyRedactions())) return;
     try {
       setIsSaving(true);
       const raw = doc.rawBytes;
@@ -5488,7 +5542,7 @@ export default function EditorPage() {
     } finally {
       setIsSaving(false);
     }
-  }, [settleEdits, doc, currentPage, fileName, setIsDirty, createExportDocWithOverlays]);
+  }, [settleEdits, doc, currentPage, fileName, setIsDirty, createExportDocWithOverlays, redactionMarks, handleApplyRedactions]);
 
   /** One click to an editable Word file of the whole document. */
   const handleDownloadWord = useCallback(async () => {
@@ -5519,6 +5573,7 @@ export default function EditorPage() {
   }) => {
     if (!doc || !engineRef.current) return;
     await settleEdits();
+    if (redactionMarks.length > 0 && !(await handleApplyRedactions())) return;
     if (hasDigitalSignature(doc.rawBytes)) {
       const choice = await new Promise<SignedCompressChoice>((resolve) => {
         signedCompressResolveRef.current = resolve;
@@ -5543,18 +5598,21 @@ export default function EditorPage() {
       );
       const engine = engineRef.current;
       const originalLen = doc.rawBytes?.length ?? 0;
+      const edited = editedRef.current || drawnPathsRef.current.length + floatingTextsRef.current.length
+        + floatingImagesRef.current.length + signaturesRef.current.length > 0;
 
       const result = await engine.compressDocumentImages(exportDoc, {
         quality: opts.quality,
         dpi: opts.dpi,
         targetBytes: opts.targetBytes,
+        edited,
       });
 
       // Hard safety: never hand the user a bigger file than they started with
       let outBytes = result.bytes;
       let outLen = result.compressedBytes;
       let note = result.message;
-      if (originalLen > 0 && outLen > originalLen) {
+      if (!edited && originalLen > 0 && outLen > originalLen) {
         outBytes = doc.rawBytes!;
         outLen = originalLen;
         note = `Compression produced a larger file (${(result.compressedBytes / 1024).toFixed(1)} KB). Kept original ${(originalLen / 1024).toFixed(1)} KB instead.`;
@@ -5590,7 +5648,7 @@ export default function EditorPage() {
     } finally {
       setIsSaving(false);
     }
-  }, [settleEdits, doc, currentPage, fileName, createExportDocWithOverlays, handleDownload]);
+  }, [settleEdits, doc, currentPage, fileName, createExportDocWithOverlays, handleDownload, redactionMarks, handleApplyRedactions]);
 
   const handleClose = useCallback(async () => {
     await clearEditorSession();
@@ -6135,7 +6193,7 @@ export default function EditorPage() {
   const highlightCursorUrl = `url('data:image/svg+xml;utf8,${encodeURIComponent(highlighterMarkerSvg)}') 2 28, pointer`;
 
   const cursorForTool = isPanning ? 'grabbing'
-    : spacePanHeld || (scale > 1 && !['draw', 'highlight', 'erase', 'sign'].includes(activeTool)) ? 'grab'
+    : spacePanHeld || (scale > 1 && !['draw', 'highlight', 'erase', 'redact', 'sign'].includes(activeTool)) ? 'grab'
     : activeTool === 'text' ? 'text'
       : activeTool === 'draw' ? penCursorUrl
         : activeTool === 'highlight' ? highlightCursorUrl
@@ -6175,7 +6233,7 @@ export default function EditorPage() {
     const leftPan =
       e.button === 0 &&
       (spacePanHeld ||
-        (scale > 1 && !['draw', 'highlight', 'erase'].includes(activeTool)));
+        (scale > 1 && !['draw', 'highlight', 'erase', 'redact'].includes(activeTool)));
     if (!middle && !leftPan) return;
 
     const viewport = scrollViewportRef.current;
@@ -6460,9 +6518,15 @@ export default function EditorPage() {
               ref={overlayRef}
               className="absolute top-0 left-0 z-10"
               style={{
-                pointerEvents: ['draw', 'highlight', 'erase'].includes(activeTool) ? 'auto' : 'none',
+                pointerEvents: ['draw', 'highlight', 'erase', 'redact'].includes(activeTool) ? 'auto' : 'none',
+                // A finger draws instead of scrolling; two fingers still zoom.
+                touchAction: ['draw', 'highlight', 'erase', 'redact'].includes(activeTool) ? 'pinch-zoom' : undefined,
                 cursor: cursorForTool,
               }}
+              onPointerDown={(e) => { if (e.pointerType !== 'mouse' && e.isPrimary) { e.currentTarget.setPointerCapture(e.pointerId); handleDrawStart(e); } }}
+              onPointerMove={(e) => { if (e.pointerType !== 'mouse' && e.isPrimary) handleDrawMove(e); }}
+              onPointerUp={(e) => { if (e.pointerType !== 'mouse' && e.isPrimary) handleDrawEnd(); }}
+              onPointerCancel={(e) => { if (e.pointerType !== 'mouse' && e.isPrimary) handleDrawEnd(); }}
             />
 
             {/* Search matches highlights overlay */}
@@ -7459,7 +7523,7 @@ export default function EditorPage() {
           onFlattenForms={handleFlattenForms}
           onDuplicateLineBelow={handleDuplicateLineBelow}
           onRecognizeText={() => void handleRecognizeText()}
-          redactionMarkCount={redactionMarkCount}
+          redactionMarkCount={redactionMarks.length}
           onApplyRedactions={() => void handleApplyRedactions()}
           tableInfo={selectedTableCell ? {
             rows: selectedTableCell.table.rows,

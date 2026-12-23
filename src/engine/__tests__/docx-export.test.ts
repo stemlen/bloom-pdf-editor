@@ -3,10 +3,11 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { exportDocx } from '../export/docx';
-import { encodePng, jpegComponents } from '../export/docx/media';
+import { encodePng } from '../export/docx/media';
 import { prepareForExport } from '../export/docx/prepare';
 import { crc32 } from '../export/docx/zip';
 import { parsePDF } from '../parser/parser';
+import { jpegComponents } from '../render/image-decoder';
 
 /** A PDF whose pages have the given content; fonts F1 (Helvetica), F2 (bold), F3 (Times). */
 function makePdf(contents: string[], page = '', extra: string[] = []): Uint8Array {

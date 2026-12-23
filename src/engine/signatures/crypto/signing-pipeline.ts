@@ -22,7 +22,7 @@ import {
   appendIncrementalUpdate,
   type IncrementalWriteResult,
 } from '../../writer/incremental-writer';
-import { serializeDocument } from '../../writer/serializer';
+import { saveOptimized } from '../../writer/save-pipeline';
 import { hashByteRanges, type HashAlgorithm } from './hash-engine';
 import { applySignatureFieldAppearance } from '../fields/appearance-stream';
 import {
@@ -152,7 +152,8 @@ export async function signDocumentCryptographic(
   const contentsSize = options.contentsSize ?? DEFAULT_CONTENTS_SIZE;
 
   if (!doc.rawBytes || doc.rawBytes.length === 0) {
-    doc.rawBytes = await serializeDocument(doc);
+    // Leaves out what nothing uses any more, such as redacted pictures.
+    doc.rawBytes = await saveOptimized(doc);
   }
 
   const sigRef = createSignatureDictionary(doc, options);

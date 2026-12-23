@@ -29,7 +29,7 @@ export const TOOL_GROUPS: ToolDef[][] = [
   [
     { id: 'sign', label: 'Sign', icon: Signature, shortcut: 'S', hint: 'Create a signature, then click the page where it should go.' },
     { id: 'link', label: 'Link', icon: Link2, shortcut: 'L', hint: 'Find the links on this page or add one to selected text.' },
-    { id: 'redact', label: 'Redact', icon: EyeOff, shortcut: 'R', hint: 'Click the lines to black out, then apply. The text is removed for good.' },
+    { id: 'redact', label: 'Redact', icon: EyeOff, shortcut: 'R', hint: 'Click a line or drag a box over what to remove, then confirm. It is gone for good.' },
     { id: 'watermark', label: 'Watermark', icon: Stamp, shortcut: 'W', hint: 'Put text or an image across your pages.' },
     { id: 'security', label: 'Protect', icon: ShieldCheck, shortcut: 'X', hint: 'Passwords, permissions and hidden data.' },
   ],

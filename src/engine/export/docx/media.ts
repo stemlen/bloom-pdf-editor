@@ -3,7 +3,7 @@
 import pako from 'pako';
 import type { ImageItem } from '../../content/interpreter';
 import { getResource } from '../../parser/parser';
-import { decodeImage } from '../../render/image-decoder';
+import { decodeImage, jpegComponents } from '../../render/image-decoder';
 import { PDFStream, type PDFObject, type PDFPageInfo } from '../../types';
 import { crc32 } from './zip';
 import type { Media } from './model';
@@ -41,19 +41,6 @@ async function convert(stream: PDFStream, objects: Map<string, PDFObject>): Prom
   const image = await decodeImage(stream, objects);
   if (!image || image.width <= 0 || image.height <= 0) return null;
   return { bytes: encodePng(image.data, image.width, image.height), ext: 'png', key };
-}
-
-/** Number of colour components in a JPEG, or 0 if it can't be read. */
-export function jpegComponents(b: Uint8Array): number {
-  if (b[0] !== 0xff || b[1] !== 0xd8) return 0;
-  for (let i = 2; i + 9 < b.length;) {
-    if (b[i] !== 0xff) { i++; continue; }
-    const marker = b[i + 1];
-    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) return b[i + 9];
-    if (marker === 0xff || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) { i += marker === 0xff ? 1 : 2; continue; }
-    i += 2 + ((b[i + 2] << 8) | b[i + 3]);
-  }
-  return 0;
 }
 
 export function encodePng(rgba: Uint8ClampedArray, width: number, height: number): Uint8Array {

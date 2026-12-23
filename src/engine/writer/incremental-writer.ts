@@ -98,8 +98,21 @@ export function appendIncrementalUpdate(
 
   const newOffsets = new Map<ObjectKey, number>();
 
-  // Write modified objects
+  // Write modified objects, with anything they point to that the file doesn't have yet.
   const modKeys = Array.from(modifiedKeys);
+  const inFile = new Set(modKeys);
+  const follow = (obj: PDFObject | null | undefined): void => {
+    if (obj instanceof PDFRef) {
+      const key = obj.toKey();
+      if (inFile.has(key) || newObjects?.has(key) || doc.xref.entries.has(key) || !doc.objects.has(key)) return;
+      inFile.add(key);
+      modKeys.push(key);
+      follow(doc.objects.get(key));
+    } else if (obj instanceof PDFArray) obj.items.forEach(follow);
+    else if (obj instanceof PDFDict) for (const [, v] of obj.entries()) follow(v);
+    else if (obj instanceof PDFStream) follow(obj.dict);
+  };
+  for (const key of [...modKeys]) follow(doc.objects.get(key));
   for (let i = 0; i < modKeys.length; i++) {
     const key = modKeys[i];
     const obj = doc.objects.get(key);

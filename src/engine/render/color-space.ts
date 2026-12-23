@@ -15,10 +15,12 @@
 import {
   PDFArray,
   PDFDict,
+  PDFHexString,
   PDFName,
   PDFNumber,
   PDFObject,
   PDFStream,
+  PDFString,
 } from '../types';
 import { resolveRef } from '../parser/parser';
 import { parseICCProfile } from '../color/icc-profile';
@@ -213,10 +215,9 @@ function parseIndexed(arr: PDFArray, objects: Map<string, PDFObject>): ColorSpac
   const resolvedLookup = resolveRef(lookupObj, objects);
   if (resolvedLookup instanceof PDFStream) {
     lookupBytes = resolvedLookup.getBytes();
-  } else if (resolvedLookup instanceof PDFName) {
-    lookupBytes = new Uint8Array(0);
+  } else if (resolvedLookup instanceof PDFString || resolvedLookup instanceof PDFHexString) {
+    lookupBytes = resolvedLookup.toBytes();
   } else {
-    // Could be a string
     lookupBytes = new Uint8Array(0);
   }
 

@@ -1,5 +1,6 @@
 // Puts the text-recognition engine and its English and Hindi data in public/ocr,
-// so scanned pages are read without contacting any other server.
+// so scanned pages are read without contacting any other server, and the
+// decoders for fax, JBIG2 and JPEG 2000 images in public/codecs.
 import { copyFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,3 +19,9 @@ const files = [
 
 mkdirSync(out, { recursive: true });
 for (const file of files) copyFileSync(join(root, 'node_modules', file), join(out, file.split('/').pop()));
+
+const codecs = join(root, 'public', 'codecs');
+mkdirSync(codecs, { recursive: true });
+for (const file of ['jbig2.wasm', 'jbig2_nowasm_fallback.js', 'openjpeg.wasm', 'openjpeg_nowasm_fallback.js']) {
+  copyFileSync(join(root, 'node_modules/pdfjs-dist/wasm', file), join(codecs, file));
+}

@@ -104,7 +104,7 @@ interface PropertiesSidebarProps {
   onDuplicateLineBelow?: () => void;
   /** Run OCR on the current page and insert the recognized text. */
   onRecognizeText?: () => void;
-  /** Redaction marks waiting to be applied on this page. */
+  /** Redaction marks waiting to be applied, on all pages. */
   redactionMarkCount?: number;
   onApplyRedactions?: () => void;
   /** Active cell inside an auto-detected PDF table. */
@@ -808,9 +808,12 @@ export function PropertiesSidebar(props: PropertiesSidebarProps) {
         <div className="p-4 space-y-4 " data-testid="redact-panel">
           <div className="text-[12.5px] font-medium text-app">
             {redactionMarkCount === 0
-              ? 'No lines marked on this page'
-              : `${redactionMarkCount} ${redactionMarkCount === 1 ? 'line' : 'lines'} marked on this page`}
+              ? 'Nothing marked yet'
+              : `${redactionMarkCount} ${redactionMarkCount === 1 ? 'area' : 'areas'} marked`}
           </div>
+          <p className="text-[12.5px] text-muted-foreground">
+            Click a line, or drag a box over anything: text, pictures or form fields. Click a mark to take it off.
+          </p>
           {onApplyRedactions && (
             <button
               type="button"
@@ -819,7 +822,7 @@ export function PropertiesSidebar(props: PropertiesSidebarProps) {
               className="w-full flex items-center justify-center gap-2 py-2 rounded-md bg-red-600 text-white hover:bg-red-700 disabled:opacity-40 disabled:pointer-events-none text-[13px] font-semibold transition-colors"
             >
               <SquareSlash size={14} />
-              Apply Redactions
+              Remove marked content
             </button>
           )}
         </div>

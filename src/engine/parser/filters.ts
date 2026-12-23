@@ -60,12 +60,12 @@ export async function applyFilters(
         // JPEG — raw bytes are passed through; browser decodes via <img> or ImageBitmap
         break;
       case 'JPXDecode':
-        // JPEG2000 — same as DCT, pass through
+      case 'JBIG2Decode':
+        // Image formats: undone by the image decoder
         break;
       case 'CCITTFaxDecode':
       case 'CCF':
-        // CCITT fax — used in old scanned documents, complex to implement
-        // For now pass through; will be handled by the image decoder
+        // Fax-coded scans: undone by the image decoder
         break;
       case 'Crypt':
         // Encryption filter — skip for now (handled at document level)

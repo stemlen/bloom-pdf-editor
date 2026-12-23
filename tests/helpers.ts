@@ -180,3 +180,10 @@ export async function pageContent(bytes: Uint8Array, pageIndex = 0) {
     .map((s) => (s instanceof PDFRawStream ? Buffer.from(decodePDFRawStream(s).decode()).toString("latin1") : ""))
     .join("\n");
 }
+
+/** Whether a page is shown wider than tall, however the turn is stored. */
+export async function isLandscape(bytes: Uint8Array, pageIndex: number) {
+  const page = (await pdfDoc(bytes)).getPage(pageIndex);
+  const wide = page.getWidth() > page.getHeight();
+  return page.getRotation().angle % 180 === 0 ? wide : !wide;
+}

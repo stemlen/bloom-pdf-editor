@@ -19,18 +19,18 @@ export async function saveQuick(
   // Encrypted documents are written in full: the original bytes may be
   // unencrypted or use another key, so an appended update could not be read.
   if (!doc.rawBytes || doc.rawBytes.length === 0 || needsWriteEncryption(doc)) {
-    return serializeDocument(doc);
+    return saveOptimized(doc);
   }
 
   const mods = modifiedKeys ?? new Set<string>();
   if (mods.size === 0 && (!newObjects || newObjects.size === 0)) {
-    return serializeDocument(doc);
+    return saveOptimized(doc);
   }
 
   try {
     return saveIncremental(doc, mods, newObjects);
   } catch {
-    return serializeDocument(doc);
+    return saveOptimized(doc);
   }
 }
 

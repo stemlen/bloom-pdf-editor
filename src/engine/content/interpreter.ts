@@ -263,6 +263,8 @@ export interface PathItem {
   blendMode: string;
   softMask: PDFDict | null;
   clipPaths: ClipPathNode[];
+  /** Index of the painting instruction in the content stream. */
+  sourceInstructionIndex?: number;
 }
 
 export interface ImageItem {
@@ -280,6 +282,9 @@ export interface ImageItem {
   clipPaths: ClipPathNode[];
   /** Index of the Do instruction in the content stream (for precise edit/delete). */
   sourceInstructionIndex?: number;
+  /** Paint for stencil images, and the opacity set by /ca. */
+  fillColor?: [number, number, number];
+  fillAlpha?: number;
 }
 
 export interface FormItem {
@@ -291,6 +296,8 @@ export interface FormItem {
   blendMode: string;
   softMask: PDFDict | null;
   clipPaths: ClipPathNode[];
+  /** Index of the Do instruction in the content stream. */
+  sourceInstructionIndex?: number;
 }
 
 export interface ShadingItem {
@@ -916,14 +923,14 @@ export function interpretPage(
       }
 
       // ── Path painting ───────────────────────────────────────────────
-      case 'S': emitPath('stroke'); break;
-      case 's': { currentPath.push({ type: 'Z', points: [] }); emitPath('stroke'); break; }
-      case 'f': case 'F': emitPath('fill'); break;
-      case 'f*': emitPath('fill'); break;
-      case 'B': emitPath('both'); break;
-      case 'B*': emitPath('both'); break;
-      case 'b': { currentPath.push({ type: 'Z', points: [] }); emitPath('both'); break; }
-      case 'b*': { currentPath.push({ type: 'Z', points: [] }); emitPath('both'); break; }
+      case 'S': emitPath('stroke', i); break;
+      case 's': { currentPath.push({ type: 'Z', points: [] }); emitPath('stroke', i); break; }
+      case 'f': case 'F': emitPath('fill', i); break;
+      case 'f*': emitPath('fill', i); break;
+      case 'B': emitPath('both', i); break;
+      case 'B*': emitPath('both', i); break;
+      case 'b': { currentPath.push({ type: 'Z', points: [] }); emitPath('both', i); break; }
+      case 'b*': { currentPath.push({ type: 'Z', points: [] }); emitPath('both', i); break; }
       case 'W': {
         // Per PDF spec §8.5.4: W modifies the clipping path by intersecting
         // the current path with it. Only add non-degenerate clip paths.
@@ -966,11 +973,14 @@ export function interpretPage(
                 softMask: gs.softMask,
                 clipPaths: [...gs.clipPaths],
                 sourceInstructionIndex: i,
+                fillColor: [...gs.fillColor] as [number, number, number],
+                fillAlpha: gs.fillAlpha,
               });
             } else if (subtype === 'Form') {
               displayList.push({
                 type: 'form',
                 name: xobjName,
+                sourceInstructionIndex: i,
                 ctm: { ...gs.ctm },
                 blendMode: gs.blendMode,
                 softMask: gs.softMask,
@@ -1028,7 +1038,7 @@ export function interpretPage(
     }
   }
 
-  function emitPath(paintType: 'stroke' | 'fill' | 'both' | 'none') {
+  function emitPath(paintType: 'stroke' | 'fill' | 'both' | 'none', at: number) {
     if (currentPath.length === 0) return;
 
     const bounds = computePathBounds(currentPath);
@@ -1044,6 +1054,7 @@ export function interpretPage(
       blendMode: gs.blendMode,
       softMask: gs.softMask,
       clipPaths: [...gs.clipPaths],
+      sourceInstructionIndex: at,
       ...bounds,
     });
     currentPath = [];
@@ -1436,8 +1447,8 @@ function showTextString(
 
     // Advance text position
     let advance = (glyphWidth1000 / 1000) * fontSize + gs.charSpacing;
-    // PDF spec: word spacing applies to character code 32 only
-    if (charCode === 32) advance += gs.wordSpacing;
+    // PDF spec: word spacing applies to the single-byte code 32 only
+    if (charCode === 32 && !isComposite) advance += gs.wordSpacing;
     advance *= hScale;
 
     totalWidth += advance;

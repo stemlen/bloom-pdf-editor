@@ -1375,8 +1375,14 @@ async function drawImage(
   const bounds = { x: item.x, y: item.y, width: item.width, height: item.height };
 
   try {
+    let pixels = decoded.data;
+    if (decoded.stencil && item.fillColor?.some((c) => c > 0)) {
+      const [r, g, b] = item.fillColor.map((c) => Math.round(c * 255));
+      pixels = new Uint8ClampedArray(pixels);
+      for (let k = 0; k < pixels.length; k += 4) { pixels[k] = r; pixels[k + 1] = g; pixels[k + 2] = b; }
+    }
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const imageData = new ImageData(decoded.data as any, decoded.width, decoded.height);
+    const imageData = new ImageData(pixels as any, decoded.width, decoded.height);
 
     drawWithSoftMask(ctx, item.softMask, maskMap, bounds, () => {
       ctx.save();
@@ -1393,6 +1399,8 @@ async function drawImage(
       const tmpCtx = tmpCanvas.getContext('2d')!;
       tmpCtx.putImageData(imageData, 0, 0);
 
+      ctx.globalAlpha *= item.fillAlpha ?? 1;
+      ctx.imageSmoothingQuality = 'high';
       ctx.scale(1 / decoded.width, -1 / decoded.height);
       ctx.translate(0, -decoded.height);
       ctx.drawImage(tmpCanvas, 0, 0);
