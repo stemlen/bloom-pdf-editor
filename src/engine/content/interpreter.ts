@@ -1118,6 +1118,13 @@ function mergeAdjacentTextRuns(displayList: DisplayItem[], rawTextRuns: TextRun[
       continue;
     }
 
+    // Must be painted alike: a merged run has one colour, so a black word after
+    // a blue link would turn blue.
+    if (!samePaint(runA, runB)) {
+      i++;
+      continue;
+    }
+
     // Must share the same font size (within 10%)
     const fsB = runB.fontSize || 12;
     if (Math.abs(fs - fsB) / Math.max(fs, fsB) > 0.1) {
@@ -1628,6 +1635,15 @@ function mergeEditableTextRuns(runs: TextRun[]): TextRun[] {
   }
 
   return merged;
+}
+
+/** Same colour, opacity, blending, mask and visibility. */
+function samePaint(a: TextRun, b: TextRun): boolean {
+  return a.fillColor.every((c, i) => Math.abs(c - b.fillColor[i]) < 0.002)
+    && a.fillAlpha === b.fillAlpha
+    && a.blendMode === b.blendMode
+    && a.softMask === b.softMask
+    && !a.invisible === !b.invisible;
 }
 
 function canMergeTextRuns(previous: TextRun, next: TextRun): boolean {

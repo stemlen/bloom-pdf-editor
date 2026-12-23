@@ -2074,7 +2074,7 @@ export default function EditorPage() {
   }, [doc, currentPage, renderResult]);
 
   // ── Text edit submit — surgical in-place line edit (preserve positions) ──
-  const handleEditSubmit = useCallback(async (closeEdit: boolean = true) => {
+  const saveLineEdit = useCallback(async (closeEdit: boolean = true) => {
     if (!editingLine || !doc || !engineRef.current) return;
     if (blurTimeoutRef.current) {
       clearTimeout(blurTimeoutRef.current);
@@ -2354,6 +2354,42 @@ export default function EditorPage() {
     }
   }, [editingLine, editText, editOffsetCss, scale, doc, currentPage, setEditingLine, renderResult, pushEditorHistory, paperColorAround]);
 
+  const saveLineEditRef = useRef(saveLineEdit);
+  useEffect(() => { saveLineEditRef.current = saveLineEdit; }, [saveLineEdit]);
+  const lineSaveRef = useRef<{ line: TextLine; done: Promise<void> } | null>(null);
+
+  /** Save the open line edit; joins a save of the same line that is already running. */
+  const handleEditSubmit = useCallback(async (closeEdit: boolean = true): Promise<void> => {
+    const running = lineSaveRef.current;
+    if (running) {
+      await running.done;
+      if (!editingLineRef.current || editingLineRef.current === running.line) return;
+    }
+    const line = editingLineRef.current;
+    if (!line) return;
+    const save = { line, done: saveLineEditRef.current(closeEdit) };
+    lineSaveRef.current = save;
+    try {
+      await save.done;
+    } finally {
+      if (lineSaveRef.current === save) lineSaveRef.current = null;
+    }
+  }, []);
+
+  /**
+   * Finish whatever is still being typed. A line edit is saved a moment after
+   * the field loses focus, so anything that reads or replaces the document
+   * (download, undo, changing page) has to wait for it.
+   */
+  const settleEdits = useCallback(async () => {
+    if (blurTimeoutRef.current) {
+      clearTimeout(blurTimeoutRef.current);
+      blurTimeoutRef.current = null;
+    }
+    await handleEditSubmit(true);
+    await committingPromiseRef.current;
+  }, [handleEditSubmit]);
+
   // ── Edit cancel — discard overlay only; PDF untouched until commit ──
   const handleEditCancel = useCallback(async () => {
     if (blurTimeoutRef.current) {
@@ -2377,6 +2413,7 @@ export default function EditorPage() {
   // ── Undo ──
   const handleUndo = useCallback(async () => {
     if (!doc || !engineRef.current) return;
+    await settleEdits();
     const entries = historyRef.current.undoStep();
     if (!entries) return;
     try {
@@ -2384,10 +2421,11 @@ export default function EditorPage() {
     } catch (e) {
       console.error('[Editor] Undo failed:', e);
     }
-  }, [doc, applyHistoryEntry]);
+  }, [settleEdits, doc, applyHistoryEntry]);
 
   const handleRedo = useCallback(async () => {
     if (!doc || !engineRef.current) return;
+    await settleEdits();
     const entries = historyRef.current.redoStep();
     if (!entries) return;
     try {
@@ -2395,7 +2433,7 @@ export default function EditorPage() {
     } catch (e) {
       console.error('[Editor] Redo failed:', e);
     }
-  }, [doc, applyHistoryEntry]);
+  }, [settleEdits, doc, applyHistoryEntry]);
 
   const handleFormFieldSelect = useCallback((field: AcroFormWidget) => {
     setSelectedFormField(field);
@@ -4930,18 +4968,28 @@ export default function EditorPage() {
 
   // ── Navigation handlers ──
   const goToPrev = useCallback(async () => {
+    await settleEdits();
     await commitDrawingsToPdf();
     closeLinkPopover();
     setLinkCreatePending(false);
     setCurrentPage(p => Math.max(0, p - 1));
-  }, [commitDrawingsToPdf, closeLinkPopover]);
+  }, [settleEdits, commitDrawingsToPdf, closeLinkPopover]);
+
+  const goToPage = useCallback(async (index: number) => {
+    await settleEdits();
+    await commitDrawingsToPdf();
+    closeLinkPopover();
+    setLinkCreatePending(false);
+    setCurrentPage(index);
+  }, [settleEdits, commitDrawingsToPdf, closeLinkPopover]);
 
   const goToNext = useCallback(async () => {
+    await settleEdits();
     await commitDrawingsToPdf();
     closeLinkPopover();
     setLinkCreatePending(false);
     setCurrentPage(p => Math.min(totalPages - 1, p + 1));
-  }, [totalPages, commitDrawingsToPdf, closeLinkPopover]);
+  }, [settleEdits, totalPages, commitDrawingsToPdf, closeLinkPopover]);
 
   const zoomIn = useCallback(() => {
     setScale(s => Math.min(4, Math.round((s + 0.25) * 100) / 100));
@@ -5341,6 +5389,7 @@ export default function EditorPage() {
     if (!doc || !engineRef.current) {
       throw new Error('No document loaded');
     }
+    await settleEdits();
     // Prefer original PDF bytes when there are no edits. saveQuick() re-serializes
     // content and currently drops non-black text fill colors / some vector paints,
     // which destroys green headings and table fills in Word export.
@@ -5360,7 +5409,7 @@ export default function EditorPage() {
     if (encrypted) return pdfBytesForConversion(exportDoc, engineRef.current);
     const bytes = await getPdfBackend().save(exportDoc, 'quick');
     return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-  }, [doc, currentPage, createExportDocWithOverlays]);
+  }, [settleEdits, doc, currentPage, createExportDocWithOverlays]);
 
   // Asks before a download rewrites a signed PDF (compression, or edits after signing).
   const [signedCompressOpen, setSignedCompressOpen] = useState(false);
@@ -5375,6 +5424,7 @@ export default function EditorPage() {
   // ── Download / Save ──
   const handleDownload = useCallback(async () => {
     if (!doc || !engineRef.current) return;
+    await settleEdits();
     try {
       setIsSaving(true);
       const raw = doc.rawBytes;
@@ -5433,7 +5483,7 @@ export default function EditorPage() {
     } finally {
       setIsSaving(false);
     }
-  }, [doc, currentPage, fileName, saveMode, setIsDirty, createExportDocWithOverlays]);
+  }, [settleEdits, doc, currentPage, fileName, saveMode, setIsDirty, createExportDocWithOverlays]);
 
   // ── Compressed Download ──
 
@@ -5443,6 +5493,7 @@ export default function EditorPage() {
     targetBytes?: number;
   }) => {
     if (!doc || !engineRef.current) return;
+    await settleEdits();
     if (hasDigitalSignature(doc.rawBytes)) {
       const choice = await new Promise<SignedCompressChoice>((resolve) => {
         signedCompressResolveRef.current = resolve;
@@ -5514,7 +5565,7 @@ export default function EditorPage() {
     } finally {
       setIsSaving(false);
     }
-  }, [doc, currentPage, fileName, createExportDocWithOverlays, handleDownload]);
+  }, [settleEdits, doc, currentPage, fileName, createExportDocWithOverlays, handleDownload]);
 
   const handleClose = useCallback(async () => {
     await clearEditorSession();
@@ -5613,6 +5664,7 @@ export default function EditorPage() {
 
   const handleSplitCurrentPage = useCallback(async () => {
     if (!doc || !engineRef.current) return;
+    await settleEdits();
     try {
       setIsSaving(true);
       const exportDoc = await createExportDocWithOverlays(
@@ -5630,11 +5682,12 @@ export default function EditorPage() {
     } finally {
       setIsSaving(false);
     }
-  }, [doc, currentPage, fileName, downloadPdfBytes, createExportDocWithOverlays]);
+  }, [settleEdits, doc, currentPage, fileName, downloadPdfBytes, createExportDocWithOverlays]);
 
   const handleSplitAllPages = useCallback(async () => {
     if (!doc || !engineRef.current) return;
     if (doc.pages.length < 2) return;
+    await settleEdits();
     const ok = await confirmDialog({
       title: 'Split into separate files?',
       description: `This downloads ${doc.pages.length} PDF files, one for each page.`,
@@ -5670,7 +5723,7 @@ export default function EditorPage() {
     } finally {
       setIsSaving(false);
     }
-  }, [doc, currentPage, fileName, downloadPdfBytes, createExportDocWithOverlays]);
+  }, [settleEdits, doc, currentPage, fileName, downloadPdfBytes, createExportDocWithOverlays]);
 
   const handleRemoveCurrentPage = useCallback(async () => {
     if (!doc || doc.pages.length <= 1) return;
@@ -6241,7 +6294,7 @@ export default function EditorPage() {
         scale={scale}
         drawnPaths={drawnPaths}
         isSaving={isSaving}
-        canUndo={canUndo}
+        canUndo={canUndo || (!!editingLine && editText !== editingLine.text)}
         canRedo={canRedo}
         onClose={handleClose}
         onPrevPage={goToPrev}
@@ -7440,20 +7493,17 @@ export default function EditorPage() {
             thumbnails={thumbnails}
             isGeneratingThumbnails={isGeneratingThumbnails}
             onPageSelect={(i) => {
-              commitDrawingsToPdf();
-              closeLinkPopover();
-              setLinkCreatePending(false);
-              setCurrentPage(i);
+              void goToPage(i);
             }}
-            onDeletePage={handleDeletePage}
-            onInsertBlankPage={handleInsertBlankPage}
-            onInsertPdf={handleInsertPdf}
-            onRotatePage={handleRotatePage}
-            onReorderPages={handleReorderPages}
-            onMergePdf={handleMergePdf}
+            onDeletePage={(...args) => void settleEdits().then(() => handleDeletePage(...args))}
+            onInsertBlankPage={(...args) => void settleEdits().then(() => handleInsertBlankPage(...args))}
+            onInsertPdf={(...args) => void settleEdits().then(() => handleInsertPdf(...args))}
+            onRotatePage={(...args) => void settleEdits().then(() => handleRotatePage(...args))}
+            onReorderPages={(...args) => void settleEdits().then(() => handleReorderPages(...args))}
+            onMergePdf={(...args) => void settleEdits().then(() => handleMergePdf(...args))}
             onSplitCurrentPage={handleSplitCurrentPage}
             onSplitAllPages={handleSplitAllPages}
-            onRemoveCurrentPage={handleRemoveCurrentPage}
+            onRemoveCurrentPage={(...args) => void settleEdits().then(() => handleRemoveCurrentPage(...args))}
           />
         )}
 
@@ -7477,21 +7527,18 @@ export default function EditorPage() {
             thumbnails={thumbnails}
             isGeneratingThumbnails={isGeneratingThumbnails}
             onPageSelect={(i) => {
-              commitDrawingsToPdf();
-              closeLinkPopover();
-              setLinkCreatePending(false);
-              setCurrentPage(i);
+              void goToPage(i);
               setShowMobileThumbnails(false);
             }}
-            onDeletePage={handleDeletePage}
-            onInsertBlankPage={handleInsertBlankPage}
-            onInsertPdf={handleInsertPdf}
-            onRotatePage={handleRotatePage}
-            onReorderPages={handleReorderPages}
-            onMergePdf={handleMergePdf}
+            onDeletePage={(...args) => void settleEdits().then(() => handleDeletePage(...args))}
+            onInsertBlankPage={(...args) => void settleEdits().then(() => handleInsertBlankPage(...args))}
+            onInsertPdf={(...args) => void settleEdits().then(() => handleInsertPdf(...args))}
+            onRotatePage={(...args) => void settleEdits().then(() => handleRotatePage(...args))}
+            onReorderPages={(...args) => void settleEdits().then(() => handleReorderPages(...args))}
+            onMergePdf={(...args) => void settleEdits().then(() => handleMergePdf(...args))}
             onSplitCurrentPage={handleSplitCurrentPage}
             onSplitAllPages={handleSplitAllPages}
-            onRemoveCurrentPage={handleRemoveCurrentPage}
+            onRemoveCurrentPage={(...args) => void settleEdits().then(() => handleRemoveCurrentPage(...args))}
             isMobile={true}
             onClose={() => setShowMobileThumbnails(false)}
           />

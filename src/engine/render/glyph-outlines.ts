@@ -1,17 +1,17 @@
 /**
- * Glyph-outline text drawing for embedded TrueType CID fonts in complex scripts.
+ * Glyph-outline text drawing for embedded TrueType fonts.
  *
- * The default text path re-shapes each run's Unicode with a browser font
- * (`fillText`). That is fine for Latin, but Devanagari and other complex
- * scripts are printed as *shaped* glyph IDs — conjuncts, reph, pre-base ि —
- * whose Unicode is lossy or only available via /ActualText. Re-shaping that
- * text with a substitute font squeezes clusters into the PDF's glyph slots and
- * misplaces marks. Drawing the embedded glyph outlines by glyph ID at their
- * exact PDF positions is what Acrobat / pdf.js do, and is exact.
+ * The other text path re-shapes each run's Unicode with a browser font
+ * (`fillText`), which depends on the browser accepting the embedded font and on
+ * the text mapping back to the same glyphs. Neither holds in general: browsers
+ * reject the minimal subsets many PDF writers embed, and complex scripts are
+ * printed as shaped glyph IDs whose Unicode is lossy. Drawing the embedded
+ * outlines by glyph ID at their exact PDF positions is what Acrobat does.
  */
 
 import type { FontData } from '../fonts/font-parser';
-import { getGlyphOutline, type TTFFont } from '../fonts/truetype-parser';
+import { simpleGlyphId } from '../fonts/font-repair';
+import { getGlyphOutline, type GlyphOutline, type TTFFont } from '../fonts/truetype-parser';
 
 type TRm = { a: number; b: number; c: number; d: number; e: number; f: number };
 
@@ -32,47 +32,27 @@ export function isComplexScriptCodePoint(cp: number): boolean {
   );
 }
 
-function hasComplexScript(text: string): boolean {
-  for (const ch of text) {
-    if (isComplexScriptCodePoint(ch.codePointAt(0) ?? 0)) return true;
-  }
-  return false;
-}
-
 const outlineFontCache = new WeakMap<FontData, boolean>();
 
 /**
  * True when this font's glyphs should be drawn from the embedded outlines:
- * a Type0 font with an Identity CMap over an embedded TrueType (glyf) program
- * whose text is in a complex script.
+ * an embedded TrueType (glyf) program, used directly or through an Identity CMap.
  */
 export function usesGlyphOutlines(fontData: FontData | undefined): fontData is FontData & { ttfFont: TTFFont } {
   if (!fontData) return false;
   const cached = outlineFontCache.get(fontData);
   if (cached !== undefined) return cached;
 
-  let result = false;
   const ttf = fontData.ttfFont;
-  if (
-    fontData.isComposite &&
-    ttf &&
-    ttf.tables.has('glyf') &&
-    ttf.tables.has('loca') &&
-    /^Identity-[HV]$/.test(fontData.encoding)
-  ) {
-    for (const text of fontData.toUnicode.values()) {
-      if (hasComplexScript(text)) {
-        result = true;
-        break;
-      }
-    }
-  }
+  const result = !!ttf && ttf.tables.has('glyf') && ttf.tables.has('loca')
+    && (fontData.isComposite ? /^Identity-[HV]$/.test(fontData.encoding) : !fontData.charProcs);
   outlineFontCache.set(fontData, result);
   return result;
 }
 
-/** Glyph ID for a character code of an Identity-encoded CIDFontType2. */
+/** Glyph ID for a character code of a simple TrueType font or Identity-encoded CIDFontType2. */
 export function outlineGlyphId(fontData: FontData, charCode: number): number {
+  if (!fontData.isComposite) return simpleGlyphId(fontData, charCode);
   const map = fontData.cidToGid;
   if (map) return charCode < map.length ? map[charCode] : 0;
   return charCode;
@@ -92,25 +72,52 @@ export function drawOutlineGlyph(
   f: number,
 ): boolean {
   if (glyphId <= 0 || glyphId >= ttf.numGlyphs) return false;
+  const k = 1 / (ttf.unitsPerEm || 1000);
+  if (typeof Path2D !== 'undefined') {
+    const path = glyphPath(ttf, glyphId);
+    if (path === null) return false;
+    ctx.save();
+    ctx.transform(tRm.a * k, tRm.b * k, tRm.c * k, tRm.d * k, e, f);
+    ctx.fill(path, 'nonzero');
+    ctx.restore();
+    return true;
+  }
   const outline = getGlyphOutline(ttf, glyphId);
   if (!outline) return false;
   if (outline.commands.length === 0) return true; // blank glyph (space)
-
-  const k = 1 / (ttf.unitsPerEm || 1000);
   ctx.save();
   ctx.transform(tRm.a * k, tRm.b * k, tRm.c * k, tRm.d * k, e, f);
   ctx.beginPath();
-  for (const cmd of outline.commands) {
-    const a = cmd.args;
-    switch (cmd.type) {
-      case 'M': ctx.moveTo(a[0], a[1]); break;
-      case 'L': ctx.lineTo(a[0], a[1]); break;
-      case 'Q': ctx.quadraticCurveTo(a[0], a[1], a[2], a[3]); break;
-      case 'C': ctx.bezierCurveTo(a[0], a[1], a[2], a[3], a[4], a[5]); break;
-      case 'Z': ctx.closePath(); break;
-    }
-  }
+  tracePath(ctx, outline);
   ctx.fill('nonzero');
   ctx.restore();
   return true;
+}
+
+const pathCache = new WeakMap<TTFFont, Map<number, Path2D | null>>();
+
+function glyphPath(ttf: TTFFont, glyphId: number): Path2D | null {
+  let cache = pathCache.get(ttf);
+  if (!cache) pathCache.set(ttf, cache = new Map());
+  let path = cache.get(glyphId);
+  if (path === undefined) {
+    const outline = getGlyphOutline(ttf, glyphId);
+    path = outline ? new Path2D() : null;
+    if (outline && path) tracePath(path, outline);
+    cache.set(glyphId, path);
+  }
+  return path;
+}
+
+function tracePath(to: CanvasPath, outline: GlyphOutline): void {
+  for (const cmd of outline.commands) {
+    const a = cmd.args;
+    switch (cmd.type) {
+      case 'M': to.moveTo(a[0], a[1]); break;
+      case 'L': to.lineTo(a[0], a[1]); break;
+      case 'Q': to.quadraticCurveTo(a[0], a[1], a[2], a[3]); break;
+      case 'C': to.bezierCurveTo(a[0], a[1], a[2], a[3], a[4], a[5]); break;
+      case 'Z': to.closePath(); break;
+    }
+  }
 }

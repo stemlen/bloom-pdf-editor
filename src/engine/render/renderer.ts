@@ -836,6 +836,7 @@ function drawTextRunAtPositions(
 }
 
 import { drawType3Glyph, prepareType3Images, type3CharName } from './type3';
+import { webFontBytes } from '../fonts/font-repair';
 import { drawOutlineGlyph, outlineGlyphId, usesGlyphOutlines } from './glyph-outlines';
 
 function drawTextRun(
@@ -1434,64 +1435,55 @@ export async function renderAllPages(
 
 /** Successfully registered embedded FontFace family names. */
 const loadedFontFaces = new Set<string>();
-/** Family names that failed to load (avoid retrying on every frame). */
-const failedFontFaces = new Set<string>();
+
+/**
+ * Bytes registered per family name. Writers reuse subset names (LibreOffice
+ * calls the first font BAAAAA+… in every file), so opening another document
+ * must replace the previous document's letters.
+ */
+const registeredFonts = new Map<string, { source: Uint8Array; face: FontFace | null }>();
+
+const sameBytes = (a: Uint8Array, b: Uint8Array) =>
+  a === b || (a.length === b.length && a.every((v, i) => v === b[i]));
 
 async function registerEmbeddedFonts(fonts: Map<string, FontData>): Promise<void> {
-  const promises: Promise<void>[] = [];
-  const registered = new Set<string>();
-
-  for (const [, fontData] of fonts.entries()) {
+  const jobs: Promise<void>[] = [];
+  const seen = new Set<string>();
+  for (const fontData of fonts.values()) {
     if (!fontData.fontBytes || !fontData.baseFont) continue;
     if (!isTrueTypeFontData(fontData.fontBytes)) continue;
     // Symbol/ZapfDingbats: canvas uses system symbol fonts + remapped Unicode
     if (isDingbatOrSymbolFamily(fontData.baseFont)) continue;
 
-    const names = new Set<string>();
-    names.add(fontData.baseFont);
-    const stripped = stripFontSubsetPrefix(fontData.baseFont);
-    if (stripped) names.add(stripped);
-    const cssName = cssFontFamilyName(fontData.baseFont);
-    if (cssName) names.add(cssName);
-
+    const names = new Set([
+      fontData.baseFont, stripFontSubsetPrefix(fontData.baseFont), cssFontFamilyName(fontData.baseFont),
+    ]);
     for (const familyName of names) {
-      if (
-        registered.has(familyName) ||
-        loadedFontFaces.has(familyName) ||
-        failedFontFaces.has(familyName)
-      ) {
-        continue;
-      }
-
-      registered.add(familyName);
-
+      if (!familyName || seen.has(familyName)) continue;
+      seen.add(familyName);
+      const known = registeredFonts.get(familyName);
+      if (known && sameBytes(known.source, fontData.fontBytes)) continue;
+      if (known?.face) document.fonts.delete(known.face);
+      loadedFontFaces.delete(familyName);
+      const entry: { source: Uint8Array; face: FontFace | null } = { source: fontData.fontBytes, face: null };
+      registeredFonts.set(familyName, entry);
       // Always register embedded bytes. document.fonts.check() is a false
-      // positive for names like "Times New Roman" / "Calibri" and would skip
-      // loading the PDF's bold subset, then mark the face "ready" at weight
-      // normal — certificate labels render regular.
-      try {
-        const fontFace = new FontFace(familyName, fontData.fontBytes.buffer.slice(
-          fontData.fontBytes.byteOffset,
-          fontData.fontBytes.byteOffset + fontData.fontBytes.byteLength,
-        ) as ArrayBuffer);
-        const p = fontFace.load().then((loadedFace) => {
-          document.fonts.add(loadedFace);
+      // positive for names like "Times New Roman" / "Calibri".
+      jobs.push((async () => {
+        try {
+          const face = new FontFace(familyName, webFontBytes(fontData)!.slice().buffer as ArrayBuffer);
+          await face.load();
+          if (registeredFonts.get(familyName) !== entry) return; // replaced meanwhile
+          entry.face = face;
+          document.fonts.add(face);
           loadedFontFaces.add(familyName);
-        }).catch((e) => {
-          failedFontFaces.add(familyName);
+        } catch (e) {
           console.debug?.(`[Renderer] Embedded font face not loaded for "${familyName}", using system fallback:`, e);
-        });
-        promises.push(p);
-      } catch (e) {
-        failedFontFaces.add(familyName);
-        console.debug?.(`[Renderer] Failed to construct font face for "${familyName}":`, e);
-      }
+        }
+      })());
     }
   }
-
-  if (promises.length > 0) {
-    await Promise.all(promises);
-  }
+  await Promise.all(jobs);
 }
 
 // ─── Canvas Pool ────────────────────────────────────────────────────────────
