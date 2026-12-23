@@ -292,7 +292,7 @@ function runChars(r: TextRun, text: string, font: WordFont, baseline: number, he
     // Blank glyphs continue the cluster before them.
     const before = out[out.length - 1];
     // A letter whose width the engine doesn't know leaves a "gap": part or all of that gap is the letter.
-    if (t === ' ' && before && before.x1 - before.x0 < 0.01 && /[^\s\p{M}]/u.test(before.t)) {
+    if (t === ' ' && g.virtual && before && before.x1 - before.x0 < 0.01 && /[^\s\p{M}]/u.test(before.t)) {
       const gap = (r.glyphs[i + 1]?.tRm.e ?? g.tRm.e + w) - before.x0;
       before.x1 = before.x0 + (gap < style.size * 0.62 ? gap : gap - style.size * 0.25);
       if (gap < style.size * 0.62) continue;

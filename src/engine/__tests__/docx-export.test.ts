@@ -138,6 +138,14 @@ describe('Word export', () => {
     expect(xml).toContain('<w:headerReference');
   });
 
+  it('never drops a real space after a letter of unknown width', async () => {
+    // Widths for "1 F" only: "4" is listed as zero wide.
+    const pdf = new TextDecoder().decode(makePdf([text(60, 700, 'on 14 February')]))
+      .replace('/BaseFont/Helvetica/Encoding', '/BaseFont/Custom/FirstChar 52/LastChar 52/Widths[0]/Encoding');
+    const { xml } = await convert(new TextEncoder().encode(pdf));
+    expect(paragraphs(xml).some(p => p.text === 'on 14 February')).toBe(true);
+  });
+
   it('exports only the chosen pages', async () => {
     const { xml } = await convert(makePdf([text(60, 700, 'First'), text(60, 700, 'Second'), text(60, 700, 'Third')]), [1]);
     expect(paragraphs(xml).map(p => p.text).filter(Boolean)).toEqual(['Second']);
