@@ -13,14 +13,17 @@ import {
   loadRemovedImages,
   clearRemovedImages,
 } from '@/lib/pdfStorage';
-import { X, Loader2, ChevronLeft, Image, Type, Copy, RotateCw } from 'lucide-react';
+import { X, Loader2, ChevronLeft, Image, Copy, RotateCw } from 'lucide-react';
 
 // We import types only — the engine modules are loaded dynamically
 // because they require browser APIs (canvas, DecompressionStream)
 import type { PDFDocumentData, PDFObject, PDFPageInfo, RenderResult, TextRun, TextLine, ImageItem, PathItem, DisplayItem, TextWatermark, ImageWatermark, Watermark, WatermarkPosition, DetectedWatermark, AcroFormWidget, BloomPage, DetectedTable, VisualSignature, SignatureLibraryEntry, SignatureField, ManagedIdentity, ValidationReport, LtvStatus, ManagedSignature, RevisionViewEntry } from '@/engine';
 
 import type { EditorTool, ToolDef, PathType, DrawnPath, FloatingText, FloatingImage, DrawMode, RemovedImageRecord } from './types';
-import { TOOLS } from './types';
+import { Header } from './components/Header';
+import { ToolBar } from './components/ToolBar';
+import { ViewControls } from './components/ViewControls';
+import { convertAndDownload } from '@/lib/bloom-api';
 import {
   canvasToPdf, displayBoxToPage, pdfToCanvas, pdfBoxToCanvasRect, hexToRGB,
   hitTestTextLine, findNearestTextLine, caretIndexFromLineX,
@@ -29,17 +32,15 @@ import {
 } from './utils';
 import { PDFRef, getPageContentBytes, interpretPage, findTextMatches, textMatchBounds, buildDisplayListIndex, hitTestDisplayList, isSelectableDisplayItem, EditorHistory, captureHistoryEntry, restoreAnnotSnapshot, parseOverlaySnapshot, deleteObject, visualFontSize, resolveRunStyleFlags, transformObject, applyObjectTransform, distributeTextChangeToSegments, segmentAtIndex, createVisualSignature, hitTestSignature, moveSignature, resizeSignature, rotateSignature, setSignatureOpacity, setSignatureLocked, deleteSignature, updateSignature, getSignatureLibrary, DEFAULT_SIGNATURE_SIZE, detectSignatureFieldsOnPage, hitTestSignatureField, createSignatureFieldAtPoint, applySignatureFieldAppearanceAsync, getCertificateManager, signDocumentCryptographic, validateDocumentSignatures, enableLongTermValidation, getLtvStatus, listManagedSignatures, buildRevisionViewer, lockSignaturesAfterSigning, pushRecentSignatureId, orderLibraryByRecent, SIGNATURE_SHORTCUTS } from '@/engine';
 import type { QuadTree, SelectableItem, EditableObject } from '@/engine';
-import { DEFAULT_TEXT_BOX_STYLE, insertTextBox, layoutTextBox, resolveTextBoxStyle, textBoxCssFamily, unsupportedStandardFontChars, type TextBoxAlign, type TextBoxList, type TextBoxStyle } from '@/engine/editor/text-box';
+import { DEFAULT_TEXT_BOX_STYLE, insertTextBox, layoutTextBox, loadTextBoxFonts, resolveTextBoxStyle, unsupportedTextBoxChars, textBoxCssFamily, unsupportedStandardFontChars, type TextBoxAlign, type TextBoxList, type TextBoxStyle } from '@/engine/editor/text-box';
 
 /** Warning for typed characters the PDF can't carry (written as '?'). */
 const unsupportedCharsWarning = (chars: string[]) =>
-  `Some characters you typed (${chars.slice(0, 6).join(' ')}${chars.length > 6 ? ' …' : ''}) aren't in this PDF's fonts, and fonts for scripts like Hindi can't be embedded yet, so they'll appear as "?" in the downloaded file.`;
+  `Some characters you typed (${chars.slice(0, 6).join(' ')}${chars.length > 6 ? ' …' : ''}) aren't in any font this editor has, so they'll appear as "?" in the downloaded file.`;
 import { TextBoxPreview } from './components/TextBoxPreview';
 import { findMatchingFlowLine } from './flowLineMatch';
 import { getPdfBackend } from '@/workers/pdf/client';
 
-import { Toolbar } from './components/Toolbar';
-import { ToolsSidebar } from './components/ToolsSidebar';
 import { PropertiesSidebar } from './components/PropertiesSidebar';
 import { EditableLineBox, type OverlaySegmentStyle } from './components/EditableLineBox';
 import { LinkPopover, type LinkPopoverMode } from './components/LinkPopover';
@@ -56,8 +57,8 @@ import { ConfirmDialogHost, confirmDialog, noticeDialog } from './components/Con
 import { SignedCompressDialog, type SignedCompressChoice } from './components/SignedCompressDialog';
 import { ThumbnailsSidebar } from './components/ThumbnailsSidebar';
 import { FindReplacePanel } from './components/FindReplacePanel';
-import { StatusBar } from './components/StatusBar';
 import { ExportPanel } from './components/ExportPanel';
+import { FormFieldsLayer } from './components/FormFieldsLayer';
 import { isEncryptedDocument, pdfBytesForConversion } from './export-formats';
 import { PasswordDialog } from './components/PasswordDialog';
 import { SecurityPanel } from './components/SecurityPanel';
@@ -343,6 +344,10 @@ const LINK_NEEDS_SELECTION = 'Select the text you want to link first, then choos
 /** Style a new text box starts with. */
 const DEFAULT_TEXT_STYLE = { fontFamily: 'Helvetica', fontSize: 12, color: '#000000' } as const;
 
+/** Thumbnails are shown about 170 px wide; draw them a little larger so they stay sharp. */
+const thumbnailScale = (page: { mediaBox: { width: number; height: number }; rotate: number }) =>
+  Math.min(1, 240 / (page.rotate % 180 === 0 ? page.mediaBox.width : page.mediaBox.height));
+
 export default function EditorPage() {
   const router = useRouter();
 
@@ -369,8 +374,10 @@ export default function EditorPage() {
   const [activeTool, setActiveTool] = useState<EditorTool>('text');
   /** Redaction marks placed on the current page and not applied yet. */
   const [redactionMarkCount, setRedactionMarkCount] = useState(0);
-  const [isPanelOpen, setIsPanelOpen] = useState(true);
   const isMobile = useIsMobile();
+  const [panelChoice, setIsPanelOpen] = useState<boolean | null>(null);
+  /** Options start open beside the page, and closed on phones where they would cover it. */
+  const isPanelOpen = panelChoice ?? !isMobile;
   const [showMobileThumbnails, setShowMobileThumbnails] = useState(false);
   const [selectedLine, setSelectedLine] = useState<TextLine | null>(null);
   const [editingLineState, setEditingLineState] = useState<TextLine | null>(null);
@@ -533,7 +540,10 @@ export default function EditorPage() {
   const spatialIndexRef = useRef<QuadTree<SelectableItem> | null>(null);
 
   // AcroForm fields on current page
+  const [, setTextBoxFontsVersion] = useState(0);
   const [formFields, setFormFields] = useState<AcroFormWidget[]>([]);
+  const formEditPendingRef = useRef(false);
+  const [formEditPending, setFormEditPending] = useState(false);
   const [selectedFormField, setSelectedFormField] = useState<AcroFormWidget | null>(null);
   const [formFieldDraft, setFormFieldDraft] = useState('');
   /** Auto-detected PDF tables (grid of text cells). */
@@ -571,7 +581,6 @@ export default function EditorPage() {
   const [textLineHeight, setTextLineHeight] = useState<number>(DEFAULT_TEXT_BOX_STYLE.lineHeight);
   const [textLetterSpacing, setTextLetterSpacing] = useState<number>(0);
   const [textList, setTextList] = useState<TextBoxList>('none');
-  const [saveMode, setSaveMode] = useState<'quick' | 'optimized'>('optimized');
   const [isDirty, setIsDirtyState] = useState(false);
   /**
    * True right after a digital signature (or LTV) is written: doc.rawBytes is
@@ -1305,10 +1314,9 @@ export default function EditorPage() {
         for (let i = 0; i < doc!.pages.length; i++) {
           if (cancelled) break;
           sources.push(pageContentStreams(doc!, i));
-          // Render at 15% scale for a quick thumbnail
-          const res = await engine.renderPage(doc!, i, { scale: 0.15, renderText: true, renderPaths: true, renderImages: true });
+          const res = await engine.renderPage(doc!, i, { scale: thumbnailScale(doc!.pages[i]), renderText: true, renderPaths: true, renderImages: true });
           if (cancelled) break;
-          thumbs.push(res.canvas.toDataURL('image/jpeg', 0.6));
+          thumbs.push(res.canvas.toDataURL('image/jpeg', 0.8));
         }
         if (!cancelled) {
           thumbnailSourcesRef.current = sources;
@@ -1344,9 +1352,9 @@ export default function EditorPage() {
         const now = pageContentStreams(doc, i);
         if (now.length === sources[i].length && now.every((s, k) => s === sources[i][k])) continue;
         try {
-          const res = await engineRef.current!.renderPage(doc, i, { scale: 0.15, renderText: true, renderPaths: true, renderImages: true });
+          const res = await engineRef.current!.renderPage(doc, i, { scale: thumbnailScale(doc.pages[i]), renderText: true, renderPaths: true, renderImages: true });
           if (cancelled) return;
-          updated.set(i, { url: res.canvas.toDataURL('image/jpeg', 0.6), source: now });
+          updated.set(i, { url: res.canvas.toDataURL('image/jpeg', 0.8), source: now });
         } catch (e) {
           console.warn('[Editor] Thumbnail refresh failed:', e);
         }
@@ -1756,43 +1764,6 @@ export default function EditorPage() {
 
     // ── Table cell overlays (auto-detected grids) disabled for cleaner UI ──
 
-    // ── AcroForm field overlays (Select + Text tools) ──
-    if ((activeTool === 'select' || activeTool === 'text') && formFields.length > 0 && renderResult && !editingLine) {
-      ctx.save();
-      ctx.scale(dpr, dpr);
-      for (const field of formFields) {
-        const r = field.rect;
-        if (!r) continue;
-        const topLeft = pdfToCanvas(
-          r.x, r.y + r.height,
-          scale, renderResult.pageHeight, mediaBox.x, mediaBox.y,
-        );
-        const bottomRight = pdfToCanvas(
-          r.x + r.width, r.y,
-          scale, renderResult.pageHeight, mediaBox.x, mediaBox.y,
-        );
-        const boxX = topLeft.cssX;
-        const boxY = topLeft.cssY;
-        const boxW = bottomRight.cssX - topLeft.cssX;
-        const boxH = bottomRight.cssY - topLeft.cssY;
-        const selected = selectedFormField?.ref.toKey() === field.ref.toKey();
-        ctx.strokeStyle = selected ? '#f59e0b' : 'rgba(245,158,11,0.45)';
-        ctx.lineWidth = selected ? 2 : 1;
-        ctx.setLineDash(selected ? [] : [4, 3]);
-        ctx.fillStyle = selected ? 'rgba(245,158,11,0.12)' : 'rgba(245,158,11,0.04)';
-        ctx.fillRect(boxX, boxY, boxW, boxH);
-        ctx.strokeRect(boxX, boxY, boxW, boxH);
-        ctx.setLineDash([]);
-        if (selected || boxH > 14) {
-          ctx.font = '600 10px Inter, system-ui, sans-serif';
-          ctx.fillStyle = '#f59e0b';
-          const label = field.fieldName || field.fieldType;
-          ctx.fillText(label, boxX + 3, boxY + 11);
-        }
-      }
-      ctx.restore();
-    }
-
     // ── Link annotation overlays (only after "Scan for links") ──
     if (
       linksHighlighted
@@ -1931,7 +1902,7 @@ export default function EditorPage() {
         ctx.restore();
       }
     }
-  }, [selectedDrawing, editingLine, editText, caretPos, renderResult, doc, currentPage, scale, drawnPaths, activeTool, displayItems, selectedDisplayItem, formFields, selectedFormField, editOffsetCss, editManualSize, editStyleOverrides, editSel, textFontSize, textUnderline, textColor, strokePaths, pageLinks, selectedLink, linksHighlighted, detectedTables, activeTableId]);
+  }, [selectedDrawing, editingLine, editText, caretPos, renderResult, doc, currentPage, scale, drawnPaths, activeTool, displayItems, selectedDisplayItem, editOffsetCss, editManualSize, editStyleOverrides, editSel, textFontSize, textUnderline, textColor, strokePaths, pageLinks, selectedLink, linksHighlighted, detectedTables, activeTableId]);
 
   // Re-draw overlay whenever edit state changes
   useEffect(() => { drawOverlay(); }, [drawOverlay]);
@@ -2376,6 +2347,14 @@ export default function EditorPage() {
     }
   }, []);
 
+  /** Text typed into a form field becomes one undo step when the field is left. */
+  const commitFormEdit = useCallback(() => {
+    if (!formEditPendingRef.current) return;
+    formEditPendingRef.current = false;
+    setFormEditPending(false);
+    pushEditorHistory('form-field');
+  }, [pushEditorHistory]);
+
   /**
    * Finish whatever is still being typed. A line edit is saved a moment after
    * the field loses focus, so anything that reads or replaces the document
@@ -2386,9 +2365,10 @@ export default function EditorPage() {
       clearTimeout(blurTimeoutRef.current);
       blurTimeoutRef.current = null;
     }
+    commitFormEdit();
     await handleEditSubmit(true);
     await committingPromiseRef.current;
-  }, [handleEditSubmit]);
+  }, [handleEditSubmit, commitFormEdit]);
 
   // ── Edit cancel — discard overlay only; PDF untouched until commit ──
   const handleEditCancel = useCallback(async () => {
@@ -2438,7 +2418,6 @@ export default function EditorPage() {
   const handleFormFieldSelect = useCallback((field: AcroFormWidget) => {
     setSelectedFormField(field);
     setFormFieldDraft(typeof field.value === 'string' ? field.value : '');
-    setActiveTool('select');
   }, []);
 
   /** Place active library signature into a PDF /FT Sig field (writes /AP). */
@@ -2670,33 +2649,32 @@ export default function EditorPage() {
     }
   }, [doc, refreshMultiSigPanel]);
 
-  const handleFormFieldChange = useCallback((value: string) => {
-    setFormFieldDraft(value);
-    if (!doc || !selectedFormField || !engineRef.current) return;
+  const changeFormField = useCallback((field: AcroFormWidget, value: string) => {
+    if (!doc || !engineRef.current || field.readOnly) return;
     const engine = engineRef.current;
-    if (selectedFormField.readOnly) return;
-    if (selectedFormField.fieldType === 'Btn') {
-      const checked = value === 'true' || value === 'Yes' || value === 'On';
-      engine.setButtonFieldValue(doc, selectedFormField, checked);
-      setFormFields(prev => prev.map(f =>
-        f.ref.toKey() === selectedFormField.ref.toKey() ? { ...f, value: checked } : f,
-      ));
-      // Keep the selected field in sync so the toggle label flips each click.
-      setSelectedFormField({ ...selectedFormField, value: checked });
-    } else if (selectedFormField.fieldType === 'Ch') {
-      engine.setChoiceFieldValue(doc, selectedFormField, value);
-      setFormFields(prev => prev.map(f =>
-        f.ref.toKey() === selectedFormField.ref.toKey() ? { ...f, value } : f,
-      ));
+    const isButton = field.fieldType === 'Btn';
+    const next = isButton ? value === 'true' || value === 'Yes' || value === 'On' : value;
+    if (isButton) engine.setButtonFieldValue(doc, field, next as boolean);
+    else if (field.fieldType === 'Ch') engine.setChoiceFieldValue(doc, field, value);
+    else engine.setFormFieldValue(doc, field, value);
+    const updated = { ...field, value: next };
+    setFormFieldDraft(isButton ? '' : value);
+    setSelectedFormField(updated);
+    setFormFields(prev => prev.map(f => f.ref.toKey() === field.ref.toKey() ? updated : f));
+    if (field.fieldType === 'Tx') {
+      // One undo step for everything typed before leaving the field.
+      formEditPendingRef.current = true;
+      setFormEditPending(true);
     } else {
-      engine.setFormFieldValue(doc, selectedFormField, value);
-      setFormFields(prev => prev.map(f =>
-        f.ref.toKey() === selectedFormField.ref.toKey() ? { ...f, value } : f,
-      ));
+      pushEditorHistory('form-field');
     }
     // Redraw so the regenerated appearance (and radio siblings) show on the canvas.
     bumpRender();
-  }, [doc, selectedFormField, bumpRender]);
+  }, [doc, bumpRender, pushEditorHistory]);
+
+  const handleFormFieldChange = useCallback((value: string) => {
+    if (selectedFormField) changeFormField(selectedFormField, value);
+  }, [selectedFormField, changeFormField]);
 
   // ── Document-wide search ──
   // Derived from the document during render. Content edits mutate `doc` in
@@ -2846,34 +2824,43 @@ export default function EditorPage() {
   }, [doc, findText, replaceText, caseSensitive, pushEditorHistory]);
 
   const handleRecognizeText = useCallback(async () => {
-    if (!doc || !engineRef.current || !pdfCanvasRef.current) return;
+    if (!doc || !engineRef.current) return;
     try {
       setIsSaving(true);
       setError(null);
       const { createDefaultOcrAdapter, canvasToImageData, mapOcrWordsToPdf } = await import('@/lib/ocr/adapter');
       const adapter = createDefaultOcrAdapter();
-      const canvas = pdfCanvasRef.current;
-      const imageData = canvasToImageData(canvas);
-      const words = await adapter.recognize(imageData);
       const page = doc.pages[currentPage];
-      const dpr = window.devicePixelRatio || 1;
-      const mapped = mapOcrWordsToPdf(words, page.mediaBox.height, scale, page.mediaBox.y, dpr, page.mediaBox.x);
+      // Draw the page at about 200 dpi: on-screen zoom is too coarse to read well.
+      const { canvas, pageWidth, pageHeight } = await engineRef.current.renderPage(doc, currentPage, {
+        scale: Math.min(3, 3200 / Math.max(page.mediaBox.width, page.mediaBox.height)),
+        renderText: true, renderPaths: true, renderImages: true,
+      });
+      let words: Awaited<ReturnType<typeof adapter.recognize>>;
+      try {
+        words = await adapter.recognize(canvasToImageData(canvas));
+      } finally {
+        await adapter.terminate?.();
+      }
+      const mapped = mapOcrWordsToPdf(words, pageHeight, canvas.width / pageWidth, page.mediaBox.y, 1, page.mediaBox.x);
       if (mapped.length > 0) {
+        await loadTextBoxFonts(mapped.map(w => w.text).join(' '), {});
         await engineRef.current.insertInvisibleTextLayer(doc, currentPage, mapped);
+        pushEditorHistory('recognize-text');
         setIsDirty(true);
         setRenderKey(k => k + 1);
         setError(null);
         // Brief success via status — reuse error toast style as info
         console.log(`[OCR] Inserted ${mapped.length} words as invisible text`);
       } else {
-        setError('OCR found no text on this page. Try a clearer scan or higher zoom.');
+        setError('No text was found on this page. Try a clearer scan.');
       }
     } catch (e) {
       setError(actionErrorMessage('Couldn\'t recognize text on this page', e));
     } finally {
       setIsSaving(false);
     }
-  }, [doc, currentPage, scale]);
+  }, [doc, currentPage, pushEditorHistory, setIsDirty]);
 
   const handleFlattenForms = useCallback(async () => {
     if (!doc || !engineRef.current || formFields.length === 0) return;
@@ -3047,6 +3034,28 @@ export default function EditorPage() {
     return { text: line.text.slice(start, end), line, start, end };
   }, [renderResult]);
 
+  /** Put a saved signature on the page, centred on (x, y). */
+  const placeSignature = useCallback((libraryId: string, x: number, y: number) => {
+    const entry = getSignatureLibrary().get(libraryId);
+    if (!entry) return;
+    const scaleFit = Math.min(1, DEFAULT_SIGNATURE_SIZE.width / Math.max(entry.width, 1));
+    const width = Math.max(40, entry.width * scaleFit);
+    const height = Math.max(24, entry.height * scaleFit);
+    const sig = createVisualSignature({
+      pageIndex: currentPage,
+      x,
+      y,
+      appearanceId: entry.id,
+      appearanceType: entry.source === 'draw' ? 'drawn' : entry.source === 'typed' ? 'typed' : 'uploaded',
+      width,
+      height,
+    });
+    pushSignatureSnapshot([...signaturesRef.current, sig], 'add-signature');
+    setSelectedSignatureId(sig.id);
+    setActiveLibraryId(entry.id);
+    pushRecentSignatureId(entry.id);
+  }, [currentPage, pushSignatureSnapshot]);
+
   // ── Canvas click handler — caret-based, no boxes ──
   /** Add a text box and put the cursor in it, styled like `like` or with the defaults. */
   const startTextBox = useCallback((pdfX: number, pdfY: number, text: string, like?: TextLine) => {
@@ -3135,16 +3144,6 @@ export default function EditorPage() {
         }
       }
       setSelectedDrawing(null);
-
-      // Click a form field box → select it for editing
-      if (formFields.length > 0 && engineRef.current) {
-        const formHit = engineRef.current.hitTestFormField(formFields, pdfX, pdfY);
-        if (formHit) {
-          if (editingLine) void handleEditSubmit(false);
-          handleFormFieldSelect(formHit);
-          return;
-        }
-      }
 
       // Ctrl/Cmd+click opens an existing link (Acrobat-like)
       if ((e.ctrlKey || e.metaKey) && engineRef.current) {
@@ -3336,11 +3335,15 @@ export default function EditorPage() {
         return;
       }
 
-      // Deselect signature if clicking empty canvas space (signatures are placed via drag & drop from library)
+      // A click on an empty spot first deselects; otherwise it places the chosen signature.
+      if (activeLibraryId && !selectedSignatureId && !selectedPdfSigFieldId) {
+        placeSignature(activeLibraryId, pdfX, pdfY);
+        return;
+      }
       setSelectedSignatureId(null);
       setSelectedPdfSigFieldId(null);
     }
-  }, [renderResult, doc, currentPage, scale, activeTool, editingLine, handleEditSubmit, beginEditSession, highlightColor, formFields, handleFormFieldSelect, linksHighlighted, linkPopoverMode, resolveLinkDisplay, pdfSignatureFields, placeLibrarySignatureIntoField, pushEditorHistory, startTextBox, selectedDisplayItem, activeFloatingTextId, activeFloatingImageId, selectedSignatureId, selectedDrawing]);
+  }, [renderResult, doc, currentPage, scale, activeTool, editingLine, handleEditSubmit, beginEditSession, highlightColor, linksHighlighted, linkPopoverMode, resolveLinkDisplay, pdfSignatureFields, placeLibrarySignatureIntoField, pushEditorHistory, startTextBox, selectedDisplayItem, activeFloatingTextId, activeFloatingImageId, selectedSignatureId, selectedDrawing, activeLibraryId, selectedPdfSigFieldId, placeSignature]);
 
   // Double-click in select mode → enter text edit
   const handleCanvasDoubleClick = useCallback((e: React.MouseEvent) => {
@@ -3495,27 +3498,8 @@ export default function EditorPage() {
       mediaBox.x, mediaBox.y,
     );
 
-    const maxW = DEFAULT_SIGNATURE_SIZE.width;
-    const scaleFit = Math.min(1, maxW / Math.max(entry.width, 1));
-    const w = Math.max(40, entry.width * scaleFit);
-    const h = Math.max(24, entry.height * scaleFit);
-
-    const sig = createVisualSignature({
-      pageIndex: currentPage,
-      x: pdfX,
-      y: pdfY,
-      appearanceId: entry.id,
-      appearanceType:
-        entry.source === 'draw' ? 'drawn' : entry.source === 'typed' ? 'typed' : 'uploaded',
-      width: w,
-      height: h,
-    });
-
-    pushSignatureSnapshot([...signaturesRef.current, sig], 'add-signature');
-    setSelectedSignatureId(sig.id);
-    setActiveLibraryId(entry.id);
-    pushRecentSignatureId(entry.id);
-  }, [doc, renderResult, currentPage, scale, pushSignatureSnapshot, updateFloatingImages]);
+    placeSignature(entry.id, pdfX, pdfY);
+  }, [doc, renderResult, currentPage, scale, placeSignature, updateFloatingImages]);
 
   const applyEraser = useCallback((x: number, y: number, opts?: { deferAnnotRender?: boolean }) => {
     const eraserRadius = eraserSize / 2;
@@ -3753,9 +3737,7 @@ export default function EditorPage() {
 
         for (const ft of fTexts) {
           if (!ft.text.trim()) continue;
-          const rgb = hexToRGB(ft.color);
-
-          void rgb;
+          await loadTextBoxFonts(ft.text, resolveTextBoxStyle(ft));
           newContentBytes = insertTextBox(
             newContentBytes, page, doc.objects,
             ft.text, resolveTextBoxStyle(ft), ft.pdfX, ft.pdfY + ft.fontSize, ft.pdfWidth,
@@ -3978,6 +3960,7 @@ export default function EditorPage() {
 
       for (const ft of texts) {
         if (!ft.text.trim()) continue;
+        await loadTextBoxFonts(ft.text, resolveTextBoxStyle(ft));
         newContentBytes = insertTextBox(
           newContentBytes, page, exportDoc.objects,
           ft.text, resolveTextBoxStyle(ft), ft.pdfX, ft.pdfY + ft.fontSize, ft.pdfWidth,
@@ -4207,6 +4190,7 @@ export default function EditorPage() {
       if (eraseChangedRef.current) {
         // Also capture overlay path erasures via current drawnPaths state
         pushEditorHistory('erase');
+        setIsDirty(true);
         eraseChangedRef.current = false;
       }
       return;
@@ -4233,6 +4217,7 @@ export default function EditorPage() {
           pushEditorHistory('draw-shape', { drawnPaths: next });
           return next;
         });
+        setIsDirty(true);
       }
       shapeStartRef.current = null;
       shapeEndRef.current = null;
@@ -4260,6 +4245,7 @@ export default function EditorPage() {
         pushEditorHistory(activeTool === 'highlight' ? 'highlight-stroke' : 'draw-stroke', { drawnPaths: next });
         return next;
       });
+      setIsDirty(true);
     }
     currentDrawPath.current = [];
     drawDraggedRef.current = false;
@@ -4376,7 +4362,9 @@ export default function EditorPage() {
       return;
     }
     setActiveTool(tool);
-  }, [scanPageLinks]);
+    // On phones the options cover the page: open them only where they come first.
+    setIsPanelOpen(!isMobile || !['select', 'text', 'addtext'].includes(tool));
+  }, [scanPageLinks, isMobile]);
 
   const handleApplyRedactions = useCallback(async () => {
     if (!doc || !engineRef.current) return;
@@ -4999,6 +4987,23 @@ export default function EditorPage() {
     setScale(s => Math.max(0.5, Math.round((s - 0.25) * 100) / 100));
   }, []);
 
+  const fitWidth = useCallback(() => {
+    const viewport = scrollViewportRef.current;
+    const page = doc?.pages[currentPage];
+    if (!viewport || !page) return;
+    const width = page.rotate % 180 === 0 ? page.mediaBox.width : page.mediaBox.height;
+    const margin = isMobile ? 16 : 64;
+    setScale(Math.min(4, Math.max(0.5, Math.floor(((viewport.clientWidth - margin) / width) * 100) / 100)));
+  }, [doc, currentPage, isMobile]);
+
+  /** A page whose content is one big picture, with no text to click on. */
+  const isScannedPage = useMemo(() => {
+    if (!renderResult || renderResult.textLines.length > 0) return false;
+    const area = renderResult.pageWidth * renderResult.pageHeight;
+    return displayItems.some(item => item.type === 'image' && Math.abs(item.width * item.height) > area * 0.5);
+  }, [renderResult, displayItems]);
+  const [scanHintDismissed, setScanHintDismissed] = useState(false);
+
   // On phones, open the document fitted to the screen width instead of at 100%.
   const fittedDocRef = useRef<PDFDocumentData | null>(null);
   useEffect(() => {
@@ -5462,7 +5467,7 @@ export default function EditorPage() {
           floatingTextsRef.current,
           floatingImagesRef.current
         );
-        bytes = await getPdfBackend().save(exportDoc, saveMode);
+        bytes = await getPdfBackend().save(exportDoc, 'optimized');
       }
       const blob = new Blob([bytes as unknown as BlobPart], { type: 'application/pdf' });
       const url = URL.createObjectURL(blob);
@@ -5483,7 +5488,27 @@ export default function EditorPage() {
     } finally {
       setIsSaving(false);
     }
-  }, [settleEdits, doc, currentPage, fileName, saveMode, setIsDirty, createExportDocWithOverlays]);
+  }, [settleEdits, doc, currentPage, fileName, setIsDirty, createExportDocWithOverlays]);
+
+  /** One click to an editable Word file of the whole document. */
+  const handleDownloadWord = useCallback(async () => {
+    try {
+      setIsSaving(true);
+      setError(null);
+      const { blob, filename } = await convertAndDownload(await getPdfBytesForConvert(), fileName || 'document.pdf', 'docx');
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      console.error('[Editor] Word download failed:', e);
+      setError(actionErrorMessage('Couldn\'t make the Word file', e));
+    } finally {
+      setIsSaving(false);
+    }
+  }, [fileName, getPdfBytesForConvert]);
 
   // ── Compressed Download ──
 
@@ -5926,9 +5951,9 @@ export default function EditorPage() {
       if (focusedTag === 'INPUT' || focusedTag === 'TEXTAREA' || focusedTag === 'SELECT') return;
       if ((document.activeElement as HTMLElement | null)?.isContentEditable) return;
 
-      if (e.key === 'ArrowLeft' || e.key === 'ArrowUp' || e.key === 'PageUp') {
+      if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
         e.preventDefault(); goToPrev();
-      } else if (e.key === 'ArrowRight' || e.key === 'ArrowDown' || e.key === 'PageDown') {
+      } else if (e.key === 'ArrowRight' || e.key === 'PageDown') {
         e.preventDefault(); goToNext();
       } else if (e.key === '+' || e.key === '=') {
         if (e.metaKey || e.ctrlKey) { e.preventDefault(); zoomIn(); }
@@ -6285,292 +6310,60 @@ export default function EditorPage() {
   return (
     <div className="flex flex-col h-screen font-sans bg-surface text-app selection:bg-primary/30 overflow-hidden">
 
-      {/* ── Top toolbar ── */}
-      <Toolbar
+      <Header
         fileName={fileName}
         isDirty={isDirty}
-        currentPage={currentPage}
-        totalPages={totalPages}
-        scale={scale}
-        drawnPaths={drawnPaths}
         isSaving={isSaving}
-        canUndo={canUndo || (!!editingLine && editText !== editingLine.text)}
+        canUndo={canUndo || formEditPending || (!!editingLine && editText !== editingLine.text)}
         canRedo={canRedo}
+        isSearchOpen={isSearchOpen}
+        doc={doc}
         onClose={handleClose}
-        onPrevPage={goToPrev}
-        onNextPage={goToNext}
-        onZoomIn={zoomIn}
-        onZoomOut={zoomOut}
         onUndo={handleUndo}
         onRedo={handleRedo}
-        onClearPaths={() => {
-          setDrawnPaths([]);
-          drawnPathsRef.current = [];
-          if (doc && engineRef.current) {
-            const page = doc.pages[currentPage];
-            engineRef.current.clearMarkupAnnotationsOnPage(page.dict, doc.objects);
-          }
-          pushEditorHistory('clear-markup', { drawnPaths: [] });
-          setIsDirty(true);
-          setRenderKey(k => k + 1);
-        }}
-        onDownload={handleDownload}
-        saveMode={saveMode}
-        onSaveModeChange={setSaveMode}
-        isSearchOpen={isSearchOpen}
         onToggleSearch={() => setIsSearchOpen(!isSearchOpen)}
-        onExport={() => setShowExportPanel(true)}
-        doc={doc}
+        onDownload={handleDownload}
+        onDownloadWord={() => void handleDownloadWord()}
         onCompressedDownload={handleCompressedDownload}
+        onMoreFormats={() => setShowExportPanel(true)}
+      />
+
+      <ToolBar
+        activeTool={activeTool}
+        setActiveTool={selectTool}
+        onAddImage={() => {
+          replacingImageIdRef.current = null;
+          replacingEmbeddedImageRef.current = null;
+          fileInputRef.current?.click();
+        }}
+        isPanelOpen={isPanelOpen}
+        onTogglePanel={() => setIsPanelOpen(!isPanelOpen)}
+        isMobile={isMobile}
       />
 
       <div className="flex-1 flex relative min-h-0 overflow-hidden">
 
-        {/* ── Left sidebar (Tools only) — on mobile renders as fixed bottom strip ── */}
-        <ToolsSidebar
-          activeTool={activeTool}
-          setActiveTool={selectTool}
-          highlightColor={highlightColor}
-          isPanelOpen={isPanelOpen}
-          onTogglePanel={() => setIsPanelOpen(v => !v)}
-          isMobile={isMobile}
-        />
-
-        {/* ── Left Sidebar (Properties / Security) ── */}
-        {isPanelOpen && (
-          activeTool === 'security' ? (
-            <SecurityPanel
-              doc={doc}
-              engine={engineModule}
-              onDocChange={(d) => {
-                setDoc(d);
-                setIsDirty(true);
-              }}
-              markDirty={() => setIsDirty(true)}
-              onClose={() => setIsPanelOpen(false)}
-              isMobile={isMobile}
-            />
-          ) : (
-            <PropertiesSidebar
-              activeTool={activeTool}
-              setActiveTool={selectTool}
-              onClose={() => setIsPanelOpen(false)}
-              selectedRun={selectedLine?.runs[0] ?? null}
-          textFontFamily={textFontFamily}
-          setTextFontFamily={handleTextFontFamily}
-          textFontSize={textFontSize}
-          setTextFontSize={handleTextFontSize}
-          textBold={textBold}
-          setTextBold={handleTextBold}
-          textItalic={textItalic}
-          setTextItalic={handleTextItalic}
-          textUnderline={textUnderline}
-          setTextUnderline={handleTextUnderline}
-          textColor={textColor}
-          setTextColor={handleTextColor}
-          textAlign={textAlign}
-          setTextAlign={handleTextAlign}
-          textStrikethrough={textStrikethrough}
-          setTextStrikethrough={handleTextStrikethrough}
-          textHighlight={textHighlight}
-          setTextHighlight={handleTextHighlight}
-          textLineHeight={textLineHeight}
-          setTextLineHeight={handleTextLineHeight}
-          textLetterSpacing={textLetterSpacing}
-          setTextLetterSpacing={handleTextLetterSpacing}
-          textList={textList}
-          setTextList={handleTextList}
-          formattingTarget={activeFloatingTextId ? 'textbox' : selectedLine ? 'line' : null}
-          replacingImageIdRef={replacingImageIdRef}
-          fileInputRef={fileInputRef}
-          drawColor={drawColor}
-          setDrawColor={setDrawColor}
-          drawSize={drawSize}
-          setDrawSize={setDrawSize}
-          drawMode={drawMode}
-          setDrawMode={setDrawMode}
-          highlightColor={highlightColor}
-          setHighlightColor={setHighlightColor}
-          highlightSize={highlightSize}
-          setHighlightSize={setHighlightSize}
-          eraserSize={eraserSize}
-          setEraserSize={setEraserSize}
-          pageLinkCount={pageLinks.length}
-          linksHighlighted={linksHighlighted}
-          onScanLinks={scanPageLinks}
-          hasSelectedLink={false}
-          linkCreatePending={linkCreatePending}
-          selectedLinkUrl={linkDraftUrl}
-          onSelectedLinkUrlChange={setLinkDraftUrl}
-          onSaveSelectedLink={() => {
-            if (!doc || !engineRef.current) return;
-            const url = linkDraftUrl.trim();
-            if (!url || url === 'https://') return;
-
-            // Create from current text selection / line
-            const line = editAnchorLineRef.current ?? selectedLine ?? editingLine;
-            if (!line) {
-              void noticeDialog({ title: 'Select text first', description: LINK_NEEDS_SELECTION });
-              return;
-            }
-            const sel = editSelRef.current;
-            let start = 0;
-            let end = line.text.length;
-            if (editingLine && sel.end > sel.start) {
-              start = sel.start;
-              end = sel.end;
-            } else if (editingLine) {
-              const range = resolveEditStyleRange(line, sel.start, sel.end);
-              start = range.start;
-              end = range.end;
-            }
-            try {
-              const ref = engineRef.current.addLinkFromLineSelection(
-                doc, currentPage, line, start, end, url,
-              );
-              if (ref) {
-                setLinkCreatePending(false);
-                setLinkDraftUrl('');
-                setLinksHighlighted(true);
-                setIsDirty(true);
-                setRenderKey(k => k + 1);
-              } else {
-                void noticeDialog({ title: 'Select text first', description: LINK_NEEDS_SELECTION });
-              }
-            } catch (err) {
-              console.warn('[Editor] Add link failed:', err);
-            }
-          }}
-          onRemoveSelectedLink={() => {
-            setLinkCreatePending(false);
-            setLinkDraftUrl('');
-          }}
-          onAddLink={() => {
-            const line = editAnchorLineRef.current ?? selectedLine ?? editingLine;
-            // Validate before asking for a URL: while editing, a collapsed caret
-            // has nothing to link.
-            const sel = editSelRef.current;
-            if (!line || (editingLine && sel.end <= sel.start)) {
-              void noticeDialog({ title: 'Select text first', description: LINK_NEEDS_SELECTION });
-              return;
-            }
-            closeLinkPopover();
-            setLinkCreatePending(true);
-            setLinkDraftUrl('https://');
-            setActiveTool('text');
-          }}
-          selectedDisplayItem={selectedDisplayItem}
-          setSelectedDisplayItem={setSelectedDisplayItem}
-          onDeleteSelectedDisplayItem={handleDeleteSelectedDisplayItem}
-          onReplaceSelectedImage={handleReplaceEmbeddedImage}
-          onCopySelectedImage={handleCopyEmbeddedImage}
-          onClearImageReplaceMode={() => { replacingEmbeddedImageRef.current = null; }}
-          displayItems={displayItems}
-          removedImages={removedImages}
-          onRestoreRemovedImage={handleRestoreRemovedImage}
-          onInsertRemovedImage={handleInsertRemovedImage}
-          onDeleteRemovedImage={handleDeleteRemovedImage}
-          onClearRemovedImages={handleClearRemovedImages}
-          formFields={formFields}
-          selectedFormField={selectedFormField}
-          formFieldDraft={formFieldDraft}
-          onFormFieldSelect={handleFormFieldSelect}
-          onFormFieldChange={handleFormFieldChange}
-          onFlattenForms={handleFlattenForms}
-          onDuplicateLineBelow={handleDuplicateLineBelow}
-          onRecognizeText={() => void handleRecognizeText()}
-          redactionMarkCount={redactionMarkCount}
-          onApplyRedactions={() => void handleApplyRedactions()}
-          tableInfo={selectedTableCell ? {
-            rows: selectedTableCell.table.rows,
-            cols: selectedTableCell.table.cols,
-            row: selectedTableCell.cell.row,
-            col: selectedTableCell.cell.col,
-          } : null}
-          onAddTableRow={handleAddTableRow}
-          onAddTableColumn={handleAddTableColumn}
-          watermarkType={watermarkType}
-          setWatermarkType={setWatermarkType}
-          watermarkShapeType={watermarkShapeType}
-          setWatermarkShapeType={setWatermarkShapeType}
-          watermarkShapeColor={watermarkShapeColor}
-          setWatermarkShapeColor={setWatermarkShapeColor}
-          watermarkImageFile={watermarkImageFile}
-          onWatermarkImageUpload={handleWatermarkImageUpload}
-          onWatermarkImageClear={handleWatermarkImageClear}
-          watermarkText={watermarkText}
-          setWatermarkText={setWatermarkText}
-          watermarkFontName={watermarkFontName}
-          setWatermarkFontName={setWatermarkFontName}
-          watermarkOpacity={watermarkOpacity}
-          setWatermarkOpacity={setWatermarkOpacity}
-          watermarkRotation={watermarkRotation}
-          setWatermarkRotation={setWatermarkRotation}
-          watermarkSize={watermarkSize}
-          setWatermarkSize={setWatermarkSize}
-          watermarkPosition={watermarkPosition}
-          setWatermarkPosition={setWatermarkPosition}
-          watermarkBlendMode={watermarkBlendMode}
-          setWatermarkBlendMode={setWatermarkBlendMode}
-          watermarkMosaic={watermarkMosaic}
-          setWatermarkMosaic={setWatermarkMosaic}
-          watermarkPageFrom={watermarkPageFrom}
-          setWatermarkPageFrom={setWatermarkPageFrom}
-          watermarkPageTo={watermarkPageTo}
-          setWatermarkPageTo={setWatermarkPageTo}
-          watermarkLayer={watermarkLayer}
-          setWatermarkLayer={setWatermarkLayer}
-          watermarkColor={watermarkColor}
-          setWatermarkColor={setWatermarkColor}
-          watermarkLivePreview={watermarkLivePreview}
-          setWatermarkLivePreview={setWatermarkLivePreview}
-          onApplyWatermark={handleApplyWatermark}
-          hasScannedWatermarks={detectedWatermarks !== null}
-          detectedWatermarksCount={detectedWatermarks?.length}
-          onScanWatermarks={handleScanWatermarks}
-          onRemoveWatermarks={handleConfirmRemoveWatermarks}
-          onCancelScan={handleCancelScan}
-          // Signature tool
-          signatureLibraryEntries={signatureLibraryEntries}
-          activeLibraryId={activeLibraryId}
-          setActiveLibraryId={setActiveLibraryId}
-          selectedSignatureId={selectedSignatureId}
-          selectedSignature={signatures.find((s) => s.id === selectedSignatureId) ?? null}
-          onOpenSignatureCreate={() => setSignatureCreateOpen(true)}
-          onSignatureDelete={handleSignatureDelete}
-          onSignatureOpacity={handleSignatureOpacity}
-          onSignatureLockToggle={handleSignatureLockToggle}
-          onSignatureRotate={handleSignatureRotate}
-          onLibraryRename={handleLibraryRename}
-          onLibraryDelete={handleLibraryDelete}
-          onLibraryDuplicate={handleLibraryDuplicate}
-          onLibraryFavorite={handleLibraryFavorite}
-          pdfSignatureFields={pdfSignatureFields}
-          selectedPdfSigFieldId={selectedPdfSigFieldId}
-          setSelectedPdfSigFieldId={setSelectedPdfSigFieldId}
-          onPlaceIntoSelectedField={() => {
-            const field = pdfSignatureFields.find((f) => f.id === selectedPdfSigFieldId);
-            if (field) void placeLibrarySignatureIntoField(field);
-          }}
-          certificateIdentities={certificateIdentities}
-          selectedCertificateId={selectedCertificateId}
-          onOpenCertificateImport={() => setCertificateImportOpen(true)}
-          onSelectCertificate={handleSelectCertificate}
-          onCryptographicSign={() => void handleCryptographicSign()}
-          cryptoSignBusy={cryptoSignBusy}
-          enableTimestamp={enableTimestamp}
-          setEnableTimestamp={setEnableTimestamp}
-          onValidateSignatures={() => void handleValidateSignatures()}
-          validationBusy={validationBusy}
-          validationReport={validationReport}
-          onEnableLtv={handleEnableLtv}
-          ltvStatus={ltvStatus}
-          managedSignatures={managedSignatures}
-          revisionEntries={revisionEntries}
-          isMobile={isMobile}
-        />
-      )
-    )}
+        {/* ── Pages (a drawer on phones) ── */}
+        {!isMobile && (
+          <ThumbnailsSidebar
+            totalPages={totalPages}
+            currentPage={currentPage}
+            thumbnails={thumbnails}
+            isGeneratingThumbnails={isGeneratingThumbnails}
+            onPageSelect={(i) => {
+              void goToPage(i);
+            }}
+            onDeletePage={(...args) => void settleEdits().then(() => handleDeletePage(...args))}
+            onInsertBlankPage={(...args) => void settleEdits().then(() => handleInsertBlankPage(...args))}
+            onInsertPdf={(...args) => void settleEdits().then(() => handleInsertPdf(...args))}
+            onRotatePage={(...args) => void settleEdits().then(() => handleRotatePage(...args))}
+            onReorderPages={(...args) => void settleEdits().then(() => handleReorderPages(...args))}
+            onMergePdf={(...args) => void settleEdits().then(() => handleMergePdf(...args))}
+            onSplitCurrentPage={handleSplitCurrentPage}
+            onSplitAllPages={handleSplitAllPages}
+            onRemoveCurrentPage={(...args) => void settleEdits().then(() => handleRemoveCurrentPage(...args))}
+          />
+        )}
 
         <input
           type="file"
@@ -6581,35 +6374,13 @@ export default function EditorPage() {
         />
 
         {/* ── Canvas area ── */}
-        <div
-          ref={scrollViewportRef}
-          className="flex-1 overflow-auto relative checkerboard"
-          style={{ cursor: cursorForTool, touchAction: isMobile ? 'manipulation' : (scale > 1 || spacePanHeld ? 'none' : undefined), paddingBottom: isMobile ? '56px' : undefined }}
-          onPointerDown={handleViewportPointerDown}
-          onPointerMove={handleViewportPointerMove}
-          onPointerUp={handleViewportPointerUp}
-          onPointerCancel={handleViewportPointerUp}
-          onDragOver={(e) => {
-            e.preventDefault();
-            e.dataTransfer.dropEffect = 'copy';
-          }}
-          onDrop={handleCanvasDrop}
-        >
+        <div className="relative flex-1 min-w-0 flex flex-col">
           {/* Floating Search & OCR Panel (viewport-fixed) */}
           {isSearchOpen && (
             <div className="absolute top-4 left-4 right-4 md:left-auto z-40 flex flex-col items-end gap-3 pointer-events-none animate-in fade-in slide-in-from-top-4 duration-200">
-              <div className="pointer-events-auto flex items-center justify-between gap-2 bg-popover backdrop-blur-md px-3 py-2 rounded-xl border border-border shadow-lg w-full md:w-72">
-                <button
-                  onClick={() => void handleRecognizeText()}
-                  data-testid="search-ocr-button"
-                  className="flex items-center gap-2 text-xs font-semibold text-foreground/90 hover:text-primary transition-colors"
-                  title="Recognize text on this page with OCR, for scanned pages"
-                >
-                  <Type size={14} /> Recognize Text (OCR)
-                </button>
-              </div>
-              <div className="pointer-events-auto">
+              <div className="pointer-events-auto w-full md:w-auto">
                 <FindReplacePanel
+                  onRecognizeText={() => void handleRecognizeText()}
                   findText={findText}
                   onFindTextChange={setFindText}
                   replaceText={replaceText}
@@ -6635,17 +6406,32 @@ export default function EditorPage() {
             </div>
           )}
 
+        <div
+          ref={scrollViewportRef}
+          className="flex-1 min-h-0 overflow-auto relative bg-canvas-bg"
+          style={{ cursor: cursorForTool, touchAction: isMobile ? 'manipulation' : (scale > 1 || spacePanHeld ? 'none' : undefined), paddingBottom: isMobile ? '110px' : undefined }}
+          onPointerDown={handleViewportPointerDown}
+          onPointerMove={handleViewportPointerMove}
+          onPointerUp={handleViewportPointerUp}
+          onPointerCancel={handleViewportPointerUp}
+          onDragOver={(e) => {
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'copy';
+          }}
+          onDrop={handleCanvasDrop}
+        >
           {/*
             Centering wrapper: minWidth 100% + width max-content so overflow scroll
             works left/right after zoom (flex justify-center on the scroller breaks scrollLeft).
           */}
           <div
-            className="flex justify-center items-start py-12"
+            className="flex justify-center items-start pt-6 md:pt-8 pb-28"
             style={{ minWidth: '100%', width: 'max-content', minHeight: '100%' }}
           >
           <div
             ref={canvasContainerRef}
             data-testid="page-canvas"
+            data-text-lines={renderResult?.textLines.length ?? 0}
             className="relative inline-block shrink-0 shadow-[0_20px_50px_-12px_rgba(15,23,42,0.18),0_4px_16px_-2px_rgba(0,0,0,0.06),0_0_0_1px_rgba(15,23,42,0.06)] rounded-sm bg-white transition-shadow duration-300"
             style={{ cursor: cursorForTool }}
             onDragOver={(e) => {
@@ -6803,6 +6589,20 @@ export default function EditorPage() {
               );
             })()}
 
+            {renderResult && doc && formFields.length > 0 && !editingLine && (activeTool === 'select' || activeTool === 'text') && (
+              <FormFieldsLayer
+                fields={formFields}
+                mediaBox={doc.pages[currentPage].mediaBox}
+                rotation={doc.pages[currentPage].rotate}
+                scale={scale}
+                selectedKey={selectedFormField?.ref.toKey() ?? null}
+                draft={formFieldDraft}
+                onSelect={handleFormFieldSelect}
+                onChange={changeFormField}
+                onDone={commitFormEdit}
+              />
+            )}
+
             {/* Visual signatures — render above page contents */}
             {renderResult && doc && signatures.filter((s) => s.pageIndex === currentPage).map((sig) => {
               const page = doc.pages[currentPage];
@@ -6933,11 +6733,14 @@ export default function EditorPage() {
                     spellCheck={false}
                     onChange={(e) => {
                       const text = e.target.value;
-                      // Text boxes use Standard 14 fonts (WinAnsi), which have
-                      // no glyphs for other scripts: warn when one is typed.
-                      const unsupported = unsupportedStandardFontChars(text);
-                      if (unsupported.length > unsupportedStandardFontChars(ft.text).length) {
-                        setError(unsupportedCharsWarning(unsupported));
+                      // Other scripts need a bundled font: fetch it, then lay the box
+                      // out again, and say so if no font has the letters typed.
+                      if (unsupportedStandardFontChars(text).length > 0) {
+                        void loadTextBoxFonts(text, st).then(() => {
+                          setTextBoxFontsVersion(v => v + 1);
+                          const missing = unsupportedTextBoxChars(text, st);
+                          if (missing.length > unsupportedTextBoxChars(ft.text, st).length) setError(unsupportedCharsWarning(missing));
+                        });
                       }
                       updateFloatingTexts(prev => prev.map(p => p.id === ft.id ? { ...p, text } : p));
                     }}
@@ -7485,39 +7288,268 @@ export default function EditorPage() {
           </div>
         </div>
 
-        {/* ── Right Sidebar: Page Thumbnails (hidden on mobile, shown via floating button) ── */}
-        {!isMobile && (
-          <ThumbnailsSidebar
-            totalPages={totalPages}
-            currentPage={currentPage}
-            thumbnails={thumbnails}
-            isGeneratingThumbnails={isGeneratingThumbnails}
-            onPageSelect={(i) => {
-              void goToPage(i);
-            }}
-            onDeletePage={(...args) => void settleEdits().then(() => handleDeletePage(...args))}
-            onInsertBlankPage={(...args) => void settleEdits().then(() => handleInsertBlankPage(...args))}
-            onInsertPdf={(...args) => void settleEdits().then(() => handleInsertPdf(...args))}
-            onRotatePage={(...args) => void settleEdits().then(() => handleRotatePage(...args))}
-            onReorderPages={(...args) => void settleEdits().then(() => handleReorderPages(...args))}
-            onMergePdf={(...args) => void settleEdits().then(() => handleMergePdf(...args))}
-            onSplitCurrentPage={handleSplitCurrentPage}
-            onSplitAllPages={handleSplitAllPages}
-            onRemoveCurrentPage={(...args) => void settleEdits().then(() => handleRemoveCurrentPage(...args))}
-          />
-        )}
+          {!isRendering && isScannedPage && !scanHintDismissed && (
+            <div data-testid="scan-hint" className="absolute top-3 left-1/2 -translate-x-1/2 z-20 w-max max-w-[calc(100%-1.5rem)] flex items-center gap-3 pl-4 pr-2 py-2 rounded-xl bg-popover border border-border shadow-[0_8px_24px_-8px_rgba(0,0,0,0.28)] text-[13.5px]">
+              <span>This page is a picture. Read its text to search and edit it.</span>
+              <button type="button" onClick={() => void handleRecognizeText()} className="h-8 px-3 rounded-lg bg-primary text-primary-foreground text-[13px] font-semibold shrink-0">Read text</button>
+              <button type="button" onClick={() => setScanHintDismissed(true)} aria-label="Hide this tip" className="w-8 h-8 flex items-center justify-center rounded-lg text-muted-foreground hover:bg-muted shrink-0"><X size={16} /></button>
+            </div>
+          )}
 
-        {/* ── Mobile: Floating "Pages" button ── */}
-        {isMobile && !showMobileThumbnails && (
-          <button
-            onClick={() => setShowMobileThumbnails(true)}
-            className="fixed bottom-16 right-3 z-30 flex items-center gap-1.5 px-3 py-2 bg-panel/95 backdrop-blur-md border border-app rounded-xl shadow-lg text-app-muted text-xs font-medium hover:text-app transition-colors"
-            title="Show page thumbnails"
-          >
-            <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="2" y="3" width="20" height="18" rx="2"/><line x1="8" y1="3" x2="8" y2="21"/></svg>
-            {totalPages}p
-          </button>
-        )}
+          <ViewControls
+            currentPage={currentPage}
+            totalPages={totalPages}
+            scale={scale}
+            onPrevPage={goToPrev}
+            onNextPage={goToNext}
+            onZoomIn={zoomIn}
+            onZoomOut={zoomOut}
+            onFit={fitWidth}
+            onShowPages={isMobile ? () => setShowMobileThumbnails(true) : undefined}
+            isMobile={isMobile}
+          />
+        </div>
+
+        {/* ── Options for the current tool ── */}
+        {isPanelOpen && (
+          activeTool === 'security' ? (
+            <SecurityPanel
+              doc={doc}
+              engine={engineModule}
+              onDocChange={(d) => {
+                setDoc(d);
+                setIsDirty(true);
+              }}
+              markDirty={() => setIsDirty(true)}
+              onClose={() => setIsPanelOpen(false)}
+              isMobile={isMobile}
+            />
+          ) : (
+            <PropertiesSidebar
+              activeTool={activeTool}
+              onClose={() => setIsPanelOpen(false)}
+              selectedRun={selectedLine?.runs[0] ?? null}
+          textFontFamily={textFontFamily}
+          setTextFontFamily={handleTextFontFamily}
+          textFontSize={textFontSize}
+          setTextFontSize={handleTextFontSize}
+          textBold={textBold}
+          setTextBold={handleTextBold}
+          textItalic={textItalic}
+          setTextItalic={handleTextItalic}
+          textUnderline={textUnderline}
+          setTextUnderline={handleTextUnderline}
+          textColor={textColor}
+          setTextColor={handleTextColor}
+          textAlign={textAlign}
+          setTextAlign={handleTextAlign}
+          textStrikethrough={textStrikethrough}
+          setTextStrikethrough={handleTextStrikethrough}
+          textHighlight={textHighlight}
+          setTextHighlight={handleTextHighlight}
+          textLineHeight={textLineHeight}
+          setTextLineHeight={handleTextLineHeight}
+          textLetterSpacing={textLetterSpacing}
+          setTextLetterSpacing={handleTextLetterSpacing}
+          textList={textList}
+          setTextList={handleTextList}
+          formattingTarget={activeFloatingTextId ? 'textbox' : selectedLine ? 'line' : null}
+          drawColor={drawColor}
+          setDrawColor={setDrawColor}
+          drawSize={drawSize}
+          setDrawSize={setDrawSize}
+          drawMode={drawMode}
+          setDrawMode={setDrawMode}
+          highlightColor={highlightColor}
+          setHighlightColor={setHighlightColor}
+          highlightSize={highlightSize}
+          setHighlightSize={setHighlightSize}
+          eraserSize={eraserSize}
+          setEraserSize={setEraserSize}
+          onClearDrawings={() => {
+          setDrawnPaths([]);
+          drawnPathsRef.current = [];
+          if (doc && engineRef.current) {
+            const page = doc.pages[currentPage];
+            engineRef.current.clearMarkupAnnotationsOnPage(page.dict, doc.objects);
+          }
+          pushEditorHistory('clear-markup', { drawnPaths: [] });
+          setIsDirty(true);
+          setRenderKey(k => k + 1);
+          }}
+          pageLinkCount={pageLinks.length}
+          linksHighlighted={linksHighlighted}
+          onScanLinks={scanPageLinks}
+          linkCreatePending={linkCreatePending}
+          selectedLinkUrl={linkDraftUrl}
+          onSelectedLinkUrlChange={setLinkDraftUrl}
+          onSaveSelectedLink={() => {
+            if (!doc || !engineRef.current) return;
+            const url = linkDraftUrl.trim();
+            if (!url || url === 'https://') return;
+
+            // Create from current text selection / line
+            const line = editAnchorLineRef.current ?? selectedLine ?? editingLine;
+            if (!line) {
+              void noticeDialog({ title: 'Select text first', description: LINK_NEEDS_SELECTION });
+              return;
+            }
+            const sel = editSelRef.current;
+            let start = 0;
+            let end = line.text.length;
+            if (editingLine && sel.end > sel.start) {
+              start = sel.start;
+              end = sel.end;
+            } else if (editingLine) {
+              const range = resolveEditStyleRange(line, sel.start, sel.end);
+              start = range.start;
+              end = range.end;
+            }
+            try {
+              const ref = engineRef.current.addLinkFromLineSelection(
+                doc, currentPage, line, start, end, url,
+              );
+              if (ref) {
+                setLinkCreatePending(false);
+                setLinkDraftUrl('');
+                setLinksHighlighted(true);
+                setIsDirty(true);
+                setRenderKey(k => k + 1);
+              } else {
+                void noticeDialog({ title: 'Select text first', description: LINK_NEEDS_SELECTION });
+              }
+            } catch (err) {
+              console.warn('[Editor] Add link failed:', err);
+            }
+          }}
+          onRemoveSelectedLink={() => {
+            setLinkCreatePending(false);
+            setLinkDraftUrl('');
+          }}
+          onAddLink={() => {
+            const line = editAnchorLineRef.current ?? selectedLine ?? editingLine;
+            // Validate before asking for a URL: while editing, a collapsed caret
+            // has nothing to link.
+            const sel = editSelRef.current;
+            if (!line || (editingLine && sel.end <= sel.start)) {
+              void noticeDialog({ title: 'Select text first', description: LINK_NEEDS_SELECTION });
+              return;
+            }
+            closeLinkPopover();
+            setLinkCreatePending(true);
+            setLinkDraftUrl('https://');
+            setActiveTool('text');
+          }}
+          selectedDisplayItem={selectedDisplayItem}
+          setSelectedDisplayItem={setSelectedDisplayItem}
+          onDeleteSelectedDisplayItem={handleDeleteSelectedDisplayItem}
+          onReplaceSelectedImage={handleReplaceEmbeddedImage}
+          onCopySelectedImage={handleCopyEmbeddedImage}
+          removedImages={removedImages}
+          onRestoreRemovedImage={handleRestoreRemovedImage}
+          onInsertRemovedImage={handleInsertRemovedImage}
+          onDeleteRemovedImage={handleDeleteRemovedImage}
+          onClearRemovedImages={handleClearRemovedImages}
+          formFields={formFields}
+          selectedFormField={selectedFormField}
+          formFieldDraft={formFieldDraft}
+          onFormFieldSelect={handleFormFieldSelect}
+          onFormFieldChange={handleFormFieldChange}
+          onFormFieldDone={commitFormEdit}
+          onFlattenForms={handleFlattenForms}
+          onDuplicateLineBelow={handleDuplicateLineBelow}
+          onRecognizeText={() => void handleRecognizeText()}
+          redactionMarkCount={redactionMarkCount}
+          onApplyRedactions={() => void handleApplyRedactions()}
+          tableInfo={selectedTableCell ? {
+            rows: selectedTableCell.table.rows,
+            cols: selectedTableCell.table.cols,
+            row: selectedTableCell.cell.row,
+            col: selectedTableCell.cell.col,
+          } : null}
+          onAddTableRow={handleAddTableRow}
+          onAddTableColumn={handleAddTableColumn}
+          watermarkType={watermarkType}
+          setWatermarkType={setWatermarkType}
+          watermarkShapeType={watermarkShapeType}
+          setWatermarkShapeType={setWatermarkShapeType}
+          watermarkShapeColor={watermarkShapeColor}
+          setWatermarkShapeColor={setWatermarkShapeColor}
+          watermarkImageFile={watermarkImageFile}
+          onWatermarkImageUpload={handleWatermarkImageUpload}
+          onWatermarkImageClear={handleWatermarkImageClear}
+          watermarkText={watermarkText}
+          setWatermarkText={setWatermarkText}
+          watermarkFontName={watermarkFontName}
+          setWatermarkFontName={setWatermarkFontName}
+          watermarkOpacity={watermarkOpacity}
+          setWatermarkOpacity={setWatermarkOpacity}
+          watermarkRotation={watermarkRotation}
+          setWatermarkRotation={setWatermarkRotation}
+          watermarkSize={watermarkSize}
+          setWatermarkSize={setWatermarkSize}
+          watermarkPosition={watermarkPosition}
+          setWatermarkPosition={setWatermarkPosition}
+          watermarkBlendMode={watermarkBlendMode}
+          setWatermarkBlendMode={setWatermarkBlendMode}
+          watermarkMosaic={watermarkMosaic}
+          setWatermarkMosaic={setWatermarkMosaic}
+          watermarkPageFrom={watermarkPageFrom}
+          setWatermarkPageFrom={setWatermarkPageFrom}
+          watermarkPageTo={watermarkPageTo}
+          setWatermarkPageTo={setWatermarkPageTo}
+          watermarkLayer={watermarkLayer}
+          setWatermarkLayer={setWatermarkLayer}
+          watermarkColor={watermarkColor}
+          setWatermarkColor={setWatermarkColor}
+          watermarkLivePreview={watermarkLivePreview}
+          setWatermarkLivePreview={setWatermarkLivePreview}
+          onApplyWatermark={handleApplyWatermark}
+          hasScannedWatermarks={detectedWatermarks !== null}
+          detectedWatermarksCount={detectedWatermarks?.length}
+          onScanWatermarks={handleScanWatermarks}
+          onRemoveWatermarks={handleConfirmRemoveWatermarks}
+          onCancelScan={handleCancelScan}
+          // Signature tool
+          signatureLibraryEntries={signatureLibraryEntries}
+          activeLibraryId={activeLibraryId}
+          setActiveLibraryId={setActiveLibraryId}
+          selectedSignature={signatures.find((s) => s.id === selectedSignatureId) ?? null}
+          onOpenSignatureCreate={() => setSignatureCreateOpen(true)}
+          onSignatureDelete={handleSignatureDelete}
+          onSignatureOpacity={handleSignatureOpacity}
+          onSignatureLockToggle={handleSignatureLockToggle}
+          onSignatureRotate={handleSignatureRotate}
+          onLibraryRename={handleLibraryRename}
+          onLibraryDelete={handleLibraryDelete}
+          onLibraryDuplicate={handleLibraryDuplicate}
+          onLibraryFavorite={handleLibraryFavorite}
+          pdfSignatureFields={pdfSignatureFields}
+          selectedPdfSigFieldId={selectedPdfSigFieldId}
+          setSelectedPdfSigFieldId={setSelectedPdfSigFieldId}
+          onPlaceIntoSelectedField={() => {
+            const field = pdfSignatureFields.find((f) => f.id === selectedPdfSigFieldId);
+            if (field) void placeLibrarySignatureIntoField(field);
+          }}
+          certificateIdentities={certificateIdentities}
+          selectedCertificateId={selectedCertificateId}
+          onOpenCertificateImport={() => setCertificateImportOpen(true)}
+          onSelectCertificate={handleSelectCertificate}
+          onCryptographicSign={() => void handleCryptographicSign()}
+          cryptoSignBusy={cryptoSignBusy}
+          enableTimestamp={enableTimestamp}
+          setEnableTimestamp={setEnableTimestamp}
+          onValidateSignatures={() => void handleValidateSignatures()}
+          validationBusy={validationBusy}
+          validationReport={validationReport}
+          onEnableLtv={handleEnableLtv}
+          ltvStatus={ltvStatus}
+          managedSignatures={managedSignatures}
+          revisionEntries={revisionEntries}
+          isMobile={isMobile}
+        />
+      )
+    )}
 
         {/* ── Mobile: Thumbnails drawer ── */}
         {isMobile && showMobileThumbnails && (
@@ -7545,20 +7577,9 @@ export default function EditorPage() {
         )}
       </div>
 
-      {/* ── Bottom status bar ── */}
-      <div className="shrink-0">
-        <StatusBar
-          renderResult={renderResult}
-          activeTool={activeTool}
-          selectedText={selectedLine?.text ?? null}
-          doc={doc}
-          totalPages={totalPages}
-        />
-      </div>
-
       {/* Error toast */}
       {error && (
-        <div role="alert" data-testid="error-toast" className="fixed bottom-10 left-1/2 -translate-x-1/2 w-max max-w-[calc(100vw-2rem)] bg-popover border border-destructive/30 text-destructive px-4 py-3 rounded-xl text-sm font-medium flex items-center gap-4 shadow-[0_12px_32px_-8px_rgba(0,0,0,0.25)] z-[100] animate-fade-up">
+        <div role="alert" data-testid="error-toast" className="fixed bottom-20 left-1/2 -translate-x-1/2 w-max max-w-[calc(100vw-2rem)] bg-popover border border-destructive/30 text-destructive px-4 py-3 rounded-xl text-sm font-medium flex items-center gap-4 shadow-[0_12px_32px_-8px_rgba(0,0,0,0.25)] z-[100] animate-fade-up">
           {error}
           <button onClick={() => setError(null)} aria-label="Dismiss" className="text-destructive/80 hover:text-destructive transition-colors shrink-0">
             <X size={16} />

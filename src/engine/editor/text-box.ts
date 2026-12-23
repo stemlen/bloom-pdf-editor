@@ -4,13 +4,17 @@
  * One layout routine feeds both the on-screen preview and the PDF writer, so a
  * box breaks lines, aligns, spaces and decorates text identically in both.
  * Glyph advances come from the Standard 14 AFM metrics, which every PDF viewer
- * ships, so the exported file needs no embedded font and looks the same in
- * any reader.
+ * ships, so Latin text needs no embedded font and looks the same in any
+ * reader. Letters those fonts lack (Hindi, ₹, Greek, …) are drawn from the
+ * bundled fonts, which are embedded; call loadTextBoxFonts() first.
  */
 
 import { PDFDict, PDFName, PDFString, type PDFObject, type PDFPageInfo, PDFRef } from '../types';
 import { resolveRef } from '../parser/parser';
 import { getStandardFont } from '../fonts/standard14';
+import { DEVANAGARI, embedFace, fallbackFamilyFor, fallbackGlyph, getFallbackFace, loadFallbackFonts, type FallbackFace } from '../fonts/embedded-fallback';
+import { shapeText, type ShapedGlyph } from '../fonts/shaper';
+import { getGlyphWidth } from '../fonts/truetype-parser';
 import { serializeToString } from './stream-compiler';
 import { appendIsolatedContent } from '../content/append-isolation';
 
@@ -86,9 +90,9 @@ export function textBoxFace(family: string, bold: boolean, italic: boolean): str
 /** CSS font-family whose metrics match the Standard 14 family. */
 export function textBoxCssFamily(family: string): string {
   switch (textBoxFamily(family)) {
-    case 'Times': return '"Times New Roman", Times, "Liberation Serif", serif';
-    case 'Courier': return '"Courier New", Courier, "Liberation Mono", monospace';
-    default: return 'Helvetica, Arial, "Liberation Sans", sans-serif';
+    case 'Times': return '"Times New Roman", Times, "Liberation Serif", "Bloom Devanagari", serif';
+    case 'Courier': return '"Courier New", Courier, "Liberation Mono", "Bloom Devanagari", monospace';
+    default: return 'Helvetica, Arial, "Liberation Sans", "Bloom Devanagari", sans-serif';
   }
 }
 
@@ -124,9 +128,8 @@ export function encodeWinAnsi(text: string): string {
 
 /**
  * Distinct characters of `text` that no Standard 14 font can show (Devanagari
- * and other non-Latin scripts, emoji, …). Text boxes, and line edits that
- * fall back to Helvetica, write these as '?'. Control characters (line
- * breaks, unmapped-glyph NULs) are ignored.
+ * and other non-Latin scripts, emoji, …). Control characters (line breaks,
+ * unmapped-glyph NULs) are ignored.
  */
 export function unsupportedStandardFontChars(text: string): string[] {
   const out = new Set<string>();
@@ -136,6 +139,56 @@ export function unsupportedStandardFontChars(text: string): string[] {
     if (encodeWinAnsi(ch) === '?') out.add(ch);
   }
   return [...out];
+}
+
+/** Text in one font: WinAnsi bytes, or glyphs of an embedded font. */
+export type TextBoxRun =
+  | { text: string; glyphs?: undefined }
+  | { text: string; face: FallbackFace; glyphs: ShapedGlyph[] };
+
+const faceStyle = (face: string) => ({ bold: face.includes('Bold'), italic: /Italic|Oblique/.test(face) });
+const DEVANAGARI_RUN = new RegExp(`(?:${DEVANAGARI.source}|[\\u200c\\u200d])+`, 'y');
+
+export function textBoxRuns(text: string, face: string): TextBoxRun[] {
+  const out: TextBoxRun[] = [];
+  const { bold, italic } = faceStyle(face);
+  const plain = (ch: string) => {
+    const last = out[out.length - 1];
+    if (last && !last.glyphs) last.text += ch;
+    else out.push({ text: ch });
+  };
+  for (let i = 0; i < text.length;) {
+    const ch = String.fromCodePoint(text.codePointAt(i)!);
+    if (encodeWinAnsi(ch) !== '?') { plain(ch); i += ch.length; continue; }
+    DEVANAGARI_RUN.lastIndex = i;
+    const word = DEVANAGARI_RUN.exec(text)?.[0];
+    const hindi = word ? getFallbackFace('devanagari', bold, false) : null;
+    const shaped = hindi && shapeText(hindi, word!);
+    if (shaped) {
+      out.push({ text: word!, face: hindi, glyphs: shaped });
+      i += word!.length;
+      continue;
+    }
+    const other = fallbackGlyph(fallbackFamilyFor({ baseFont: face, flags: 0 }), { bold, italic }, ch);
+    if (other) out.push({ text: ch, face: other.face, glyphs: [{ gid: other.gid, dx: 0, dy: 0, advance: getGlyphWidth(other.face.ttf, other.gid) / other.face.ttf.unitsPerEm }] });
+    else plain(ch);
+    i += ch.length;
+  }
+  return out;
+}
+
+/** Load the embedded fonts `text` needs. Without them its missing letters come out as '?'. */
+export async function loadTextBoxFonts(text: string, style: Partial<TextBoxStyle>): Promise<void> {
+  if (unsupportedStandardFontChars(text).length === 0) return;
+  const s = resolveTextBoxStyle(style);
+  await loadFallbackFonts({ baseFont: textBoxFace(s.fontFamily, s.bold, s.italic), flags: 0 }, s, text);
+}
+
+/** Characters no available font can show, once loadTextBoxFonts() has run; they are written as '?'. */
+export function unsupportedTextBoxChars(text: string, style: Partial<TextBoxStyle>): string[] {
+  const s = resolveTextBoxStyle(style);
+  const missing = textBoxRuns(text, textBoxFace(s.fontFamily, s.bold, s.italic)).filter(r => !r.glyphs).map(r => r.text).join('');
+  return unsupportedStandardFontChars(missing);
 }
 
 /** Advance width of one WinAnsi byte in 1/1000 em. */
@@ -157,14 +210,22 @@ function glyphWidth(face: string, code: number): number {
 export function measureTextBoxString(
   text: string, face: string, fontSize: number, letterSpacing = 0, wordSpacing = 0,
 ): number {
-  const bytes = encodeWinAnsi(text);
+  const w = textBoxRuns(text, face).reduce((sum, run) => sum + runAdvance(run, face, fontSize, letterSpacing, wordSpacing), 0);
+  return text.length > 0 ? w - letterSpacing : w;
+}
+
+/** How far a run moves the pen, letter spacing after its last character included. */
+function runAdvance(run: TextBoxRun, face: string, fontSize: number, letterSpacing: number, wordSpacing: number): number {
+  // Joined scripts keep their letters together: spacing goes after the word only.
+  if (run.glyphs) return run.glyphs.reduce((sum, g) => sum + g.advance * fontSize, 0) + letterSpacing;
+  const bytes = encodeWinAnsi(run.text);
   let w = 0;
   for (let i = 0; i < bytes.length; i++) {
     const code = bytes.charCodeAt(i);
     w += (glyphWidth(face, code) * fontSize) / 1000 + letterSpacing;
     if (code === 32) w += wordSpacing;
   }
-  return bytes.length > 0 ? w - letterSpacing : w;
+  return w;
 }
 
 export interface TextBoxLine {
@@ -221,7 +282,7 @@ function wrapParagraph(
     // A single word wider than the box is broken by character.
     while (measure(cur) > maxWidth && cur.length > 1) {
       let cut = cur.length - 1;
-      while (cut > 1 && measure(cur.slice(0, cut)) > maxWidth) cut--;
+      while (cut > 1 && (measure(cur.slice(0, cut)) > maxWidth || /^[\p{M}\u200c\u200d\udc00-\udfff]/u.test(cur.slice(cut)))) cut--;
       lines.push(cur.slice(0, cut));
       cur = cur.slice(cut);
     }
@@ -329,28 +390,54 @@ const num = (v: number) => {
   return Object.is(r, -0) ? '0' : String(r);
 };
 
+/** The page's own resources; inherited ones are kept, not replaced by an empty set. */
+export function pageResources(page: PDFPageInfo, objects: Map<string, PDFObject>): PDFDict {
+  const own = page.dict.get('Resources');
+  const resolved = own instanceof PDFRef ? resolveRef(own, objects) : own;
+  if (resolved instanceof PDFDict) return resolved;
+  page.resources ??= new PDFDict();
+  page.dict.set('Resources', page.resources);
+  return page.resources;
+}
+
+export function fontDictOf(resources: PDFDict, objects: Map<string, PDFObject>): PDFDict | null {
+  const fonts = resources.get('Font');
+  const resolved = fonts instanceof PDFRef ? resolveRef(fonts, objects) : fonts;
+  return resolved instanceof PDFDict ? resolved : null;
+}
+
+export const utf16Hex = (text: string) =>
+  Array.from({ length: text.length }, (_, i) => text.charCodeAt(i).toString(16).padStart(4, '0')).join('');
+
+/** Embed a bundled font where the page's own content can name it. */
+export function embedOnPage(page: PDFPageInfo, objects: Map<string, PDFObject>, face: FallbackFace): string {
+  const own = pageResources(page, objects);
+  const name = embedFace(page, objects, face);
+  const ref = fontDictOf(page.resources, objects)?.get(name);
+  if (ref) {
+    const fonts = fontDictOf(own, objects) ?? new PDFDict();
+    if (!own.has('Font')) own.set('Font', fonts);
+    fonts.set(name, ref);
+  }
+  return name;
+}
+
 /** Ensure a WinAnsi Standard 14 font resource exists on the page; returns its name. */
 function ensureFaceResource(page: PDFPageInfo, objects: Map<string, PDFObject>, face: string): string {
-  const resourcesObj = page.dict.get('Resources');
-  let resources = resourcesObj instanceof PDFRef ? resolveRef(resourcesObj, objects) : resourcesObj;
-  if (!(resources instanceof PDFDict)) {
-    resources = new PDFDict();
-    page.dict.set('Resources', resources);
-  }
-  const fontObj = (resources as PDFDict).get('Font');
-  let fontDict = fontObj instanceof PDFRef ? resolveRef(fontObj, objects) : fontObj;
-  if (!(fontDict instanceof PDFDict)) {
+  const resources = pageResources(page, objects);
+  let fontDict = fontDictOf(resources, objects);
+  if (!fontDict) {
     fontDict = new PDFDict();
-    (resources as PDFDict).set('Font', fontDict);
+    resources.set('Font', fontDict);
   }
   const name = `BTB-${face}`;
-  if (!(fontDict as PDFDict).has(name)) {
+  if (!fontDict.has(name)) {
     const f = new PDFDict();
     f.set('Type', new PDFName('Font'));
     f.set('Subtype', new PDFName('Type1'));
     f.set('BaseFont', new PDFName(face));
     f.set('Encoding', new PDFName('WinAnsiEncoding'));
-    (fontDict as PDFDict).set(name, f);
+    fontDict.set(name, f);
   }
   return name;
 }
@@ -361,6 +448,7 @@ function ensureFaceResource(page: PDFPageInfo, objects: Map<string, PDFObject>, 
  */
 export function buildTextBoxOperators(
   layout: TextBoxLayout, styleIn: Partial<TextBoxStyle>, left: number, top: number, fontResource: string,
+  embed: (face: FallbackFace) => string = (face) => `Bloom-${face.key}`,
 ): string {
   const style = resolveTextBoxStyle(styleIn);
   const size = style.fontSize;
@@ -381,20 +469,29 @@ export function buildTextBoxOperators(
   }
 
   out.push(`${num(r)} ${num(g)} ${num(b)} rg`);
-  out.push('BT', `/${fontResource} ${num(size)} Tf`, `${num(style.letterSpacing)} Tc`);
+  out.push('BT', `/${fontResource} ${num(size)} Tf`, `${num(style.letterSpacing)} Tc`, '0 Tw');
   let curTw = 0;
-  out.push('0 Tw');
+  const show = (text: string, x: number, y: number, wordSpacing: number) => {
+    let pen = x;
+    for (const run of textBoxRuns(text, layout.face)) {
+      if (run.glyphs) {
+        // The shaped glyphs say what they spell, so copying and searching work.
+        out.push(`/Span <</ActualText <FEFF${utf16Hex(run.text)}>>> BDC`, `/${embed(run.face)} ${num(size)} Tf 0 Tc 0 Tw`);
+        for (const g of run.glyphs) {
+          out.push(`1 0 0 1 ${num(pen + g.dx * size)} ${num(y + g.dy * size)} Tm <${g.gid.toString(16).padStart(4, '0')}> Tj`);
+        }
+        out.push('EMC', `/${fontResource} ${num(size)} Tf ${num(style.letterSpacing)} Tc ${num(curTw)} Tw`);
+      } else {
+        if (wordSpacing !== curTw) { out.push(`${num(wordSpacing)} Tw`); curTw = wordSpacing; }
+        out.push(`1 0 0 1 ${num(pen)} ${num(y)} Tm`, `${serializeToString(new PDFString(encodeWinAnsi(run.text)))} Tj`);
+      }
+      pen += runAdvance(run, layout.face, size, style.letterSpacing, wordSpacing);
+    }
+  };
   for (const l of layout.lines) {
     const y = top - l.baseline;
-    if (l.marker) {
-      if (curTw !== 0) { out.push('0 Tw'); curTw = 0; }
-      out.push(`1 0 0 1 ${num(left + l.markerX!)} ${num(y)} Tm`);
-      out.push(`${serializeToString(new PDFString(encodeWinAnsi(l.marker)))} Tj`);
-    }
-    if (l.text === '') continue;
-    if (l.wordSpacing !== curTw) { out.push(`${num(l.wordSpacing)} Tw`); curTw = l.wordSpacing; }
-    out.push(`1 0 0 1 ${num(left + l.x)} ${num(y)} Tm`);
-    out.push(`${serializeToString(new PDFString(encodeWinAnsi(l.text)))} Tj`);
+    if (l.marker) show(l.marker, left + l.markerX!, y, 0);
+    if (l.text !== '') show(l.text, left + l.x, y, l.wordSpacing);
   }
   out.push('ET');
 
@@ -429,7 +526,9 @@ export function insertTextBox(
   const layout = layoutTextBox(text, style, maxWidth);
   const resource = ensureFaceResource(page, objects, layout.face);
   // Strings are written with octal escapes, so the operators are pure ASCII.
-  const raw = new TextEncoder().encode(buildTextBoxOperators(layout, style, left, top, resource));
+  const raw = new TextEncoder().encode(
+    buildTextBoxOperators(layout, style, left, top, resource, (f) => embedOnPage(page, objects, f)),
+  );
   // The box is positioned in default user space, so it must not inherit a
   // CTM or clip the page's own content leaves behind.
   return appendIsolatedContent(contentBytes, raw);

@@ -109,7 +109,7 @@ export function LinkPopover({
               <span className="w-14 shrink-0">Link to:</span>
               <div className="flex-1 flex items-center rounded-md border border-border bg-card px-2 py-1 text-[12px] text-foreground">
                 <span className="flex-1">Web page</span>
-                <span className="ml-1 w-5 h-5 rounded bg-primary text-white text-[10px] flex items-center justify-center">↕</span>
+                <span className="ml-1 w-5 h-5 rounded bg-primary text-white text-[12.5px] flex items-center justify-center">↕</span>
               </div>
             </label>
             <label className="flex items-center gap-2 text-[12px] text-muted-foreground">
@@ -142,7 +142,7 @@ export function LinkPopover({
             <button
               type="button"
               onClick={onClose}
-              className="absolute -top-2 -right-2 w-5 h-5 rounded-full bg-muted-foreground text-background text-[10px] leading-none hover:bg-foreground"
+              className="absolute -top-2 -right-2 w-5 h-5 rounded-full bg-muted-foreground text-background text-[12.5px] leading-none hover:bg-foreground"
               aria-label="Close"
             >
               ×

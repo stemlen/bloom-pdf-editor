@@ -1,5 +1,19 @@
 @import "tailwindcss";
 
+/* The font Hindi text boxes are saved with, so the screen matches the file. */
+@font-face {
+  font-family: "Bloom Devanagari";
+  src: url("/fonts/devanagari.ttf") format("truetype");
+  font-weight: 400;
+  unicode-range: U+0900-097F, U+1CD0-1CFF, U+200C-200D, U+A8E0-A8FF;
+}
+@font-face {
+  font-family: "Bloom Devanagari";
+  src: url("/fonts/devanagari-bold.ttf") format("truetype");
+  font-weight: 700;
+  unicode-range: U+0900-097F, U+1CD0-1CFF, U+200C-200D, U+A8E0-A8FF;
+}
+
 /* Theme follows the `.dark` class on <html>, exactly like bloompdf.app. */
 @custom-variant dark (&:where(.dark, .dark *));
 
@@ -27,7 +41,7 @@
   --card-foreground: #111111;
   --popover: #FFFFFF;
   --popover-foreground: #111111;
-  --primary: #E8607A;
+  --primary: #D13D5F;   /* bloom-500, darkened until white text on it passes AA */
   --primary-foreground: #FFFFFF;
   --secondary: #F4F1EE;
   --secondary-foreground: #111111;
@@ -51,7 +65,6 @@
   --text-muted: #6F6A66;
   --text-faint: #A19B95;
   --canvas-bg: #EFEBE7;
-  --canvas-dot: color-mix(in srgb, #111111 9%, transparent);
   --ring-offset: #FFFFFF;
   --scrim: rgba(17, 17, 17, 0.4);
   --contrast: #000000;
@@ -87,7 +100,6 @@
   --text-muted: #8E95A5;
   --text-faint: #5D6474;
   --canvas-bg: #07080B;
-  --canvas-dot: color-mix(in srgb, #F8FAFC 9%, transparent);
   --ring-offset: #0E1015;
   --scrim: rgba(0, 0, 0, 0.7);
   --contrast: #FFFFFF;
@@ -195,13 +207,6 @@
 }
 
 @layer utilities {
-  /* Editor canvas backdrop — the dotted "paper" used on bloompdf.app tool pages */
-  .checkerboard {
-    background-color: var(--canvas-bg);
-    background-image: radial-gradient(circle at 1px 1px, var(--canvas-dot) 1px, transparent 0);
-    background-size: 18px 18px;
-  }
-
   .bg-surface { background-color: var(--surface); }
   .bg-panel { background-color: var(--panel); }
   .bg-panel-elevated { background-color: var(--panel-elevated); }
@@ -263,9 +268,9 @@
     animation: sheetSlideUp 0.3s cubic-bezier(0.32, 0.72, 0, 1) forwards;
   }
 
-  /* Slide-in from right drawer animation */
-  .mobile-drawer-right {
-    animation: drawerSlideRight 0.3s cubic-bezier(0.32, 0.72, 0, 1) forwards;
+  /* Slide-in from left drawer animation */
+  .mobile-drawer-left {
+    animation: drawerSlideLeft 0.25s cubic-bezier(0.32, 0.72, 0, 1) forwards;
   }
 
   /* Semi-transparent backdrop for drawers/sheets */
@@ -294,7 +299,7 @@
 }
 
 @keyframes sheetSlideUp { from { transform: translateY(100%); } to { transform: translateY(0); } }
-@keyframes drawerSlideRight { from { transform: translateX(100%); } to { transform: translateX(0); } }
+@keyframes drawerSlideLeft { from { transform: translateX(-100%); } to { transform: translateX(0); } }
 @keyframes fadeUp { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
 @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
 @keyframes scaleIn { from { opacity: 0; transform: scale(0.96); } to { opacity: 1; transform: scale(1); } }

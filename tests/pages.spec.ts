@@ -107,7 +107,8 @@ test("merging encrypted PDFs: owner-protected pages keep their content, password
 
   // Opens without a password (owner restrictions only): its pages must not come out blank.
   let chooser = page.waitForEvent("filechooser");
-  await page.getByRole("button", { name: "Merge PDF" }).click();
+  await page.getByRole("button", { name: "Add pages" }).click();
+  await page.getByRole("menuitem", { name: "Merge PDF" }).click();
   await (await chooser).setFiles(fx("owner-protected.pdf"));
   await expect(thumbs).toHaveCount(8);
 

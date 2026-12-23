@@ -52,6 +52,7 @@ test("inspect, strip metadata and apply a policy", async ({ page }) => {
   await pickTool(page, "security");
   const panel = page.getByTestId("security-panel");
   await expect(panel.getByText(/\d+\/100/)).toBeVisible();
+  await panel.getByRole("button", { name: "Inspect", exact: true }).click();
   await panel.getByRole("button", { name: "Rescan" }).click();
   await expect(panel.getByText("Integrity scan complete")).toBeVisible();
 
@@ -135,7 +136,7 @@ test("pages still render after Encrypt PDF, and later edits are saved encrypted"
   await expect(panel.getByText("Document encrypted")).toBeVisible();
   await page.getByRole("button", { name: "Next page" }).click();
   await expect(page.getByTestId("page-indicator")).toHaveText("2 / 3");
-  await expect(page.getByText(/[1-9]\d* lines on this page/i)).toBeVisible();
+  await expect(page.getByTestId("page-canvas")).toHaveAttribute("data-text-lines", /^[1-9]/);
   await page.getByRole("button", { name: "Rotate page 2" }).click();
   const { bytes } = await downloadPdf(page);
   await expect(openWithPdfJs(bytes)).rejects.toThrow(/password/i);
@@ -154,6 +155,7 @@ test("remove attachments from a PDF that has them", async ({ page }) => {
   await expect(page.locator("[data-testid=page-canvas] canvas").first()).toBeVisible();
   await pickTool(page, "security");
   const panel = page.getByTestId("security-panel");
+  await panel.getByRole("button", { name: "Inspect", exact: true }).click();
   await expect(panel.getByText("Attachments").locator("..")).toContainText("1");
   await panel.getByRole("button", { name: "Clean", exact: true }).click();
   await panel.getByRole("button", { name: "Remove attachments" }).click();

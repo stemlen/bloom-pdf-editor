@@ -131,6 +131,14 @@ export function captureAnnotSnapshot(
 
     // Also clone appearance stream if stored as a separate indirect object
     if (obj instanceof PDFDict) {
+      // A form field's value can live on its parent rather than on the widget.
+      let parent = obj.get('Subtype') instanceof PDFName && (obj.get('Subtype') as PDFName).name === 'Widget' ? obj.get('Parent') : null;
+      while (parent instanceof PDFRef && !cloned.has(parent.toKey())) {
+        const field = objects.get(parent.toKey());
+        if (!(field instanceof PDFDict)) break;
+        cloned.set(parent.toKey(), clonePDFObject(field));
+        parent = field.get('Parent');
+      }
       const ap = obj.get('AP');
       if (ap instanceof PDFDict) {
         for (const [, v] of ap.entries()) {

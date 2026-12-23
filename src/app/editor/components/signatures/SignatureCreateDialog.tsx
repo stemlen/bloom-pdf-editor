@@ -257,7 +257,7 @@ export function SignatureCreateDialog({ open, onOpenChange, onSave }: SignatureC
                 key={id}
                 type="button"
                 onClick={() => setTab(id)}
-                className={`flex-1 flex items-center justify-center gap-2 py-2.5 text-xs font-medium transition-colors ${
+                className={`flex-1 flex items-center justify-center gap-2 py-2.5 text-[13px] font-medium transition-colors ${
                   tab === id
                     ? 'text-primary border-b-2 border-primary bg-muted'
                     : 'text-muted-foreground hover:text-foreground'
@@ -271,25 +271,25 @@ export function SignatureCreateDialog({ open, onOpenChange, onSave }: SignatureC
 
           <div className="p-4 space-y-4 max-h-[70vh] overflow-y-auto">
             <div className="space-y-1.5">
-              <label className="text-[11px] font-medium text-foreground/90">Name</label>
+              <label className="text-[12.5px] font-medium text-foreground/90">Name</label>
               <input
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                className="w-full bg-muted border border-border rounded px-3 py-2 text-xs text-foreground outline-none focus:border-primary"
+                className="w-full bg-muted border border-border rounded px-3 py-2 text-[13px] text-foreground outline-none focus:border-primary"
               />
             </div>
 
             {tab === 'draw' && (
               <div className="space-y-3">
                 <div className="flex items-center gap-3">
-                  <label className="text-[11px] text-muted-foreground">Ink</label>
+                  <label className="text-[12.5px] text-muted-foreground">Ink</label>
                   <input
                     type="color"
                     value={drawColor}
                     onChange={(e) => setDrawColor(e.target.value)}
                     className="w-7 h-7 rounded cursor-pointer"
                   />
-                  <label className="text-[11px] text-muted-foreground ml-2">Width</label>
+                  <label className="text-[12.5px] text-muted-foreground ml-2">Width</label>
                   <input
                     type="range"
                     min={1}
@@ -301,7 +301,7 @@ export function SignatureCreateDialog({ open, onOpenChange, onSave }: SignatureC
                   />
                   <button
                     type="button"
-                    className="flex items-center gap-1 px-2 py-1 text-[11px] text-foreground/90 bg-muted border border-border rounded hover:bg-border"
+                    className="flex items-center gap-1 px-2 py-1 text-[12.5px] text-foreground/90 bg-muted border border-border rounded hover:bg-border"
                     onClick={() => {
                       engineRef.current.clear();
                       redraw();
@@ -321,7 +321,7 @@ export function SignatureCreateDialog({ open, onOpenChange, onSave }: SignatureC
                   onPointerUp={onPointerUp}
                   onPointerLeave={onPointerUp}
                 />
-                <p className="text-[10px] text-muted-foreground">
+                <p className="text-[12.5px] text-muted-foreground">
                   Draw with mouse, touch, or pen. Transparency is preserved on export.
                 </p>
               </div>
@@ -339,7 +339,7 @@ export function SignatureCreateDialog({ open, onOpenChange, onSave }: SignatureC
                 <button
                   type="button"
                   onClick={() => fileRef.current?.click()}
-                  className="w-full py-8 rounded-lg border border-dashed border-border-strong text-muted-foreground text-xs hover:border-primary hover:text-primary transition-colors"
+                  className="w-full py-8 rounded-lg border border-dashed border-border-strong text-muted-foreground text-[13px] hover:border-primary hover:text-primary transition-colors"
                 >
                   Click to upload PNG, JPG, or SVG
                 </button>
@@ -362,15 +362,15 @@ export function SignatureCreateDialog({ open, onOpenChange, onSave }: SignatureC
                   value={typedText}
                   onChange={(e) => setTypedText(e.target.value)}
                   placeholder="Type your name"
-                  className="w-full bg-muted border border-border rounded px-3 py-2 text-xs text-foreground outline-none focus:border-primary"
+                  className="w-full bg-muted border border-border rounded px-3 py-2 text-[13px] text-foreground outline-none focus:border-primary"
                 />
                 <div className="grid grid-cols-2 gap-3">
                   <div className="space-y-1">
-                    <label className="text-[11px] text-muted-foreground">Font</label>
+                    <label className="text-[12.5px] text-muted-foreground">Font</label>
                     <select
                       value={typedFont}
                       onChange={(e) => setTypedFont(e.target.value)}
-                      className="w-full bg-muted border border-border rounded px-2 py-1.5 text-xs text-foreground"
+                      className="w-full bg-muted border border-border rounded px-2 py-1.5 text-[13px] text-foreground"
                     >
                       {fonts.map((f) => (
                         <option key={f} value={f}>
@@ -380,7 +380,7 @@ export function SignatureCreateDialog({ open, onOpenChange, onSave }: SignatureC
                     </select>
                   </div>
                   <div className="space-y-1">
-                    <label className="text-[11px] text-muted-foreground">Size</label>
+                    <label className="text-[12.5px] text-muted-foreground">Size</label>
                     <input
                       type="range"
                       min={24}
@@ -392,7 +392,7 @@ export function SignatureCreateDialog({ open, onOpenChange, onSave }: SignatureC
                   </div>
                 </div>
                 <div className="flex items-center gap-2">
-                  <label className="text-[11px] text-muted-foreground">Color</label>
+                  <label className="text-[12.5px] text-muted-foreground">Color</label>
                   <input
                     type="color"
                     value={typedColor}
@@ -414,11 +414,11 @@ export function SignatureCreateDialog({ open, onOpenChange, onSave }: SignatureC
             )}
 
             <div className="space-y-1.5">
-              <label className="text-[11px] font-medium text-foreground/90">Appearance template</label>
+              <label className="text-[12.5px] font-medium text-foreground/90">Appearance template</label>
               <select
                 value={templateId}
                 onChange={(e) => setTemplateId(e.target.value)}
-                className="w-full bg-muted border border-border rounded px-3 py-2 text-xs text-foreground"
+                className="w-full bg-muted border border-border rounded px-3 py-2 text-[13px] text-foreground"
               >
                 {templates.map((t) => (
                   <option key={t.id} value={t.id}>
@@ -428,17 +428,17 @@ export function SignatureCreateDialog({ open, onOpenChange, onSave }: SignatureC
               </select>
             </div>
 
-            {error && <p className="text-[11px] text-red-600 dark:text-red-400">{error}</p>}
+            {error && <p className="text-[12.5px] text-red-600 dark:text-red-400">{error}</p>}
           </div>
 
           <div className="flex justify-end gap-2 px-4 py-3 border-t border-border">
-            <Dialog.Close className="px-3 py-1.5 text-xs text-foreground/90 rounded hover:bg-muted">
+            <Dialog.Close className="px-3 py-1.5 text-[13px] text-foreground/90 rounded hover:bg-muted">
               Cancel
             </Dialog.Close>
             <button
               type="button"
               onClick={() => void handleSave()}
-              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-primary rounded hover:bg-bloom-600"
+              className="flex items-center gap-1.5 px-3 py-1.5 text-[13px] font-semibold text-white bg-primary rounded hover:bg-bloom-600"
             >
               <Check size={14} /> Save to library
             </button>

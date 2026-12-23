@@ -3,7 +3,8 @@ import { writeFileSync } from "node:fs";
 import { download, fx, magic, openInEditor, text, trackErrors, zipEntries, zipText } from "./helpers";
 
 async function openExport(page: Page) {
-  await page.getByTitle("Export to Word, PNG, Markdown, etc.").click();
+  await page.getByTitle("Download options").click();
+  await page.getByRole("menuitem", { name: /^More formats/ }).click();
   const panel = page.getByTestId("export-panel");
   await expect(panel).toBeVisible();
   return panel;

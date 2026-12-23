@@ -60,7 +60,7 @@ test("apply an image watermark", async ({ page }) => {
   await pickTool(page, "watermark");
   await page.getByRole("button", { name: "Image", exact: true }).click();
   const chooser = page.waitForEvent("filechooser");
-  await page.getByRole("button", { name: "ADD IMAGE" }).click();
+  await page.getByTestId("options-panel").getByRole("button", { name: "Add image" }).click();
   await (await chooser).setFiles(fx("small.png"));
   await expect(page.getByText("Loaded: small.png")).toBeVisible();
   await page.getByRole("button", { name: "Add watermark" }).click();
@@ -75,7 +75,7 @@ test("an image watermark keeps its pixel size and PNG transparency", async ({ pa
   await pickTool(page, "watermark");
   await page.getByRole("button", { name: "Image", exact: true }).click();
   const chooser = page.waitForEvent("filechooser");
-  await page.getByRole("button", { name: "ADD IMAGE" }).click();
+  await page.getByTestId("options-panel").getByRole("button", { name: "Add image" }).click();
   await (await chooser).setFiles(fx("signature.png"));
   await expect(page.getByText("Loaded: signature.png")).toBeVisible();
   await page.getByRole("button", { name: "Add watermark" }).click();

@@ -1,52 +1,41 @@
-import { 
-  SelectToolIcon, 
-  TextToolIcon, 
-  HighlightToolIcon, 
-  DrawToolIcon, 
-  EraseToolIcon,
-  WatermarkToolIcon,
-  SignToolIcon,
-  SecurityToolIcon,
-  CustomIconProps
-} from './components/EditorToolIcons';
-import { Link2, SquareSlash } from 'lucide-react';
+import {
+  EyeOff, Eraser, Highlighter, Link2, MousePointer2, Pencil, ShieldCheck, Signature, Stamp, TextCursorInput, Type,
+  type LucideIcon,
+} from 'lucide-react';
 
 export type EditorTool = 'select' | 'text' | 'addtext' | 'highlight' | 'draw' | 'erase' | 'watermark' | 'redact' | 'sign' | 'link' | 'security';
 
 export interface ToolDef {
   id: EditorTool;
   label: string;
-  icon: React.ComponentType<CustomIconProps>;
+  icon: LucideIcon;
   shortcut: string;
+  /** What to do next, shown at the top of the options panel. */
+  hint: string;
 }
 
-export const TOOLS: ToolDef[] = [
-  { id: 'select',    label: 'Select',    icon: SelectToolIcon,    shortcut: 'V' },
-  { id: 'text',      label: 'Edit Text', icon: TextToolIcon,      shortcut: 'T' },
-  { id: 'highlight', label: 'Highlight', icon: HighlightToolIcon, shortcut: 'H' },
-  { id: 'draw',      label: 'Draw',      icon: DrawToolIcon,      shortcut: 'D' },
-  { id: 'erase',     label: 'Erase',     icon: EraseToolIcon,     shortcut: 'E' },
-  { id: 'link',      label: 'Link',      icon: Link2,             shortcut: 'L' },
-  { id: 'redact',    label: 'Redact',    icon: SquareSlash,       shortcut: 'R' },
-  { id: 'watermark', label: 'Watermark', icon: WatermarkToolIcon, shortcut: 'W' },
-  { id: 'sign',      label: 'Sign',      icon: SignToolIcon,      shortcut: 'S' },
-  { id: 'security',  label: 'Security',  icon: SecurityToolIcon,  shortcut: 'X' },
+/** Toolbar groups, in the order most people need them. */
+export const TOOL_GROUPS: ToolDef[][] = [
+  [
+    { id: 'select', label: 'Select', icon: MousePointer2, shortcut: 'V', hint: 'Click an image, shape or signature to move, resize or delete it.' },
+    { id: 'text', label: 'Edit text', icon: Type, shortcut: 'T', hint: 'Click any text on the page and type. Click an empty spot to write something new.' },
+    { id: 'addtext', label: 'Add text', icon: TextCursorInput, shortcut: 'A', hint: 'Click where the new text should go.' },
+  ],
+  [
+    { id: 'highlight', label: 'Highlight', icon: Highlighter, shortcut: 'H', hint: 'Click a line to highlight it, or drag freely.' },
+    { id: 'draw', label: 'Draw', icon: Pencil, shortcut: 'D', hint: 'Drag on the page to draw.' },
+    { id: 'erase', label: 'Erase', icon: Eraser, shortcut: 'E', hint: 'Drag over drawings and highlights to remove them.' },
+  ],
+  [
+    { id: 'sign', label: 'Sign', icon: Signature, shortcut: 'S', hint: 'Create a signature, then click the page where it should go.' },
+    { id: 'link', label: 'Link', icon: Link2, shortcut: 'L', hint: 'Find the links on this page or add one to selected text.' },
+    { id: 'redact', label: 'Redact', icon: EyeOff, shortcut: 'R', hint: 'Click the lines to black out, then apply. The text is removed for good.' },
+    { id: 'watermark', label: 'Watermark', icon: Stamp, shortcut: 'W', hint: 'Put text or an image across your pages.' },
+    { id: 'security', label: 'Protect', icon: ShieldCheck, shortcut: 'X', hint: 'Passwords, permissions and hidden data.' },
+  ],
 ];
 
-/** Display name for every tool, including modes that have no toolbar button. */
-export const TOOL_LABELS: Record<EditorTool, string> = {
-  select: 'Select',
-  text: 'Edit Text',
-  addtext: 'Add Text Box',
-  highlight: 'Highlight',
-  draw: 'Draw',
-  erase: 'Erase',
-  watermark: 'Watermark',
-  redact: 'Redact',
-  sign: 'Sign',
-  link: 'Link',
-  security: 'Security',
-};
+export const TOOLS: ToolDef[] = TOOL_GROUPS.flat();
 
 export type PathType = 'draw' | 'highlight';
 

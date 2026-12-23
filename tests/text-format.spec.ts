@@ -1,14 +1,14 @@
 import { expect, test, type Page } from "@playwright/test";
 import { inflateSync } from "node:zlib";
 import { PDFArray, PDFDict, PDFName, PDFRawStream, PDFRef } from "pdf-lib";
-import { downloadPdf, editLine, openInEditor, pdfDoc, pdfPoint, pdfText, trackErrors } from "./helpers";
+import { downloadPdf, editLine, openInEditor, pdfDoc, pdfPoint, pdfText, trackErrors, pickTool } from "./helpers";
 
 test.beforeEach(async ({ page }) => {
   page.on("dialog", (d) => d.accept());
 });
 
 async function addBox(page: Page, x = 300, y = 160) {
-  await page.getByRole("button", { name: "Add Text Box" }).click();
+  await pickTool(page, "addtext");
   const at = await pdfPoint(page, x, y);
   await page.mouse.click(at.x, at.y);
   const input = page.getByTestId("text-box-input");
@@ -48,7 +48,7 @@ test("format a text box and export it exactly", async ({ page }) => {
   await pressed("Justify").click();
   await pressed("Numbered list").click();
   await pressed("Highlight #FFF176").click();
-  await page.getByRole("button", { name: "24", exact: true }).click();
+  await page.getByLabel("Size", { exact: true }).fill("24");
   await page.getByLabel("Font", { exact: true }).selectOption("Times New Roman");
   await page.getByLabel("Line spacing").selectOption("1.5");
   await page.getByLabel("Letter spacing").fill("0.5");

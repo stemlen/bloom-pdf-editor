@@ -8,17 +8,17 @@ import { looksLikePdf, actionErrorMessage } from '@/lib/pdfErrors';
 import { Logo } from '@/components/art/Logo';
 import { UploadDoodle } from '@/components/art/Illustrations';
 import { CategoryIcon } from '@/components/art/CategoryIcon';
-import { Lotus, Shield, Sparkle, Underline } from '@/components/art/Doodles';
+import { Lotus } from '@/components/art/Doodles';
 import { ThemeToggle } from '@/components/layout/ThemeToggle';
 import { cn } from '@/lib/utils';
 
 const SITE_URL = 'https://bloompdf.app';
 
 const FEATURES = [
-  { cat: 'edit', title: 'Edit text in place', body: 'Click any line to rewrite it in the original font.' },
-  { cat: 'organize', title: 'Pages & images', body: 'Add, move, rotate and delete pages; place images and draw shapes.' },
-  { cat: 'security', title: 'Fill, sign & protect', body: 'Forms, signatures, redaction, passwords and watermarks.' },
-  { cat: 'convert-from', title: 'Export anywhere', body: 'Word, Excel, PowerPoint, HTML, Markdown, images…' },
+  { cat: 'edit', title: 'Edit the text', body: 'Click any line and type. The font, spacing and layout stay as they were.' },
+  { cat: 'organize', title: 'Arrange pages and pictures', body: 'Add, move, rotate and delete pages. Place, resize and replace images.' },
+  { cat: 'security', title: 'Fill, sign and protect', body: 'Complete forms, add your signature, black out private details, set a password.' },
+  { cat: 'convert-from', title: 'Save as Word and more', body: 'Download as PDF, Word, Excel, PowerPoint, pictures or plain text.' },
 ];
 
 export default function Home() {
@@ -54,13 +54,23 @@ export default function Home() {
     }
   }, [router]);
 
+  const openSample = useCallback(async () => {
+    try {
+      const res = await fetch('/sample.pdf');
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      await handleFile(new File([await res.blob()], 'sample.pdf', { type: 'application/pdf' }));
+    } catch (e) {
+      setError(actionErrorMessage('Couldn\'t open the sample', e));
+    }
+  }, [handleFile]);
+
   return (
     <div className="min-h-screen flex flex-col bg-background text-foreground">
       {/* ── Header (mirrors bloompdf.app) ── */}
       <header className="sticky top-0 z-50 h-[58px] bg-background/85 backdrop-blur-xl border-b border-border">
         <div className="max-w-screen-xl mx-auto h-full px-4 sm:px-6 flex items-center gap-3">
           <a href={SITE_URL} target="_blank" rel="noopener noreferrer" aria-label="BloomPDF home (opens in a new tab)" className="flex items-center flex-shrink-0 -ml-2 sm:-ml-1 mr-2 sm:mr-4 overflow-visible">
-            <Logo variant="nav" />
+            <Logo />
           </a>
           <span className="hidden sm:inline-flex items-center h-7 px-2.5 rounded-full bg-primary/10 text-primary text-[12px] font-semibold">
             PDF Editor
@@ -82,40 +92,16 @@ export default function Home() {
       </header>
 
       <main className="flex-1">
-        {/* ── Hero ── */}
-        <section className="relative overflow-hidden">
-          <div aria-hidden className="absolute inset-0 bg-paper opacity-60 [mask-image:radial-gradient(ellipse_at_top,black_25%,transparent_75%)]" />
-          <div aria-hidden className="absolute -top-40 right-[-8%] w-[520px] h-[520px] max-w-full rounded-full bg-primary/10 blur-[110px]" />
-          <div aria-hidden className="absolute bottom-[-30%] -left-32 w-[380px] h-[380px] rounded-full bg-sky-400/10 blur-[100px]" />
-          <Sparkle size={22} className="absolute top-12 left-[18%] text-primary/40 hidden lg:block animate-wiggle" />
-
-          <div className="relative max-w-screen-xl mx-auto px-4 sm:px-6 pt-12 sm:pt-16 pb-10 grid gap-10 lg:grid-cols-[1fr_1.05fr] items-center">
-            <div className="hero-in text-center lg:text-left">
-              <p className="font-hand text-[24px] leading-none text-primary flex items-center gap-1.5 justify-center lg:justify-start">
-                <Sparkle size={18} />
-                edit anything, right here
-              </p>
-              <h1 className="mt-3 text-[38px] sm:text-[52px] lg:text-[46px] xl:text-[54px] font-extrabold tracking-[-0.03em] leading-[1.06]">
-                Edit your PDF
-                <br />
-                <span className="relative inline-block">
-                  <span className="relative z-10 bg-gradient-to-r from-bloom-500 via-bloom-400 to-amber-400 bg-clip-text text-transparent">
-                    without uploading it
-                  </span>
-                  <Underline className="absolute left-0 -bottom-1.5 w-full h-3.5 text-primary/60" />
-                </span>
-              </h1>
-              <p className="mt-5 text-[16.5px] sm:text-[18px] leading-relaxed text-muted-foreground max-w-xl mx-auto lg:mx-0">
-                Change text in the original font, move images, fill forms, sign and export — a full editor that runs
-                entirely in your browser.
-              </p>
-              <p className="mt-6 inline-flex items-center gap-1.5 h-8 px-3 rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[12.5px] font-semibold">
-                <Shield size={15} /> Runs on your device · free & open source
-              </p>
-            </div>
+        <section className="max-w-screen-lg mx-auto px-4 sm:px-6 pt-10 sm:pt-16 pb-12 sm:pb-16">
+          <div className="hero-in text-center">
+            <h1 className="text-[36px] sm:text-[52px] font-bold tracking-[-0.03em] leading-[1.08] text-balance">Edit your PDF like a document</h1>
+            <p className="mt-4 text-[17px] sm:text-[19px] leading-relaxed text-muted-foreground max-w-xl mx-auto text-pretty">
+              Click any text and change it. Your file stays on your device, and there is nothing to install or sign up for.
+            </p>
+          </div>
 
             {/* ── Upload zone ── */}
-            <div className="hero-in" style={{ animationDelay: '120ms' }}>
+            <div className="hero-in mt-9 sm:mt-11 max-w-2xl mx-auto" style={{ animationDelay: '80ms' }}>
               <label
                 htmlFor={inputId}
                 data-testid="upload-zone"
@@ -133,10 +119,9 @@ export default function Home() {
                   if (file) void handleFile(file);
                 }}
                 className={cn(
-                  'group relative flex flex-col items-center justify-center text-center cursor-pointer rounded-3xl transition-all',
-                  'border-2 border-dashed bg-card/80 backdrop-blur-sm p-8 sm:p-12 gap-3 min-h-[340px]',
-                  'shadow-[0_20px_60px_-30px_rgba(0,0,0,0.25)]',
-                  isDragging ? 'border-primary bg-primary/5 scale-[1.01]' : 'border-border hover:border-primary/60 hover:bg-card',
+                  'group relative flex flex-col items-center justify-center text-center cursor-pointer rounded-2xl transition-colors',
+                  'border-2 border-dashed bg-card p-8 sm:p-10 gap-4 min-h-[300px]',
+                  isDragging ? 'border-primary bg-primary/5' : 'border-border-strong hover:border-primary',
                   isLoading && 'pointer-events-none',
                 )}
               >
@@ -159,18 +144,21 @@ export default function Home() {
                   </>
                 ) : (
                   <>
-                    <UploadDoodle active={isDragging} className="w-40 h-32 sm:w-48 sm:h-36 text-primary" />
-                    <div>
-                      <p className="font-bold text-[19px] sm:text-[21px]">Drop a PDF to start editing</p>
-                      <p className="text-[13px] text-muted-foreground mt-1">or click to browse from your device</p>
-                    </div>
-                    <span className="inline-flex items-center gap-2 mt-1 h-10 px-5 rounded-full bg-primary text-primary-foreground text-[13px] font-semibold shadow-sm group-hover:shadow-md transition-shadow">
-                      Choose PDF
+                    <UploadDoodle active={isDragging} className="w-36 h-28 text-primary" />
+                    <span className="inline-flex items-center h-12 px-7 rounded-xl bg-primary text-primary-foreground text-[16px] font-semibold group-hover:brightness-105 transition">
+                      Choose a PDF
                     </span>
-                    <p className="text-[11px] text-muted-foreground/80 font-medium tracking-wide">PDF · stays on your device</p>
+                    <p className="text-[14.5px] text-muted-foreground">or drop it anywhere in this box</p>
                   </>
                 )}
               </label>
+
+              <p className="mt-4 text-center text-[14.5px] text-muted-foreground">
+                No PDF at hand?{' '}
+                <button type="button" onClick={() => void openSample()} disabled={isLoading} className="font-semibold text-primary underline-offset-4 hover:underline">
+                  Try it with a sample
+                </button>
+              </p>
 
               {error && (
                 <p
@@ -182,24 +170,24 @@ export default function Home() {
                 </p>
               )}
             </div>
-          </div>
         </section>
 
-        {/* ── What you can do ── */}
-        <section className="max-w-screen-xl mx-auto px-4 sm:px-6 pb-16">
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <section aria-label="What you can do" className="border-t border-border bg-card">
+          <ul className="max-w-screen-lg mx-auto px-4 sm:px-6 py-10 sm:py-14 grid gap-x-12 gap-y-8 sm:grid-cols-2">
             {FEATURES.map((f) => (
-              <div key={f.title} className="rounded-2xl border border-border bg-card p-5 shadow-[0_2px_8px_-2px_rgba(0,0,0,0.06)]">
-                <CategoryIcon id={f.cat} size={18} tile />
-                <h2 className="mt-3 text-[15px] font-bold">{f.title}</h2>
-                <p className="mt-1 text-[13.5px] leading-relaxed text-muted-foreground text-pretty">{f.body}</p>
-              </div>
+              <li key={f.title} className="flex gap-4">
+                <CategoryIcon id={f.cat} size={20} tile />
+                <div>
+                  <h2 className="text-[16.5px] font-semibold leading-snug">{f.title}</h2>
+                  <p className="mt-1 text-[14.5px] leading-relaxed text-muted-foreground text-pretty">{f.body}</p>
+                </div>
+              </li>
             ))}
-          </div>
+          </ul>
         </section>
       </main>
 
-      <footer className="relative border-t border-border bg-card overflow-hidden">
+      <footer className="relative border-t border-border overflow-hidden">
         <Lotus size={180} className="absolute -right-10 -bottom-14 text-primary/[0.06] pointer-events-none" />
         <div className="relative max-w-screen-xl mx-auto px-4 sm:px-6 py-6 flex flex-col sm:flex-row items-center justify-between gap-3 text-[12.5px] text-muted-foreground">
           <p>

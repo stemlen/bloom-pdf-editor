@@ -3,7 +3,6 @@
 import { plural } from '@/lib/format';
 import { useCallback, useEffect, useState } from 'react';
 import {
-  Shield,
   Lock,
   Unlock,
   FileSearch,
@@ -13,7 +12,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Loader2,
-  PanelLeftClose,
+  X,
   Copy,
   Check,
 } from 'lucide-react';
@@ -33,7 +32,7 @@ interface SecurityPanelProps {
 type Tab = 'inspect' | 'protect' | 'sanitize' | 'policies';
 
 export function SecurityPanel({ doc, engine, onDocChange, markDirty, onClose, isMobile = false }: SecurityPanelProps) {
-  const [tab, setTab] = useState<Tab>('inspect');
+  const [tab, setTab] = useState<Tab>('protect');
   const [report, setReport] = useState<FullSecurityReport | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
@@ -111,7 +110,7 @@ export function SecurityPanel({ doc, engine, onDocChange, markDirty, onClose, is
 
   if (!doc || !engine) {
     return (
-      <div className="w-72 bg-card border-r border-border p-4 text-xs text-muted-foreground">
+      <div className="w-72 bg-card border-r border-border p-4 text-[13px] text-muted-foreground">
         Load a PDF to manage security.
       </div>
     );
@@ -127,24 +126,20 @@ export function SecurityPanel({ doc, engine, onDocChange, markDirty, onClose, is
         : 'w-72 bg-card border-r border-border flex flex-col shrink-0 z-10 overflow-hidden min-h-0 h-full'
       } style={isMobile ? { maxHeight: '65vh' } : undefined} data-testid="security-panel">
       <div className="p-4 pb-2 border-b border-app">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2 text-[11px] font-bold tracking-wider text-foreground uppercase">
-            <Shield size={14} className="text-emerald-600 dark:text-emerald-400" />
-            Document Security
+        <div className="flex items-start gap-2">
+          <div className="flex-1 min-w-0">
+            <h2 className="text-[15px] font-semibold leading-snug">Protect</h2>
+            <p className="text-[13px] leading-snug text-muted-foreground mt-0.5">Passwords, permissions and hidden data.</p>
           </div>
           {onClose && (
-            <button
-              onClick={onClose}
-              title="Hide sidebar panel"
-              className="text-app-muted hover:text-app p-1 rounded-lg hover:bg-panel-elevated transition-colors"
-            >
-              <PanelLeftClose size={14} />
+            <button type="button" onClick={onClose} title="Hide panel" aria-label="Hide panel" className="w-8 h-8 -mr-2 flex items-center justify-center rounded-lg text-muted-foreground hover:text-foreground hover:bg-muted transition-colors shrink-0">
+              <X size={17} />
             </button>
           )}
         </div>
         {report && (
-          <div className="mt-2 flex items-center justify-between text-xs">
-            <span className="text-app-muted">Score</span>
+          <div className="mt-2 flex items-center justify-between text-[13px]">
+            <span className="text-muted-foreground">Safety score</span>
             <span className={`font-semibold ${report.score >= 70 ? 'text-emerald-500' : report.score >= 40 ? 'text-amber-600 dark:text-amber-400' : 'text-red-500'}`}>
               {report.score}/100
             </span>
@@ -152,10 +147,10 @@ export function SecurityPanel({ doc, engine, onDocChange, markDirty, onClose, is
         )}
       </div>
 
-      <div className="flex border-b border-app text-[10px]">
+      <div className="flex border-b border-app text-[12.5px]">
         {([
-          ['inspect', 'Inspect'],
           ['protect', 'Protect'],
+          ['inspect', 'Inspect'],
           ['sanitize', 'Clean'],
           ['policies', 'Policy'],
         ] as const).map(([id, label]) => (
@@ -163,7 +158,7 @@ export function SecurityPanel({ doc, engine, onDocChange, markDirty, onClose, is
             key={id}
             type="button"
             onClick={() => setTab(id)}
-            className={`flex-1 py-2.5 font-semibold uppercase tracking-wide transition-colors ${
+            className={`flex-1 py-2.5 font-medium transition-colors ${
               tab === id ? 'text-primary border-b-2 border-primary bg-primary/5' : 'text-muted-foreground hover:text-foreground'
             }`}
           >
@@ -172,7 +167,7 @@ export function SecurityPanel({ doc, engine, onDocChange, markDirty, onClose, is
         ))}
       </div>
 
-      <div className="flex-1 overflow-y-auto p-4 space-y-3 text-xs">
+      <div className="flex-1 overflow-y-auto p-4 space-y-3 text-[13px]">
         {tab === 'inspect' && report && (
           <>
             <Row label="Encryption" value={report.encrypted ? `${report.handler} / ${report.algorithm ?? '?'}` : 'None'} />
@@ -186,9 +181,9 @@ export function SecurityPanel({ doc, engine, onDocChange, markDirty, onClose, is
             <Row label="Redact marks" value={String(report.redactionMarks)} />
 
             <div className="pt-2 space-y-1.5">
-              <div className="text-[10.5px] font-bold tracking-wider text-muted-foreground uppercase">Recommendations</div>
+              <div className="text-[13px] font-medium text-foreground">Recommendations</div>
               {report.recommendations.map((r) => (
-                <div key={r} className="flex gap-2 text-app-muted leading-relaxed">
+                <div key={r} className="flex gap-2 text-muted-foreground leading-relaxed">
                   <AlertTriangle size={12} className="shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
                   <span>{r}</span>
                 </div>
@@ -211,7 +206,7 @@ export function SecurityPanel({ doc, engine, onDocChange, markDirty, onClose, is
 
         {tab === 'protect' && (
           <>
-            <label className="block text-[10.5px] font-bold tracking-wider text-muted-foreground uppercase">User password</label>
+            <label className="block text-[13px] font-medium text-foreground">User password</label>
             <input
               type="password"
               value={userPassword}
@@ -219,7 +214,7 @@ export function SecurityPanel({ doc, engine, onDocChange, markDirty, onClose, is
               className="w-full rounded-lg border border-app bg-panel-elevated px-3 py-2 text-app outline-none focus:border-primary"
               placeholder="Optional open password"
             />
-            <label className="block text-[10.5px] font-bold tracking-wider text-muted-foreground uppercase">Owner password</label>
+            <label className="block text-[13px] font-medium text-foreground">Owner password</label>
             <input
               type="password"
               value={ownerPassword}
@@ -227,7 +222,7 @@ export function SecurityPanel({ doc, engine, onDocChange, markDirty, onClose, is
               className="w-full rounded-lg border border-app bg-panel-elevated px-3 py-2 text-app outline-none focus:border-primary"
               placeholder="Leave blank to generate a strong one"
             />
-            <label className="block text-[10.5px] font-bold tracking-wider text-muted-foreground uppercase">Algorithm</label>
+            <label className="block text-[13px] font-medium text-foreground">Algorithm</label>
             <select
               value={algorithm}
               onChange={(e) => setAlgorithm(e.target.value as typeof algorithm)}
@@ -291,7 +286,7 @@ export function SecurityPanel({ doc, engine, onDocChange, markDirty, onClose, is
 
         {tab === 'sanitize' && (
           <>
-            <p className="text-app-faint leading-relaxed">
+            <p className="text-muted-foreground leading-relaxed">
               Remove metadata, JavaScript, attachments, and unused objects.
             </p>
             <button
@@ -354,7 +349,7 @@ export function SecurityPanel({ doc, engine, onDocChange, markDirty, onClose, is
 
         {tab === 'policies' && (
           <>
-            <label className="block text-[10.5px] font-bold tracking-wider text-muted-foreground uppercase">Policy</label>
+            <label className="block text-[13px] font-medium text-foreground">Policy</label>
             <select
               value={policyName}
               onChange={(e) => setPolicyName(e.target.value)}
@@ -364,12 +359,12 @@ export function SecurityPanel({ doc, engine, onDocChange, markDirty, onClose, is
                 <option key={p} value={p}>{p}</option>
               ))}
             </select>
-            <p className="text-app-faint leading-relaxed">
+            <p className="text-muted-foreground leading-relaxed">
               {engine.securityEngine.policy.getPolicy(policyName)?.description}
             </p>
             {engine.securityEngine.policy.getPolicy(policyName)?.requireEncryption && (
               <>
-                <label className="block text-[10.5px] font-bold tracking-wider text-muted-foreground uppercase">
+                <label className="block text-[13px] font-medium text-foreground">
                   Open password{engine.securityEngine.policy.getPolicy(policyName)?.requireUserPassword ? '' : ' (optional)'}
                 </label>
                 <input
@@ -379,7 +374,7 @@ export function SecurityPanel({ doc, engine, onDocChange, markDirty, onClose, is
                   className="w-full rounded-lg border border-app bg-panel-elevated px-3 py-2 text-app outline-none focus:border-primary"
                   placeholder="Needed to open the PDF"
                 />
-                <label className="block text-[10.5px] font-bold tracking-wider text-muted-foreground uppercase">Owner password</label>
+                <label className="block text-[13px] font-medium text-foreground">Owner password</label>
                 <input
                   type="password"
                   value={ownerPassword}
@@ -453,7 +448,7 @@ export function SecurityPanel({ doc, engine, onDocChange, markDirty, onClose, is
 function Row({ label, value, warn }: { label: string; value: string; warn?: boolean }) {
   return (
     <div className="flex items-center justify-between gap-2">
-      <span className="text-app-faint">{label}</span>
+      <span className="text-muted-foreground">{label}</span>
       <span className={`font-medium text-right ${warn ? 'text-amber-600 dark:text-amber-400' : 'text-app'}`}>{value}</span>
     </div>
   );
@@ -470,7 +465,7 @@ function Toggle({
 }) {
   return (
     <label className="flex items-center justify-between gap-2 cursor-pointer">
-      <span className="text-app-muted">{label}</span>
+      <span className="text-muted-foreground">{label}</span>
       <button
         type="button"
         role="switch"

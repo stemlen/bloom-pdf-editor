@@ -81,6 +81,7 @@ test("a signature and an image placed on a /Rotate 90 page stay upright and in p
 test("downloading edits to a signed PDF asks before invalidating the signature", async ({ page }) => {
   await openInEditor(page);
   await pickTool(page, "sign");
+  await page.getByText("Digital certificates").click();
   await page.getByRole("button", { name: "Import / manage certificates" }).click();
   const certs = page.getByRole("dialog", { name: "Certificates" });
   await certs.getByLabel("Paste PEM").fill(readFileSync(fx("signer.pem"), "utf8"));
@@ -131,6 +132,7 @@ test("draw a signature", async ({ page }) => {
 test("digitally sign with an imported certificate and validate it", async ({ page }) => {
   await openInEditor(page);
   await pickTool(page, "sign");
+  await page.getByText("Digital certificates").click();
   await page.getByRole("button", { name: "Import / manage certificates" }).click();
   const dialog = page.getByRole("dialog", { name: "Certificates" });
   await dialog.getByLabel("Paste PEM").fill(readFileSync(fx("signer.pem"), "utf8"));

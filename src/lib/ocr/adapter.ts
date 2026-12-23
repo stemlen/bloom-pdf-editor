@@ -10,6 +10,8 @@ export interface OcrWord {
 
 export interface OcrAdapter {
   recognize(imageData: ImageData): Promise<OcrWord[]>;
+  /** Free the memory the reader holds. */
+  terminate?(): Promise<void>;
 }
 
 /** Stub adapter — returns empty or mock words (tests). */
@@ -32,9 +34,16 @@ export class TesseractOcrAdapter implements OcrAdapter {
     if (!this.workerPromise) {
       this.workerPromise = (async () => {
         const Tesseract = await import('tesseract.js');
-        const worker = await Tesseract.createWorker('eng');
-        return worker;
+        const at = `${window.location.origin}/ocr`;
+        // English and Hindi together, as forms here often mix the two.
+        return Tesseract.createWorker('eng+hin', undefined, {
+          workerPath: `${at}/worker.min.js`,
+          corePath: at,
+          langPath: at,
+        });
       })();
+      // Let the next attempt start over instead of repeating this failure.
+      this.workerPromise.catch(() => { this.workerPromise = null; });
     }
     return this.workerPromise;
   }

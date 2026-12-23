@@ -37,7 +37,7 @@ test.describe("files with damaged cross-reference data open", () => {
       await page.waitForURL("**/editor");
       await expect(page.locator("[data-testid=page-canvas] canvas").first()).toBeVisible();
       await expect(page.getByTestId("page-indicator")).toHaveText("1 / 3");
-      await expect(page.getByText(/[1-9]\d* lines on this page/i)).toBeVisible();
+      await expect(page.getByTestId("page-canvas")).toHaveAttribute("data-text-lines", /^[1-9]/);
       expect(errors).toEqual([]);
     });
   }
@@ -59,7 +59,7 @@ test("a corrupted content stream renders without hanging the tab", async ({ page
   await upload(page, pdf("corrupt-content.pdf", Buffer.from(body, "latin1")));
   await page.waitForURL("**/editor");
   await expect(page.locator("[data-testid=page-canvas] canvas").first()).toBeVisible();
-  await expect(page.getByText(/[1-9]\d* lines? on this page/i)).toBeVisible();
+  await expect(page.getByTestId("page-canvas")).toHaveAttribute("data-text-lines", /^[1-9]/);
   await stillUsable(page);
 });
 

@@ -49,7 +49,7 @@ test.describe("images", () => {
     await page.getByRole("button", { name: "Insert Here" }).first().click();
     await expect(page.locator('img[alt="floating"]')).toBeVisible();
     await page.getByTitle("Delete permanently from bin").first().click();
-    await expect(page.getByText("No removed images")).toBeVisible();
+    await expect(page.getByText("Removed Images")).toHaveCount(0);
   });
 
   test("floating image: rotate, then delete back to the bin", async ({ page }) => {
@@ -128,6 +128,7 @@ test.describe("links", () => {
     await openInEditor(page);
     const at = await pdfPoint(page, 120, 670);
     await page.mouse.click(at.x, at.y);
+    await expect(page.getByLabel("Edit line")).toBeFocused();
     await page.keyboard.press("ControlOrMeta+a");
     await page.getByRole("button", { name: "Add Link to Selection" }).click();
     await page.getByPlaceholder("https://example.com").fill("https://bloompdf.app/one");
@@ -141,6 +142,7 @@ test.describe("links", () => {
     const popover = page.locator("[data-link-popover]");
     // The popover opens after hovering a link for a moment.
     const hoverLink = async () => {
+      const at = await pdfPoint(page, 120, 670);
       const until = Date.now() + 15_000;
       for (let i = 0; Date.now() < until && (await popover.count()) === 0; i++) {
         await page.mouse.move(at.x + 10 + (i % 8) * 5, at.y, { steps: 2 });
@@ -215,6 +217,7 @@ test.describe("signatures", () => {
   test("embed long-term validation data after signing", async ({ page }) => {
     await openInEditor(page);
     await pickTool(page, "sign");
+    await page.getByText("Digital certificates").click();
     await page.getByRole("button", { name: "Import / manage certificates" }).click();
     const dialog = page.getByRole("dialog", { name: "Certificates" });
     await dialog.getByLabel("Paste PEM").fill(readFileSync(fx("signer.pem"), "utf8"));
@@ -287,14 +290,12 @@ test.describe("layout", () => {
     await page.getByRole("button", { name: "Collapse sidebar" }).click();
   });
 
-  test("hide and show the options panel and shrink the toolbar", async ({ page }) => {
+  test("hide and show the options panel", async ({ page }) => {
     await openInEditor(page);
     await page.getByTitle("Hide options panel").click();
     await expect(page.getByTestId("options-panel")).toHaveCount(0);
     await page.getByTitle("Show options panel").click();
     await expect(page.getByTestId("options-panel")).toBeVisible();
-    await page.getByTitle("Shrink toolbar").click();
-    await page.getByTitle("Expand toolbar").click();
   });
 
   test("editor theme toggle", async ({ page }) => {

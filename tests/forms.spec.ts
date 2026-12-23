@@ -27,7 +27,7 @@ test("flatten form fields", async ({ page }) => {
   await panel.getByRole("button", { name: /full_name/ }).click();
   await panel.getByLabel("Field value").fill("Flat Value");
   await panel.getByRole("button", { name: "Flatten All" }).click();
-  await expect(panel.getByText("No AcroForm fields on this page.", { exact: false })).toBeVisible();
+  await expect(panel.getByText(/Form Fields/)).toHaveCount(0);
   const { bytes } = await downloadPdf(page);
   expect((await pdfDoc(bytes)).getForm().getFields()).toHaveLength(0);
 });
@@ -64,7 +64,7 @@ test("Hindi values are drawn shaped, in the saved file and after flattening", as
   expect(inkIn(await renderWithPdfJs(bytes, 1, 2), naamBox)).toBeGreaterThan(0.03);
 
   await panel.getByRole("button", { name: "Flatten All" }).click();
-  await expect(panel.getByText("No AcroForm fields on this page.", { exact: false })).toBeVisible();
+  await expect(panel.getByText(/Form Fields/)).toHaveCount(0);
   ({ bytes } = await downloadPdf(page));
   expect((await pdfDoc(bytes)).getForm().getFields()).toHaveLength(0);
   expect(inkIn(await renderWithPdfJs(bytes, 1, 2), naamBox)).toBeGreaterThan(0.03);
@@ -79,8 +79,32 @@ test("flattening keeps the values visible, even right after a download", async (
   await panel.getByLabel("Field value").fill("Flat Value");
   await downloadPdf(page);
   await panel.getByRole("button", { name: "Flatten All" }).click();
-  await expect(panel.getByText("No AcroForm fields on this page.", { exact: false })).toBeVisible();
+  await expect(panel.getByText(/Form Fields/)).toHaveCount(0);
   const { bytes } = await downloadPdf(page);
   expect((await pdfDoc(bytes)).getForm().getFields()).toHaveLength(0);
   expect((await openWithPdfJs(bytes)).text).toContain("Flat Value");
+});
+
+test("fill the form directly on the page, undo and redo", async ({ page }) => {
+  const errors = trackErrors(page);
+  await openInEditor(page, fx("form.pdf"));
+  const form = page.getByTestId("form-fields");
+  const name = form.getByRole("textbox", { name: "full_name" });
+  await name.click();
+  await page.keyboard.type("Asha Gardener");
+  await expect(name).toHaveValue("Asha Gardener");
+  // Undo works while still in the field, as one step.
+  await page.getByRole("button", { name: "Undo" }).click();
+  await expect(name).not.toHaveValue("Asha Gardener");
+  await page.getByRole("button", { name: "Redo" }).click();
+  await expect(name).toHaveValue("Asha Gardener");
+  await form.getByRole("checkbox", { name: "subscribe" }).click();
+  await expect(form.getByRole("checkbox", { name: "subscribe" })).toHaveAttribute("aria-checked", "true");
+  await expect(page.getByTestId("unsaved-badge")).toBeVisible();
+
+  const { bytes } = await downloadPdf(page);
+  const saved = (await pdfDoc(bytes)).getForm();
+  expect(saved.getTextField("full_name").getText()).toBe("Asha Gardener");
+  expect(saved.getCheckBox("subscribe").isChecked()).toBe(true);
+  expect(errors).toEqual([]);
 });

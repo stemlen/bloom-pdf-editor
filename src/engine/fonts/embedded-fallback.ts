@@ -37,6 +37,9 @@ export interface FallbackFace {
 const faces = new Map<string, FallbackFace>();
 const loading = new Map<string, Promise<void>>();
 
+/** Most of the bundled Latin fonts lack it. */
+const RUPEE = '\u20b9';
+
 export const DEVANAGARI = /[\u0900-\u097f\u1cd0-\u1cff\ua8e0-\ua8ff]/;
 
 function faceKey(family: FallbackFamily, bold: boolean, italic: boolean): string {
@@ -70,7 +73,7 @@ export async function loadFallbackFonts(
 ): Promise<void> {
   const keys = [faceKey(fallbackFamilyFor(font), style.bold, style.italic)];
   const jobs = keys.map(loadFace);
-  if (DEVANAGARI.test(text)) jobs.push(loadFace(faceKey('devanagari', style.bold, false)), loadShaper());
+  if (DEVANAGARI.test(text) || text.includes(RUPEE)) jobs.push(loadFace(faceKey('devanagari', style.bold, false)), loadShaper());
   await Promise.all(jobs);
 }
 
@@ -96,6 +99,18 @@ export function getFallbackFace(family: FallbackFamily, bold: boolean, italic: b
   return faces.get(faceKey(family, bold, italic)) ?? faces.get(faceKey(family, bold, false)) ?? null;
 }
 
+/** The bundled face that has `ch`: the matching family, else the Devanagari one (which has ₹). */
+export function fallbackGlyph(
+  family: FallbackFamily, style: { bold: boolean; italic: boolean }, ch: string,
+): { face: FallbackFace; gid: number } | null {
+  for (const f of DEVANAGARI.test(ch) ? ['devanagari' as const] : [family, 'devanagari' as const]) {
+    const face = getFallbackFace(f, style.bold, style.italic);
+    const gid = face ? charCodeToGlyphId(face.ttf, ch.codePointAt(0)!) : 0;
+    if (face && gid) return { face, gid };
+  }
+  return null;
+}
+
 /** Glyph for one character in the bundled match of `font`, embedding it on the page. */
 export function ensureEmbeddedFallback(
   page: PDFPageInfo,
@@ -104,11 +119,9 @@ export function ensureEmbeddedFallback(
   style: { bold: boolean; italic: boolean },
   ch: string,
 ): { name: string; hex: string; width: number } | null {
-  const family = DEVANAGARI.test(ch) ? 'devanagari' : fallbackFamilyFor(font);
-  const face = getFallbackFace(family, style.bold, style.italic);
-  if (!face) return null;
-  const gid = charCodeToGlyphId(face.ttf, ch.codePointAt(0)!);
-  if (!gid) return null;
+  const found = fallbackGlyph(fallbackFamilyFor(font), style, ch);
+  if (!found) return null;
+  const { face, gid } = found;
   return {
     name: embedFace(page, objects, face),
     hex: gid.toString(16).padStart(4, '0'),
@@ -201,7 +214,7 @@ function addFont(objects: Map<string, PDFObject>, face: FallbackFace): PDFRef {
     W: new PDFArray([new PDFNumber(0), new PDFArray(widths)]),
     CIDToGIDMap: 'Identity',
   }));
-  const cmap = toUnicodeCMap(ttf);
+  const cmap = toUnicodeCMap(face);
   const toUnicode = add(new PDFStream(dict({ Length: cmap.length }), cmap, cmap));
   return add(dict({
     Type: 'Font',
@@ -213,11 +226,49 @@ function addFont(objects: Map<string, PDFObject>, face: FallbackFace): PDFRef {
   }));
 }
 
-function toUnicodeCMap(ttf: TTFFont): Uint8Array {
-  const byGid = new Map<number, number>();
-  for (const [code, gid] of ttf.cmapEntries) if (gid && !byGid.has(gid)) byGid.set(gid, code);
+/**
+ * What each glyph spells. Joined Hindi letters (half forms, conjuncts, vowel
+ * signs that change shape) have no character of their own, so they are found by
+ * shaping the combinations; otherwise readers that ignore /ActualText copy junk.
+ */
+function glyphTexts(face: FallbackFace): Map<number, string> {
+  const texts = new Map<number, string>();
+  for (const [code, gid] of face.ttf.cmapEntries) if (gid && code <= 0xffff && !texts.has(gid)) texts.set(gid, String.fromCharCode(code));
+  if (!face.key.startsWith('devanagari')) return texts;
+
+  const learn = (text: string): number => {
+    const glyphs = shapeText(face, text);
+    if (!glyphs) return 0;
+    let rest = text.replace(/\u200d/g, '');
+    const unknown = new Set<number>();
+    for (const { gid } of glyphs) {
+      const t = texts.get(gid);
+      if (t === undefined) unknown.add(gid);
+      else if (rest.startsWith(t)) rest = rest.slice(t.length);
+      else if (rest.endsWith(t)) rest = rest.slice(0, -t.length);
+    }
+    if (unknown.size === 1 && rest) texts.set([...unknown][0], rest);
+    return glyphs.length;
+  };
+  const VIRAMA = '\u094d';
+  const letters = [...Array.from({ length: 0x25 }, (_, i) => 0x915 + i), ...Array.from({ length: 8 }, (_, i) => 0x958 + i)].map(c => String.fromCharCode(c));
+  for (const c of letters) learn(`${c}${VIRAMA}\u200d`);
+  learn(`\u0930${VIRAMA}\u0915`);
+  for (const a of letters) {
+    for (const b of letters) {
+      if (learn(a + VIRAMA + b) === 1) learn(`${a}${VIRAMA}${b}${VIRAMA}\u200d`);
+    }
+    for (const sign of '\u093f\u0940\u0941\u0942\u0943\u0947\u0948\u094b\u094c\u0902') learn(a + sign);
+  }
+  // One spelling for letters with a dot below (ज़), the one keyboards type.
+  for (const [gid, t] of texts) texts.set(gid, t.normalize('NFC'));
+  return texts;
+}
+
+function toUnicodeCMap(face: FallbackFace): Uint8Array {
   const hex = (v: number) => v.toString(16).padStart(4, '0').toUpperCase();
-  const rows = [...byGid].filter(([, u]) => u <= 0xffff).sort((a, b) => a[0] - b[0]).map(([g, u]) => `<${hex(g)}> <${hex(u)}>`);
+  const rows = [...glyphTexts(face)].sort((a, b) => a[0] - b[0])
+    .map(([g, t]) => `<${hex(g)}> <${Array.from({ length: t.length }, (_, i) => hex(t.charCodeAt(i))).join('')}>`);
   const blocks: string[] = [];
   for (let i = 0; i < rows.length; i += 100) {
     const part = rows.slice(i, i + 100);

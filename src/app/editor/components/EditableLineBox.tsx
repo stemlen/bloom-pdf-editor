@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { GripHorizontal } from 'lucide-react';
+import { GripVertical } from 'lucide-react';
 import { useWindowPointerDrag } from '../hooks/usePointerDrag';
 
 /** One styled fragment inside the line editor (mirrors PDF runs). */
@@ -420,7 +420,7 @@ export function EditableLineBox(props: EditableLineBoxProps) {
 
       {/* Selection chrome */}
       <div
-        className="absolute inset-0 border border-dashed border-primary rounded-sm pointer-events-none shadow-[0_0_0_1px_rgba(232,96,122,0.3)]"
+        className="absolute -inset-x-1 -inset-y-0.5 border-[1.5px] border-primary rounded pointer-events-none"
       />
 
       {/* Move hit targets (positioned outside text bounds so text click/caret positioning is unimpeded) */}
@@ -443,14 +443,16 @@ export function EditableLineBox(props: EditableLineBoxProps) {
         onPointerDown={(e) => startDrag('move', e)}
         title="Drag to move text"
       />
-      <div
-        className="absolute -top-7 left-1/2 -translate-x-1/2 flex items-center gap-1 px-2 py-0.5 bg-primary hover:bg-bloom-600 text-white text-[9px] font-semibold rounded shadow-md cursor-grab active:cursor-grabbing z-40 select-none whitespace-nowrap border border-white/30 transition-colors"
-        onPointerDown={(e) => startDrag('move', e)}
+      <button
+        type="button"
+        tabIndex={-1}
+        aria-label="Move text"
         title="Drag to move text"
+        className="absolute top-1/2 -translate-y-1/2 -left-7 w-5 h-5 flex items-center justify-center rounded bg-primary text-primary-foreground shadow-sm cursor-grab active:cursor-grabbing z-40 touch-none"
+        onPointerDown={(e) => startDrag('move', e)}
       >
-        <GripHorizontal size={10} className="opacity-90" />
-        <span>Drag</span>
-      </div>
+        <GripVertical size={13} />
+      </button>
 
       {/* Selection highlight */}
       {selWidthPx > 0.5 && (
@@ -557,7 +559,7 @@ export function EditableLineBox(props: EditableLineBoxProps) {
         title="Resize height"
       />
       <div
-        className="absolute -right-1.5 -bottom-1.5 w-3.5 h-3.5 bg-primary border-2 border-white rounded-sm cursor-se-resize z-40 shadow"
+        className="absolute -right-1.5 -bottom-1.5 w-2.5 h-2.5 bg-card border-[1.5px] border-primary rounded-full cursor-se-resize z-40"
         onPointerDown={(e) => startDrag('resize-se', e)}
         title="Resize"
       />
