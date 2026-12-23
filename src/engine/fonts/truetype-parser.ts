@@ -502,21 +502,7 @@ function parseOS2(data: Uint8Array, tables: Map<string, TTFTable>, font: TTFFont
   if (!table) return;
 
   const r = new BinaryReader(data, table.offset);
-  r.skip(2); // version
-  r.skip(2); // xAvgCharWidth
-  r.skip(2); // usWeightClass
-  r.skip(2); // usWidthClass
-  r.skip(2); // fsType
-  r.skip(20); // subscript/superscript metrics
-  r.skip(2); // yStrikeoutSize
-  r.skip(2); // yStrikeoutPosition
-  r.skip(2); // sFamilyClass
-  r.skip(10); // panose
-  r.skip(16); // ulUnicodeRange
-  r.skip(4); // achVendID
-  r.skip(2); // fsSelection
-  r.skip(4); // usFirstCharIndex, usLastCharIndex
-
+  r.skip(68); // … fsSelection, first/last char index
   // sTypoAscender, sTypoDescender — more reliable than hhea values
   const typoAscender = r.readI16();
   const typoDescender = r.readI16();

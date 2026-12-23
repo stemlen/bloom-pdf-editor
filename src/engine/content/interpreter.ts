@@ -175,6 +175,8 @@ export interface TextRun {
   blendMode: string;
   softMask: PDFDict | null;
   clipPaths: ClipPathNode[];
+  /** Text render mode 3/7: not painted (the hidden text layer of an OCRed scan). */
+  invisible?: boolean;
 }
 
 export interface GlyphPosition {
@@ -205,6 +207,15 @@ export interface GlyphPosition {
    * the glyph's logical position onto its pre-base vowel sign.
    */
   originalE?: number;
+  /** Index of the text-showing instruction that drew this glyph. */
+  op?: number;
+  /** Page-wide drawing order of the glyph; identifies it across re-interpretations. */
+  seq?: number;
+  /**
+   * A word gap the PDF made by moving the pen instead of drawing a space (LaTeX
+   * and many typesetters do). It has no code in the content stream.
+   */
+  virtual?: boolean;
 }
 
 /** Open /ActualText span: the replacement text goes to the first glyph shown inside it. */
@@ -493,6 +504,7 @@ export function interpretPage(
   const fonts = new Map<string, FontInfo>();
 
   // State machine
+  glyphSeq = 0;
   let gs = defaultGraphicsState();
   const gsStack: GraphicsState[] = [];
 
@@ -732,6 +744,7 @@ export function interpretPage(
           let currentGlyphs: GlyphPosition[] = [];
           let currentText = '';
           let firstRun: TextRun | null = null;
+          let pendingGapEm = 0;
 
           const flushChunk = () => {
             if (firstRun && currentGlyphs.length > 0) {
@@ -758,6 +771,7 @@ export function interpretPage(
             currentGlyphs = [];
             currentText = '';
             firstRun = null;
+            pendingGapEm = 0;
           };
 
           for (let j = 0; j < arr.length; j++) {
@@ -770,6 +784,8 @@ export function interpretPage(
               const isColumnJump = Math.abs(item.value) > 400 || Math.abs(displacement) > Math.max(gs.textFontSize * 1.25, 10);
               if (isColumnJump && currentGlyphs.length > 0) {
                 flushChunk();
+              } else if (item.value < 0) {
+                pendingGapEm += -item.value / 1000;
               }
 
               textMatrix = {
@@ -780,6 +796,13 @@ export function interpretPage(
             } else {
               const result = showTextString(item, gs, textMatrix, fonts, objects, page, i, activeActualText());
               if (result) {
+                const prev = currentGlyphs[currentGlyphs.length - 1];
+                const first = result.run.glyphs[0];
+                if (prev && pendingGapEm > VIRTUAL_SPACE_EM && needsVirtualSpace(prev, first)) {
+                  currentGlyphs.push(virtualSpaceAfter(prev, first.tRm.e - (prev.tRm.e + prev.width)));
+                  currentText += ' ';
+                }
+                pendingGapEm = 0;
                 if (!firstRun) firstRun = result.run;
                 currentGlyphs.push(...result.run.glyphs);
                 currentText += result.run.text;
@@ -1188,6 +1211,39 @@ interface ShowTextResult {
   newTextMatrix: Matrix;
 }
 
+let glyphSeq = 0;
+
+/** Pen moves wider than this (in ems) inside one TJ are word gaps, not kerning. */
+const VIRTUAL_SPACE_EM = 0.17;
+
+/** True for a gap between two visible, unshaped, horizontally set glyphs. */
+export function needsVirtualSpace(prev: GlyphPosition, next: GlyphPosition): boolean {
+  if (prev.actualText || next.actualText || !prev.unicode || !next.unicode) return false;
+  if (Math.abs(prev.tRm.b) > 1e-3 * Math.abs(prev.tRm.a) || prev.tRm.a <= 0) return false;
+  if (/\s$/.test(prev.unicode) || /^\s/.test(next.unicode)) return false;
+  // Shaped scripts position marks with pen moves; their word gaps are real glyphs.
+  return !/[\u0590-\u0dff]/.test(prev.unicode + next.unicode);
+}
+
+/** A stand-in space for a word gap that has no space glyph. */
+export function virtualSpaceAfter(prev: GlyphPosition, gap: number): GlyphPosition {
+  const em = Math.hypot(prev.tRm.a, prev.tRm.b) || prev.fontSize || 1;
+  const x = prev.tRm.e + prev.width;
+  return {
+    ...prev,
+    charCode: 32,
+    unicode: ' ',
+    x,
+    width: gap,
+    textSpaceWidth: gap / em,
+    tRm: { ...prev.tRm, e: x },
+    actualText: undefined,
+    originalE: undefined,
+    seq: undefined,
+    virtual: true,
+  };
+}
+
 function showTextString(
   strObj: PDFObject,
   gs: GraphicsState,
@@ -1364,6 +1420,8 @@ function showTextString(
       fontSize: Math.abs(tRm.d || tRm.a),
       textSpaceWidth: glyphWidth1000 / 1000,
       tRm,
+      op: sourceInstructionIndex,
+      seq: glyphSeq++,
       ...(actualText ? { actualText: true } : {}),
     });
 
@@ -1425,6 +1483,7 @@ function showTextString(
       blendMode: gs.blendMode,
       softMask: gs.softMask,
       clipPaths: [...gs.clipPaths],
+      ...(gs.textRenderMode === 3 || gs.textRenderMode === 7 ? { invisible: true } : {}),
     },
     newTextMatrix: textMatrix,
   };

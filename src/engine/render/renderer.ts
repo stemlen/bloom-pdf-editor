@@ -181,7 +181,7 @@ export async function renderPageToCanvas(
         if (renderPaths) drawPath(ctx, item, softMaskMap);
         break;
       case 'text':
-        if (renderText) {
+        if (renderText && !item.invisible) {
           drawTextRunWithFlow(ctx, item, fonts, flowDraw, drawnJustifiedRuns, softMaskMap);
         }
         break;
@@ -321,7 +321,7 @@ export async function renderPageToCanvas(
             const item = annotInterpreted.displayList[j];
             switch (item.type) {
               case 'path': if (renderPaths) drawPath(ctx, item); break;
-              case 'text': if (renderText) drawTextRun(ctx, item, annotFonts); break;
+              case 'text': if (renderText && !item.invisible) drawTextRun(ctx, item, annotFonts); break;
               case 'image': if (renderImages) await drawImage(ctx, item, mockPage, objects); break;
               case 'form': await drawFormItem(ctx, item, mockPage, objects, options); break;
               case 'shading': if (renderImages) drawShadingItem(ctx, item, mockPage, objects); break;
@@ -1624,7 +1624,7 @@ async function drawFormXObject(
         if (renderPaths) drawPath(targetCtx, item);
         break;
       case 'text':
-        if (renderText) drawTextRun(targetCtx, item, formFonts);
+        if (renderText && !item.invisible) drawTextRun(targetCtx, item, formFonts);
         break;
       case 'image':
         if (renderImages) await drawImage(targetCtx, item, formPageMock, objects);

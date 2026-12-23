@@ -113,8 +113,8 @@ function runHasPathUnderline(run: TextRun, paths: PathItem[]): boolean {
   const fs = visualFontSize(run);
   const yTarget = run.y - fs * 0.12;
   for (const p of paths) {
-    if (p.paintType !== 'stroke' && p.paintType !== 'both') continue;
-    if (p.height > fs * 0.5) continue;
+    // Word draws underlines as thin filled boxes; most other apps stroke a line.
+    if (p.paintType === 'none' || p.height > (p.paintType === 'fill' ? fs * 0.16 : fs * 0.5)) continue;
     if (p.width < fs * 0.4) continue;
     if (p.lineWidth > fs * 0.4) continue;
     const py = p.y + p.height * 0.5;
@@ -579,8 +579,17 @@ export default function EditorPage() {
    * untouched — re-serializing would invalidate the signature.
    */
   const signedPristineRef = useRef(false);
+  /**
+   * True once the document differs from doc.rawBytes. Unlike isDirty ("not
+   * downloaded yet") it stays true after a download, so the next download or
+   * export still contains the edits.
+   */
+  const editedRef = useRef(false);
   const setIsDirty = useCallback((dirty: boolean) => {
-    if (dirty) signedPristineRef.current = false;
+    if (dirty) {
+      signedPristineRef.current = false;
+      editedRef.current = true;
+    }
     setIsDirtyState(dirty);
   }, []);
   const [isSearchOpen, setIsSearchOpen] = useState(false);
@@ -1128,6 +1137,9 @@ export default function EditorPage() {
         floatingImages: [],
         signatures: [],
       };
+      await engine.inlineDocumentForms(parsed);
+      if (cancelled) return;
+      editedRef.current = false;
       setDoc(parsed);
       setTotalPages(parsed.pages.length);
       setCurrentPage(pageIndex);
@@ -1254,6 +1266,8 @@ export default function EditorPage() {
     setPasswordError(null);
     try {
       const opened = await getPdfBackend().open(pending, password);
+      await engine.inlineDocumentForms(opened.doc);
+      editedRef.current = false;
       setDoc(opened.doc);
       setTotalPages(opened.doc.pages.length);
       setCurrentPage(0);
@@ -1423,7 +1437,17 @@ export default function EditorPage() {
             return (p.height || 0) <= 8 && (p.width || 0) >= 10;
           }) as PathItem[];
           if (!cancelled) setDisplayItems(visItems as (ImageItem | PathItem)[]);
-          if (!cancelled) setStrokePaths(thinStrokes);
+          // Rules wider than the text above them are table borders or form
+          // blanks, not underlines.
+          const underlines = (interpreted.displayList.filter((di: DisplayItem) => di.type === 'path') as PathItem[])
+            .filter(p => p.paintType !== 'none' && p.height <= 3 && p.width >= 3
+              && (result.documentFlow?.lines ?? result.textLines ?? []).some((l: TextLine) => {
+                const drop = l.baseline - (p.y + p.height / 2);
+                const slack = l.fontSize * 0.45;
+                return drop > -l.fontSize * 0.1 && drop < l.fontSize * 0.35
+                  && p.x > l.x - slack && p.x + p.width < l.rightEdge + slack;
+              }));
+          if (!cancelled) setStrokePaths(underlines);
           if (!cancelled) {
             try {
               const lines = result.documentFlow?.lines ?? result.textLines ?? [];
@@ -2023,6 +2047,32 @@ export default function EditorPage() {
     }
   }, [doc, currentPage, setEditingLine, renderResult, strokePaths, detectedTables]);
 
+  /** Most common colour around a line on the rendered page (the paper of a scan). */
+  const paperColorAround = useCallback((line: TextLine): [number, number, number] => {
+    const canvas = pdfCanvasRef.current;
+    const page = doc?.pages[currentPage];
+    const g = canvas?.getContext('2d');
+    if (!canvas || !page || !g || !renderResult) return [1, 1, 1];
+    const k = canvas.height / renderResult.pageHeight;
+    const x = Math.max(0, Math.floor((line.x - page.mediaBox.x - line.fontSize * 0.3) * k));
+    const y = Math.max(0, Math.floor((renderResult.pageHeight - (line.baseline - page.mediaBox.y) - line.fontSize) * k));
+    const w = Math.min(canvas.width - x, Math.ceil((line.width + line.fontSize * 0.6) * k));
+    const h = Math.min(canvas.height - y, Math.ceil(line.fontSize * 1.4 * k));
+    if (w <= 0 || h <= 0) return [1, 1, 1];
+    const { data } = g.getImageData(x, y, w, h);
+    const counts = new Map<number, number>();
+    let best = 0xffffff;
+    let most = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      const key = ((data[i] & 0xfc) << 16) | ((data[i + 1] & 0xfc) << 8) | (data[i + 2] & 0xfc);
+      const n = (counts.get(key) ?? 0) + 1;
+      counts.set(key, n);
+      if (n > most) { most = n; best = key; }
+    }
+    const channel = (v: number) => Math.min(1, ((v & 0xff) + 2) / 255);
+    return [channel(best >> 16), channel(best >> 8), channel(best)];
+  }, [doc, currentPage, renderResult]);
+
   // ── Text edit submit — surgical in-place line edit (preserve positions) ──
   const handleEditSubmit = useCallback(async (closeEdit: boolean = true) => {
     if (!editingLine || !doc || !engineRef.current) return;
@@ -2060,6 +2110,8 @@ export default function EditorPage() {
       const page = doc.pages[currentPage];
       const targetLine = editAnchorLineRef.current ?? editingLine;
       const snapshot = undoSnapshotRef.current;
+      /** The engine laid out the whole line: no spacing fix-ups needed after it. */
+      let rebuilt = false;
       let bytes = snapshot?.pageIndex === currentPage
         ? new Uint8Array(snapshot.contentBytes)
         : engine.getPageContentBytes(page, doc.objects);
@@ -2077,6 +2129,10 @@ export default function EditorPage() {
         const caretAfter = editSelRef.current.end;
         // Do NOT collapse multi-spaces on commit — live overlay gaps were real
         // inserts, and smashing them made spaces vanish on click-away.
+        await Promise.all([...new Set(targetLine.runs.map(r => r.fontName))].map(name => {
+          const font = renderResult?.fonts.get(name);
+          return engine.loadFallbackFonts(font, resolveRunStyleFlags(name, font), commitText);
+        }));
         const editResult = engine.applyLineTextEdit(
           bytes,
           page,
@@ -2089,6 +2145,7 @@ export default function EditorPage() {
             caretAfter,
             skipResidualCorrection: pendingStyles.some(p => p.patch.fontSize != null),
             fontSizeOverrides: fontSizeOverrides.length > 0 ? fontSizeOverrides : undefined,
+            coverColor: targetLine.runs.some(r => r.invisible) ? paperColorAround(targetLine) : undefined,
           },
         );
 
@@ -2115,6 +2172,7 @@ export default function EditorPage() {
           }
         }
         bytes = editResult.newContentBytes;
+        rebuilt = editResult.rebuilt === true;
       }
 
       if (moved) {
@@ -2186,7 +2244,7 @@ export default function EditorPage() {
         // selection enlarge only.
         // Skip when text-edit already reserved large-font width via fontSizeOverrides
         // — stacking both invents a river after the enlarged insert.
-        if (textChanged && fontSizeOverrides.length === 0) {
+        if (textChanged && (rebuilt || fontSizeOverrides.length === 0)) {
           const fsRanges = queued
             .filter(q => q.patch.fontSize != null)
             .map(q => ({
@@ -2236,7 +2294,7 @@ export default function EditorPage() {
           // Splits invalidate sourceInstructionIndices — refresh before next patch
           if (qi < queued.length - 1) refreshStyleLine();
         }
-      } else if (textChanged) {
+      } else if (textChanged && !rebuilt) {
         // No pending styles — pack measured gaps after the text rewrite only.
         // Skip when spaces were inserted: TJ space advances inflate measured
         // widths and residual packing then pulls trailers left, collapsing
@@ -2294,7 +2352,7 @@ export default function EditorPage() {
     } finally {
       setIsSaving(false);
     }
-  }, [editingLine, editText, editOffsetCss, scale, doc, currentPage, setEditingLine, renderResult, pushEditorHistory, applyStyle]);
+  }, [editingLine, editText, editOffsetCss, scale, doc, currentPage, setEditingLine, renderResult, pushEditorHistory, paperColorAround]);
 
   // ── Edit cancel — discard overlay only; PDF untouched until commit ──
   const handleEditCancel = useCallback(async () => {
@@ -2952,6 +3010,43 @@ export default function EditorPage() {
   }, [renderResult]);
 
   // ── Canvas click handler — caret-based, no boxes ──
+  /** Add a text box and put the cursor in it, styled like `like` or with the defaults. */
+  const startTextBox = useCallback((pdfX: number, pdfY: number, text: string, like?: TextLine) => {
+    const run = like?.runs.find(r => r.text.trim());
+    const family = run && engineRef.current
+      ? { serif: 'Times New Roman', caladea: 'Times New Roman', mono: 'Courier New' }[
+          engineRef.current.fallbackFamilyFor(renderResult?.fonts.get(run.fontName)) as string] ?? DEFAULT_TEXT_STYLE.fontFamily
+      : DEFAULT_TEXT_STYLE.fontFamily;
+    const color = run?.fillColor
+      ? '#' + run.fillColor.map(c => Math.round(c * 255).toString(16).padStart(2, '0')).join('')
+      : DEFAULT_TEXT_STYLE.color;
+    const newBox: FloatingText = {
+      id: Math.random().toString(36).slice(2, 11),
+      pdfX,
+      pdfY,
+      text,
+      fontSize: like ? Math.max(6, Math.round(like.fontSize * 2) / 2) : DEFAULT_TEXT_STYLE.fontSize,
+      fontFamily: family,
+      color,
+    };
+    setTextFontSize(newBox.fontSize);
+    setTextFontFamily(newBox.fontFamily);
+    setTextColor(newBox.color);
+    setTextBold(false);
+    setTextItalic(false);
+    setTextUnderline(false);
+    setTextAlign('left');
+    setTextStrikethrough(false);
+    setTextHighlight(null);
+    setTextLineHeight(DEFAULT_TEXT_BOX_STYLE.lineHeight);
+    setTextLetterSpacing(0);
+    setTextList('none');
+    focusFloatingTextIdRef.current = newBox.id;
+    // An empty box is not a change yet: it is recorded once something is typed.
+    updateFloatingTexts(prev => [...prev, newBox], text ? 'add-text-box' : undefined);
+    setActiveFloatingTextId(newBox.id);
+  }, [renderResult, updateFloatingTexts]);
+
   const handleCanvasClick = useCallback((e: React.MouseEvent) => {
     if (!renderResult || !doc) return;
     const wrapper = canvasContainerRef.current;
@@ -3094,7 +3189,8 @@ export default function EditorPage() {
         const spatialHit = spatialIndexRef.current
           ? hitTestDisplayList(spatialIndexRef.current, pdfX, pdfY)
           : null;
-        const itemHit = spatialHit && (spatialHit.data.type === 'image' || spatialHit.data.type === 'path')
+        // While editing text, cell backgrounds and rules are part of the page, not targets.
+        const itemHit = spatialHit && (spatialHit.data.type === 'image' || (spatialHit.data.type === 'path' && activeTool === 'select'))
           ? spatialHit.data as ImageItem | PathItem
           : null;
         if (itemHit) {
@@ -3105,12 +3201,23 @@ export default function EditorPage() {
           setActiveTool('select');
           return;
         }
+        // The first click outside something finishes it; the next one on an
+        // empty spot starts typing there.
+        const wasBusy = !!(editingLine || selectedDisplayItem || activeFloatingTextId
+          || activeFloatingImageId || selectedSignatureId || selectedDrawing);
         setSelectedDisplayItem(null);
         if (editingLine) {
           handleEditSubmit();
         } else {
           setEditingLine(null);
           setSelectedLine(null);
+        }
+        if (activeTool === 'text' && !wasBusy) {
+          const nearest = [...renderResult.textLines].sort((a, b) =>
+            Math.abs(a.baseline - pdfY) - Math.abs(b.baseline - pdfY))[0];
+          const size = nearest ? Math.round(nearest.fontSize * 2) / 2 : DEFAULT_TEXT_STYLE.fontSize;
+          startTextBox(pdfX, pdfY - size * 0.35, '', nearest);
+          return;
         }
         setActiveFloatingTextId(null);
         setActiveFloatingImageId(null);
@@ -3141,35 +3248,7 @@ export default function EditorPage() {
       }
 
       if (!doc || !renderResult) return;
-      const page = doc.pages[currentPage];
-
-      // A new box always starts from the default style, not whatever was last
-      // used on another line; the sidebar is reset to match it.
-      const newBox: FloatingText = {
-        id: Math.random().toString(36).slice(2, 11),
-        pdfX,
-        pdfY,
-        text: 'New text',
-        fontSize: DEFAULT_TEXT_STYLE.fontSize,
-        fontFamily: DEFAULT_TEXT_STYLE.fontFamily,
-        color: DEFAULT_TEXT_STYLE.color,
-      };
-      setTextFontSize(DEFAULT_TEXT_STYLE.fontSize);
-      setTextFontFamily(DEFAULT_TEXT_STYLE.fontFamily);
-      setTextColor(DEFAULT_TEXT_STYLE.color);
-      setTextBold(false);
-      setTextItalic(false);
-      setTextUnderline(false);
-      setTextAlign('left');
-      setTextStrikethrough(false);
-      setTextHighlight(null);
-      setTextLineHeight(DEFAULT_TEXT_BOX_STYLE.lineHeight);
-      setTextLetterSpacing(0);
-      setTextList('none');
-
-      focusFloatingTextIdRef.current = newBox.id;
-      updateFloatingTexts(prev => [...prev, newBox], 'add-text-box');
-      setActiveFloatingTextId(newBox.id);
+      startTextBox(pdfX, pdfY, 'New text');
       setActiveTool('text');
 
     } else if (activeTool === 'highlight') {
@@ -3223,7 +3302,7 @@ export default function EditorPage() {
       setSelectedSignatureId(null);
       setSelectedPdfSigFieldId(null);
     }
-  }, [renderResult, doc, currentPage, scale, activeTool, editingLine, handleEditSubmit, beginEditSession, displayItems, textFontSize, textColor, textFontFamily, highlightColor, formFields, handleFormFieldSelect, linksHighlighted, linkPopoverMode, resolveLinkDisplay, pdfSignatureFields, placeLibrarySignatureIntoField, pushEditorHistory, updateFloatingTexts]);
+  }, [renderResult, doc, currentPage, scale, activeTool, editingLine, handleEditSubmit, beginEditSession, highlightColor, formFields, handleFormFieldSelect, linksHighlighted, linkPopoverMode, resolveLinkDisplay, pdfSignatureFields, placeLibrarySignatureIntoField, pushEditorHistory, startTextBox, selectedDisplayItem, activeFloatingTextId, activeFloatingImageId, selectedSignatureId, selectedDrawing]);
 
   // Double-click in select mode → enter text edit
   const handleCanvasDoubleClick = useCallback((e: React.MouseEvent) => {
@@ -4697,8 +4776,8 @@ export default function EditorPage() {
 
     // Only paint live overrides when style differs from the caret run.
     // Matching inserts stay in the run's span (no 1-glyph splits that break
-    // bold face / underline continuity). Path underlines still need a
-    // commit-only pending patch so the PDF underline extends.
+    // bold face / underline continuity). Drawn underlines
+    // grow with the text when the engine lays the line out again.
     if (delta > 0) {
       const styleIdx = editAt > 0 ? editAt - 1 : 0;
       // Redistribute current text onto frozen runs — do NOT use raw anchor
@@ -4785,12 +4864,6 @@ export default function EditorPage() {
             { start: insertStart, end: insertEnd, fontSize: ts.fontSize },
           ]);
         }
-      } else if (ts.underline && destRun && !destRun.isUnderline && runHasPathUnderline(destRun, strokePaths)) {
-        // Path-drawn underline won't grow with new glyphs on commit
-        pendingStylesRef.current = [
-          ...pendingStylesRef.current,
-          { patch: { underline: true }, start: insertStart, end: insertEnd },
-        ];
       }
     }
 
@@ -5273,7 +5346,7 @@ export default function EditorPage() {
     // which destroys green headings and table fills in Word export.
     const raw = doc.rawBytes;
     const encrypted = isEncryptedDocument(doc);
-    if (!isDirty && !encrypted && raw && raw.byteLength > 5) {
+    if (!editedRef.current && !encrypted && raw && raw.byteLength > 5) {
       return raw instanceof Uint8Array ? raw : new Uint8Array(raw);
     }
     const exportDoc = await createExportDocWithOverlays(
@@ -5287,7 +5360,7 @@ export default function EditorPage() {
     if (encrypted) return pdfBytesForConversion(exportDoc, engineRef.current);
     const bytes = await getPdfBackend().save(exportDoc, 'quick');
     return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-  }, [doc, currentPage, isDirty, createExportDocWithOverlays]);
+  }, [doc, currentPage, createExportDocWithOverlays]);
 
   // Asks before a download rewrites a signed PDF (compression, or edits after signing).
   const [signedCompressOpen, setSignedCompressOpen] = useState(false);
@@ -5314,7 +5387,7 @@ export default function EditorPage() {
       const untouched =
         noOverlays &&
         !!raw && raw.byteLength > 5 &&
-        (signedPristineRef.current || (!isDirty && signaturesRef.current.length === 0));
+        (signedPristineRef.current || (!editedRef.current && signaturesRef.current.length === 0));
       let bytes: Uint8Array;
       // Rewriting a digitally signed file breaks its signature: ask first.
       let keepSignedFile = false;
@@ -5360,7 +5433,7 @@ export default function EditorPage() {
     } finally {
       setIsSaving(false);
     }
-  }, [doc, currentPage, fileName, saveMode, isDirty, setIsDirty, createExportDocWithOverlays]);
+  }, [doc, currentPage, fileName, saveMode, setIsDirty, createExportDocWithOverlays]);
 
   // ── Compressed Download ──
 
@@ -6823,6 +6896,11 @@ export default function EditorPage() {
                       const atFocus = floatingTextAtFocusRef.current;
                       floatingTextAtFocusRef.current = null;
                       const now = floatingTextsRef.current.find(p => p.id === ft.id);
+                      if (now && !now.text.trim()) {
+                        // Left empty: nothing to keep.
+                        updateFloatingTexts(prev => prev.filter(p => p.id !== ft.id), atFocus?.text.trim() ? 'delete-text-box' : undefined);
+                        return;
+                      }
                       if (atFocus?.id === ft.id && now && now.text !== atFocus.text) recordFloatingTexts('edit-text-box');
                     }}
                     className="bg-transparent outline-none overflow-hidden block resize p-0 m-0 border-0"

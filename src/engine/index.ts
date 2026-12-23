@@ -777,3 +777,7 @@ export {
   detectAndRemoveAllWatermarks,
 } from './watermark/watermark-remover';
 export type { RemovalResult, BatchRemovalResult } from './watermark/watermark-remover';
+
+export { loadFallbackFonts, registerFallbackFace, fallbackFamilyFor } from './fonts/embedded-fallback';
+export { rebuildLineEdit } from './editor/line-rebuild';
+export { inlineDocumentForms, inlineTextForms } from './editor/inline-forms';

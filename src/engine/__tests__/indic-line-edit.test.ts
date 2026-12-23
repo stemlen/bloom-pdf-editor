@@ -88,39 +88,11 @@ describe('editing Hindi lines (Chromium PDFs)', () => {
     expect(flow.lines.map(l => l.text)).toContain('धन्यवाद! पुनः पधारें।');
   });
 
-  it('paints the erase box under the page CTM, over the edited word', async () => {
+  it('never paints over the page: cell fills and rules survive', async () => {
     const doc = await load('hi-2-table-invoice.pdf');
-    const { after, flow: before } = (() => {
-      const r = editLine(doc, 'चीनी', 'चावल');
-      return { after: r.after, flow: flowOf(doc, r.before) };
-    })();
-    const word = before.lines.find(l => l.text === 'चीनी')!;
-    const ins = parseContentStream(after);
-    // CTM at each `re` (Chromium: .24 0 0 -.24 0 842.88 cm, then 3.125 0 0 3.125 0 0 cm)
-    let ctm = [1, 0, 0, 1, 0, 0];
-    const stack: number[][] = [];
-    const rects: number[][] = [];
-    let fillWhite = false;
-    for (const i of ins) {
-      const n = i.operands.map(o => (o instanceof PDFNumber ? o.value : 0));
-      if (i.operator === 'q') stack.push(ctm);
-      else if (i.operator === 'Q') ctm = stack.pop() ?? ctm;
-      else if (i.operator === 'cm') {
-        const [a, b, c, d, e, f] = n;
-        const [A, B, C, D, E, F] = ctm;
-        ctm = [a * A + b * C, a * B + b * D, c * A + d * C, c * B + d * D, e * A + f * C + E, e * B + f * D + F];
-      } else if (i.operator === 'rg') fillWhite = n.every(v => v === 1);
-      else if (i.operator === 're' && fillWhite) {
-        const [x, y, w, h] = n;
-        const px = (u: number, v: number) => [u * ctm[0] + v * ctm[2] + ctm[4], u * ctm[1] + v * ctm[3] + ctm[5]];
-        const p1 = px(x, y);
-        const p2 = px(x + w, y + h);
-        rects.push([Math.min(p1[0], p2[0]), Math.min(p1[1], p2[1]), Math.max(p1[0], p2[0]), Math.max(p1[1], p2[1])]);
-      }
-    }
-    expect(rects.length).toBeGreaterThan(0);
-    const covers = rects.some(([x0, y0, x1, y1]) =>
-      x0 <= word.x + 1 && x1 >= word.x + word.width - 1 && y0 <= word.baseline && y1 >= word.baseline);
-    expect(covers).toBe(true);
+    const { before, after } = editLine(doc, 'चीनी', 'चावल');
+    const boxes = (bytes: Uint8Array) => parseContentStream(bytes).filter(i => i.operator === 're')
+      .map(i => i.operands.map(o => (o instanceof PDFNumber ? o.value : NaN)).join(' '));
+    expect(boxes(after)).toEqual(boxes(before));
   });
 });
