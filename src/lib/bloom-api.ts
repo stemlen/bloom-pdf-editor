@@ -131,6 +131,30 @@ export async function checkBloomHealth(): Promise<BloomHealth> {
   return { ok: true, phase: 'in-browser', targets: [...BLOOM_CONVERT_TARGETS] };
 }
 
+/** Word files come from the editor's own engine, which keeps the page's look. */
+async function convertToDocx(
+  bytes: Uint8Array,
+  filename: string,
+  pages: number[] | null | undefined,
+  { onProgress, signal }: { onProgress?: (job: BloomJob) => void; signal?: AbortSignal },
+): Promise<{ blob: Blob; filename: string; job: BloomJob }> {
+  const job: BloomJob = {
+    id: `docx-${nextId++}`, state: 'Queued', progress: 0, request: { filename, target: 'docx', ...(pages ? { pages } : {}) },
+  };
+  const { pdfToDocx, DOCX_TYPE } = await import('./pdf-to-docx');
+  const base = filename.replace(/\.pdf$/i, '');
+  const file = await pdfToDocx(bytes, {
+    pages, title: base, signal,
+    onStage: (state, progress) => {
+      Object.assign(job, { state, progress });
+      onProgress?.({ ...job });
+    },
+  });
+  Object.assign(job, { state: 'Completed', progress: 100 });
+  onProgress?.({ ...job });
+  return { blob: new Blob([file as BlobPart], { type: DOCX_TYPE }), filename: `${base}.docx`, job };
+}
+
 /** Convert a PDF in the in-browser Bloom engine and return the converted file. */
 export function convertAndDownload(
   bytes: Uint8Array,
@@ -143,6 +167,7 @@ export function convertAndDownload(
   } = {},
 ): Promise<{ blob: Blob; filename: string; job: BloomJob }> {
   if (options.signal?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  if (target === 'docx') return convertToDocx(bytes, filename, pages, options);
   return new Promise((resolve, reject) => {
     const id = nextId++;
     pending.set(id, { resolve, reject, onProgress: options.onProgress });

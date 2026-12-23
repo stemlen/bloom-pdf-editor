@@ -1,0 +1,668 @@
+/** Read a PDF page into display space: upright, origin top-left, y downwards. */
+
+import {
+  interpretPage, type ClipPathNode, type GlyphPosition, type ImageItem, type PathItem, type ShadingItem, type TextRun,
+} from '../../content/interpreter';
+import { parseContentStream, type CSInstruction } from '../../content/operator-lexer';
+import { listPageLinks } from '../../editor/link';
+import { compileInstructions } from '../../editor/text-editor';
+import { buildDocumentFlow } from '../../flow';
+import { visualFontSize } from '../../flow/metrics';
+import { loadPageFonts, type FontData } from '../../fonts/font-parser';
+import { getPageContentBytes, getResource, resolveRef } from '../../parser/parser';
+import { PDFDict, PDFName, PDFNumber, PDFStream, type PDFDocumentData, type PDFPageInfo, type PDFRef } from '../../types';
+import { loadMetrics, wordCharWidth, wordFontFor, type WordFont } from './fonts';
+import { gradientShape } from './gradient';
+import { mediaFor } from './media';
+import {
+  EM_GAP, type Char, type CharStyle, type FillRect, type HRule, type PageModel, type Picture, type Row, type Segment,
+  type Shape, type SideText, type VRule,
+} from './model';
+
+type M = { a: number; b: number; c: number; d: number; e: number; f: number };
+const mul = (m: M, n: M): M => ({
+  a: m.a * n.a + m.b * n.c, b: m.a * n.b + m.b * n.d,
+  c: m.c * n.a + m.d * n.c, d: m.c * n.b + m.d * n.d,
+  e: m.e * n.a + m.f * n.c + n.e, f: m.e * n.b + m.f * n.d + n.f,
+});
+
+const COMPLEX = /[\u0900-\u0dff\u0e00-\u0fff\u1000-\u109f\u1780-\u17ff]/;
+const hex = (c: readonly number[] | null | undefined) =>
+  (c ?? [0, 0, 0]).map(v => Math.round(Math.max(0, Math.min(1, v)) * 255).toString(16).padStart(2, '0')).join('').toUpperCase();
+
+export async function collectPage(doc: PDFDocumentData, index: number): Promise<PageModel> {
+  const page = doc.pages[index];
+  const crop = page.cropBox.width > 0 && page.cropBox.height > 0 ? page.cropBox : page.mediaBox;
+  const turn = ((page.rotate % 360) + 360) % 360;
+  const [W, H] = [crop.width, crop.height];
+  // User space → upright page, still y-up, origin at the bottom-left.
+  const upright: M = turn === 90 ? { a: 0, b: -1, c: 1, d: 0, e: -crop.y, f: W + crop.x }
+    : turn === 180 ? { a: -1, b: 0, c: 0, d: -1, e: W + crop.x, f: H + crop.y }
+      : turn === 270 ? { a: 0, b: 1, c: -1, d: 0, e: H + crop.y, f: -crop.x }
+        : { a: 1, b: 0, c: 0, d: 1, e: -crop.x, f: -crop.y };
+  const width = turn % 180 ? H : W;
+  const height = turn % 180 ? W : H;
+
+  const layers = readLayers(getPageContentBytes(page, doc.objects), page, doc, upright, []);
+
+  const model: PageModel = { width, height, rows: [], hRules: [], vRules: [], fills: [], shapes: [], pictures: [], sideTexts: [] };
+  const pointIn = (m: M) => (x: number, y: number): [number, number] => [x * m.a + y * m.c + m.e, height - (x * m.b + y * m.d + m.f)];
+  const point = pointIn(upright);
+
+  // ── Text ──
+  const fonts = new Map<string, FontData>();
+  const runs = layers.flatMap((layer, n) => layer.text.map((r) => {
+    // Each form has its own font names.
+    const fontName = n === 0 ? r.fontName : `${r.fontName}@${n}`;
+    const font = layer.fonts.get(r.fontName);
+    if (font) fonts.set(fontName, font);
+    return { ...turnRun(r, layer.matrix), fontName };
+  })).filter(r => r.fillAlpha > 0.02 && r.glyphs.length > 0
+    && r.x < width && r.x + r.width > -1 && r.y < height && r.y > -r.fontSize);
+  const isUpright = (r: TextRun) => {
+    const { a, b } = r.glyphs[0].tRm;
+    return a > 0 && Math.abs(b) < 0.02 * a;
+  };
+  const wordFonts = new Map<FontData | string, WordFont>();
+  const dataOf = (r: TextRun) => fonts.get(r.fontName) ?? r.fontName;
+  const indic = new Set(runs.filter(r => COMPLEX.test(r.text)).map(r => dataOf(r)));
+  const fontOf = (r: TextRun) => {
+    const key = dataOf(r);
+    let f = wordFonts.get(key);
+    if (!f) wordFonts.set(key, f = wordFontFor(r.fontName, typeof key === 'string' ? undefined : key, indic.has(key)));
+    return f;
+  };
+  runs.forEach(fontOf);
+  await loadMetrics(wordFonts.values());
+
+  const flat = runs.filter(isUpright);
+  const lines = buildDocumentFlow(flat).lines;
+  const all: Array<{ chars: Char[]; baseline: number; line: number }> = [];
+  lines.forEach((line, i) => {
+    const joined = line.segments.map(s => s.text).join('');
+    const chars = joined === line.text
+      ? line.segments.flatMap(s => runChars(s.run, s.text, fontOf(s.run), height - line.baseline, height))
+      : spreadChars(line.text, line.runs, line.x, line.rightEdge, fontOf);
+    if (chars.some(c => c.t.trim())) all.push({ chars: chars.sort((p, q) => p.x0 - q.x0), baseline: height - line.baseline, line: i });
+  });
+  model.rows = buildRows(all);
+  model.sideTexts = sideTexts(runs.filter(r => !isUpright(r)), fontOf, height);
+
+  // ── Vector art and pictures ──
+  let id = 0;
+  for (const { item, matrix, page: owner, outer } of layers.flatMap(l => l.items)) {
+    id++;
+    const at = pointIn(matrix);
+    const clip = intersect(outer.map(o => clipBounds(o.clips, pointIn(o.matrix))), clipBounds(item.clipPaths, at));
+    if (item.type === 'path') readPath(item, at, clip, Math.sqrt(Math.abs(matrix.a * matrix.d - matrix.b * matrix.c)), model, id);
+    else if (item.type === 'shading') {
+      const shape = gradientShape(item, owner, doc.objects, at, clip, id);
+      if (shape) model.shapes.push(shape);
+    } else if (item.type === 'image') {
+      const picture = await readImage(item, matrix, height, owner, doc, id, clip);
+      if (picture) model.pictures.push(picture);
+    }
+  }
+  // Pictures under text go behind it; so does everything drawn as art.
+  for (const p of model.pictures) {
+    const over = model.rows.filter(r => r.baseline > p.y + 2 && r.baseline < p.y + p.h && r.x1 > p.x + 2 && r.x0 < p.x + p.w - 2);
+    // A scan covers its own OCR text, which stays searchable underneath.
+    p.behind = over.some(r => r.chars.some(c => c.t.trim() && !c.style.hidden));
+  }
+
+  drawnBullets(model);
+  numberedItems(model.rows);
+  decorate(model);
+  for (const link of listPageLinks(doc, index)) {
+    const url = safeUrl(link.url);
+    if (!url) continue;
+    const [ax, ay] = point(link.rect.x, link.rect.y);
+    const [bx, by] = point(link.rect.x + link.rect.width, link.rect.y + link.rect.height);
+    const [x0, x1, y0, y1] = [Math.min(ax, bx), Math.max(ax, bx), Math.min(ay, by), Math.max(ay, by)];
+    for (const row of model.rows) {
+      const mid = row.baseline - row.size * 0.3;
+      if (mid < y0 || mid > y1) continue;
+      restyle(row, x0, x1, { link: url });
+    }
+  }
+  return model;
+}
+
+interface Outer { clips: ClipPathNode[]; matrix: M }
+interface Placed { item: PathItem | ImageItem | ShadingItem; matrix: M; page: PDFPageInfo; outer: Outer[] }
+interface Layer { matrix: M; text: TextRun[]; fonts: Map<string, FontData>; items: Placed[] }
+
+/** The page's content and that of every form placed on it (logos, stamps, embedded pages), in drawing order. */
+function readLayers(bytes: Uint8Array, page: PDFPageInfo, doc: PDFDocumentData, matrix: M, outer: Outer[], depth = 0): Layer[] {
+  const { displayList, textRuns } = interpretPage(scaleStrokes(bytes, page, doc.objects), page, doc.objects);
+  const layer = (text: TextRun[]): Layer => ({ matrix, text, fonts: text.length ? loadPageFonts(page.resources, doc.objects) : new Map(), items: [] });
+  const out = [layer(textRuns)];
+  for (const item of displayList) {
+    if (item.type === 'path' || item.type === 'image' || item.type === 'shading') {
+      if (out[out.length - 1].matrix !== matrix) out.push(layer([]));
+      out[out.length - 1].items.push({ item, matrix, page, outer });
+    }
+    if (item.type !== 'form' || depth > 8) continue;
+    const form = getResource(page.resources, 'XObject', item.name, doc.objects);
+    if (!(form instanceof PDFStream)) continue;
+    const own = form.dict.getArray('Matrix')?.asNumbers();
+    const place = mul(item.ctm, matrix);
+    const inner = own?.length === 6 ? mul({ a: own[0], b: own[1], c: own[2], d: own[3], e: own[4], f: own[5] }, place) : place;
+    const resources = resolveRef(form.dict.get('Resources') as PDFRef, doc.objects);
+    out.push(...readLayers(form.getBytes(), resources instanceof PDFDict ? { ...page, resources } : page, doc, inner,
+      [...outer, { clips: item.clipPaths, matrix }, ...boxClip(form.dict, inner)], depth + 1));
+  }
+  return out;
+}
+
+/** The interpreter reports line widths as written; restate them in the size they are drawn at. */
+function scaleStrokes(bytes: Uint8Array, page: PDFPageInfo, objects: PDFDocumentData['objects']): Uint8Array {
+  const instructions = parseContentStream(bytes);
+  if (!instructions.some(i => i.operator === 'cm')) return bytes;
+  const out: CSInstruction[] = [];
+  const stack: Array<[number, number, number]> = [];
+  let scale = 1;
+  let width = 1;
+  let written = 1;
+  for (const ins of instructions) {
+    const n = ins.operands.map(o => (o instanceof PDFNumber ? o.value : 0));
+    if (ins.operator === 'q') stack.push([scale, width, written]);
+    else if (ins.operator === 'Q') [scale, width, written] = stack.pop() ?? [scale, width, written];
+    else if (ins.operator === 'cm' && n.length === 6) scale *= Math.sqrt(Math.abs(n[0] * n[3] - n[1] * n[2]));
+    else if (ins.operator === 'w' && n.length === 1) { width = n[0]; written = n[0]; }
+    else if (ins.operator === 'gs' && ins.operands[0] instanceof PDFName) {
+      const state = getResource(page.resources, 'ExtGState', ins.operands[0].name, objects);
+      const set = state instanceof PDFDict ? state.getNumber('LW') : undefined;
+      if (set !== undefined) { width = set; written = set; }
+    } else if (/^(S|s|B|B\*|b|b\*)$/.test(ins.operator) && Math.abs(width * scale - written) > 1e-3) {
+      written = width * scale;
+      out.push({ operator: 'w', operands: [new PDFNumber(written)], offset: ins.offset });
+    }
+    out.push(ins);
+  }
+  return compileInstructions(out);
+}
+
+/** A form shows nothing outside its box. */
+function boxClip(dict: PDFDict, matrix: M): Outer[] {
+  const b = dict.getArray('BBox')?.asNumbers();
+  if (b?.length !== 4) return [];
+  const segments: ClipPathNode['segments'] = [{ type: 'M', points: [b[0], b[1]] }, { type: 'L', points: [b[2], b[1]] }, { type: 'L', points: [b[2], b[3]] }, { type: 'L', points: [b[0], b[3]] }];
+  return [{ clips: [{ segments } as ClipPathNode], matrix }];
+}
+
+/** Word refuses a whole file over one malformed address. */
+function safeUrl(url: string | null): string | null {
+  for (const candidate of [url, `https://${url}`]) {
+    try {
+      if (url) return new URL(candidate!).href;
+    } catch { /* try the next one */ }
+  }
+  return null;
+}
+
+function turnRun(r: TextRun, m: M): TextRun {
+  if (m.a === 1 && m.e === 0 && m.f === 0) return r;
+  const glyphs = r.glyphs.map((g): GlyphPosition => ({ ...g, tRm: mul(g.tRm, m) }));
+  const xs = glyphs.map(g => g.tRm.e);
+  const ys = glyphs.map(g => g.tRm.f);
+  const last = glyphs[glyphs.length - 1];
+  if (last) {
+    xs.push(last.tRm.e + last.tRm.a * last.textSpaceWidth);
+    ys.push(last.tRm.f + last.tRm.b * last.textSpaceWidth);
+  }
+  const x = Math.min(...xs);
+  const y = Math.min(...ys);
+  return {
+    ...r, glyphs, textMatrix: mul(r.textMatrix, m), x, y,
+    width: Math.max(...xs) - x, height: Math.max(r.height, Math.max(...ys) - y),
+  };
+}
+
+const LIGATURES: Record<string, string> = { '\ufb00': 'ff', '\ufb01': 'fi', '\ufb02': 'fl', '\ufb03': 'ffi', '\ufb04': 'ffl', '\ufb05': 'st', '\ufb06': 'st' };
+/** Symbol-font bullets and box characters Word would show as empty squares. */
+const SYMBOLS: Record<string, string> = {
+  '\uf0b7': '•', '\uf0a7': '▪', '\uf0d8': '➢', '\uf0fc': '✓', '\uf076': '❖', '\uf0e0': '→', '\uf06f': '○', '\uf0a8': '□', '\uf0fe': '☑', '\u00ad': '-',
+};
+
+function cleanText(t: string): string {
+  // Codes WinAnsi leaves open are bullets by definition.
+  return t.replace(/[\u007f\u0081\u008d\u008f\u0090\u009d]/g, '•').replace(/[\ufb00-\ufb06]/g, c => LIGATURES[c]).replace(/[\uf000-\uf0ff\u00ad]/g, c => SYMBOLS[c] ?? '•')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/g, '').replace(/[\u00a0\t\r\n]/g, ' ');
+}
+
+function styleOf(r: TextRun, font: WordFont): CharStyle {
+  return {
+    font: font.name,
+    size: Math.round(visualFontSize(r) * 2) / 2,
+    bold: font.bold,
+    italic: font.italic,
+    color: blendOnWhite(hex(r.fillColor), r.fillAlpha),
+    ...(r.isUnderline ? { underline: true } : {}),
+    ...(r.invisible ? { hidden: true } : {}),
+    ...(font.substituted && font.metrics ? { fit: font } : {}),
+  };
+}
+
+function runChars(r: TextRun, text: string, font: WordFont, baseline: number, height: number): Char[] {
+  const style = styleOf(r, font);
+  if (r.glyphs.map(g => g.unicode).join('') !== text) return spreadChars(text, [r], r.x, r.x + r.width, () => font);
+  const rise = baseline - (height - r.glyphs[0].tRm.f);
+  if (Math.abs(rise) > style.size * 0.12) style.rise = rise;
+
+  // Letter-spacing, plus what it takes for the replacement font to run as wide as the original.
+  const extra: number[] = [];
+  for (let i = 0; i < r.glyphs.length; i++) {
+    const g = r.glyphs[i];
+    const n = r.glyphs[i + 1];
+    if (g.virtual || !g.unicode.trim()) continue;
+    const em = Math.hypot(g.tRm.a, g.tRm.b);
+    let d = 0;
+    if (n && !n.virtual && n.unicode.trim()) {
+      const gap = n.tRm.e - g.tRm.e - g.textSpaceWidth * em;
+      if (Math.abs(gap) < em * 0.7) d += gap;
+      extra.push(d);
+    }
+  }
+  extra.sort((a, b) => a - b);
+  let spacing = extra.length > 1 ? extra[extra.length >> 1] : 0;
+  if (Math.abs(spacing) < 0.1) spacing = 0;
+  if (font.substituted && font.metrics) {
+    let diff = 0;
+    let n = 0;
+    for (const g of r.glyphs) {
+      if (g.virtual) continue;
+      const letters = cleanText(g.unicode);
+      let w = 0;
+      for (const ch of letters) w += wordCharWidth(font, ch) ?? NaN;
+      if (!letters.trim() || !Number.isFinite(w)) continue;
+      diff += g.textSpaceWidth * Math.hypot(g.tRm.a, g.tRm.b) - w * style.size;
+      n += letters.length;
+    }
+    if (n > 0) spacing += diff / n;
+  }
+  spacing = Math.round(spacing * 20) / 20;
+  if (spacing !== 0 && Math.abs(spacing) < style.size * 0.7) style.spacing = spacing;
+
+  const out: Char[] = [];
+  for (let i = 0; i < r.glyphs.length; i++) {
+    let g = r.glyphs[i];
+    const w = g.textSpaceWidth * Math.hypot(g.tRm.a, g.tRm.b);
+    const t = cleanText(g.unicode);
+    // Blank glyphs continue the cluster before them.
+    const before = out[out.length - 1];
+    // A letter whose width the engine doesn't know leaves a "gap": part or all of that gap is the letter.
+    if (t === ' ' && before && before.x1 - before.x0 < 0.01 && /[^\s\p{M}]/u.test(before.t)) {
+      const gap = (r.glyphs[i + 1]?.tRm.e ?? g.tRm.e + w) - before.x0;
+      before.x1 = before.x0 + (gap < style.size * 0.62 ? gap : gap - style.size * 0.25);
+      if (gap < style.size * 0.62) continue;
+      g = { ...g, tRm: { ...g.tRm, e: before.x1 } };
+    }
+    if (!t) { if (out.length) out[out.length - 1].x1 = Math.max(out[out.length - 1].x1, g.tRm.e + w); continue; }
+    out.push({ t, x0: g.tRm.e, x1: g.tRm.e + w, style });
+  }
+  return out;
+}
+
+/** Characters spaced evenly, for text whose glyphs don't map to letters one by one. */
+function spreadChars(text: string, runs: TextRun[], x0: number, x1: number, fontOf: (r: TextRun) => WordFont): Char[] {
+  const letters = Array.from(cleanText(text));
+  const step = (x1 - x0) / Math.max(1, letters.length);
+  const styles = new Map(runs.map(r => [r, styleOf(r, fontOf(r))]));
+  let previous = runs[0];
+  return letters.map((t, i) => {
+    const x = x0 + step * i;
+    const over = runs.find(r => x + step / 2 >= r.x && x + step / 2 <= r.x + r.width);
+    // Never change style in the middle of a word: its letters' places are guesses.
+    if (over && (i === 0 || letters[i - 1] === ' ')) previous = over;
+    return { t, x0: x, x1: x + step, style: styles.get(previous)! };
+  });
+}
+
+function buildRows(all: Array<{ chars: Char[]; baseline: number; line: number }>): Row[] {
+  all.sort((a, b) => a.baseline - b.baseline || a.chars[0].x0 - b.chars[0].x0);
+  const groups: Array<typeof all> = [];
+  for (const l of all) {
+    const g = groups[groups.length - 1];
+    const size = mainSize(l.chars);
+    if (g && isScript(l, g[g.length - 1])) { g.push(l); continue; }
+    // Superscripts and lines a hair off share a row, unless they'd overlap.
+    if (g && l.baseline - g[0].baseline < Math.max(1, Math.min(size, mainSize(g[0].chars)) * 0.2)
+      && !g.some(o => Math.min(right(o.chars), right(l.chars)) - Math.max(o.chars[0].x0, l.chars[0].x0) > size * 0.6)) g.push(l);
+    else groups.push([l]);
+  }
+  return groups.map((g) => {
+    g.sort((a, b) => a.chars[0].x0 - b.chars[0].x0);
+    const owner: number[] = [];
+    const chars: Char[] = [];
+    const main = [...g].sort((a, b) => mainSize(b.chars) * b.chars.length - mainSize(a.chars) * a.chars.length)[0];
+    const placed = g.flatMap(l => {
+      // Marks spread along a line arrive as one text with gaps for the words between.
+      const inside = l !== main && l.chars[0].x0 < right(main.chars) && right(l.chars) > main.chars[0].x0;
+      return l.chars.filter(c => !inside || c.t.trim()).map(c => ({ c, line: l.line }));
+    });
+    if (g.length > 1) placed.sort((a, b) => a.c.x0 - b.c.x0);
+    for (const [i, { c, line }] of placed.entries()) {
+      // A space where a raised mark sits is not a space.
+      if (!c.t.trim() && i > 0 && placed[i + 1] && placed[i + 1].c.x0 - placed[i - 1].c.x1 < c.style.size * 0.1) continue;
+      chars.push(c);
+      owner.push(line);
+    }
+    for (const l of g) {
+      const rise = main.baseline - l.baseline;
+      if (l === main || Math.abs(rise) < mainSize(main.chars) * 0.12) continue;
+      const made = new Map<CharStyle, CharStyle>();
+      for (const c of l.chars) {
+        let next = made.get(c.style);
+        if (!next) made.set(c.style, next = { ...c.style, rise });
+        c.style = next;
+      }
+    }
+    return makeRow(chars, main.baseline, (i) => owner[i] !== owner[i - 1]);
+  });
+}
+
+/** A small raised or lowered bit touching the text beside it: x², H₂O, a footnote mark. */
+function isScript(l: { chars: Char[]; baseline: number }, o: { chars: Char[]; baseline: number }): boolean {
+  const [a, b] = [mainSize(l.chars), mainSize(o.chars)];
+  if (Math.min(a, b) > Math.max(a, b) * 0.85 || Math.abs(l.baseline - o.baseline) > Math.max(a, b) * 0.5) return false;
+  const [big, small] = a > b ? [l, o] : [o, l];
+  const reach = Math.max(a, b) * 0.35;
+  const x = small.chars[0].x0;
+  return right(small.chars) - x < Math.max(a, b) * 6 && big.chars.some(c => c.t.trim() && Math.abs(c.x1 - x) < reach);
+}
+
+const right = (chars: Char[]) => Math.max(...chars.map(c => c.x1));
+
+export function mainSize(chars: Char[]): number {
+  const count = new Map<number, number>();
+  for (const c of chars) if (c.t.trim()) count.set(c.style.size, (count.get(c.style.size) ?? 0) + c.t.length);
+  return [...count].sort((a, b) => b[1] - a[1] || b[0] - a[0])[0]?.[0] ?? chars[0]?.style.size ?? 11;
+}
+
+export function makeRow(input: Char[], baseline: number, breaks: (i: number) => boolean = () => false): Row {
+  let from = 0;
+  let to = input.length;
+  while (from < to && !input[from].t.trim()) from++;
+  while (to > from && !input[to - 1].t.trim()) to--;
+  const chars = input.slice(from, to);
+  const size = mainSize(chars);
+  const pieces: Array<[number, number]> = [];
+  let start = 0;
+  for (let i = 1; i < chars.length; i++) {
+    if (!chars[i].t.trim()) continue;
+    let p = i - 1;
+    while (p > start && !chars[p].t.trim()) p--;
+    const gap = chars[i].x0 - chars[p].x1;
+    const split = breaks(from + i) || (p < i - 1 && breaks(from + p + 1));
+    if (gap > size * EM_GAP || (split && gap > size * 0.75)) {
+      pieces.push([start, p + 1]);
+      start = i;
+    }
+  }
+  if (chars.length) pieces.push([start, chars.length]);
+  return { chars, pieces, baseline, size, x0: chars[0]?.x0 ?? 0, x1: chars.length ? right(chars) : 0 };
+}
+
+function sideTexts(runs: TextRun[], fontOf: (r: TextRun) => WordFont, height: number): SideText[] {
+  const out: Array<SideText & { ux: number; uy: number; ex: number; ey: number }> = [];
+  for (const r of runs) {
+    const g0 = r.glyphs[0].tRm;
+    const last = r.glyphs[r.glyphs.length - 1];
+    const em = Math.hypot(g0.a, g0.b) || 1;
+    const [ux, uy] = [g0.a / em, g0.b / em];
+    const style = styleOf(r, fontOf(r));
+    const text = cleanText(r.text);
+    if (!text.trim()) continue;
+    const ex = last.tRm.e + ux * last.textSpaceWidth * em;
+    const ey = last.tRm.f + uy * last.textSpaceWidth * em;
+    const chars = Array.from(text).map((t): Char => ({ t, x0: 0, x1: 0, style }));
+    const prev = out[out.length - 1];
+    const size = style.size;
+    if (prev && Math.abs(prev.ux - ux) + Math.abs(prev.uy - uy) < 0.02
+      && Math.abs((g0.e - prev.ex) * -uy + (g0.f - prev.ey) * ux) < size * 0.3
+      && Math.abs((g0.e - prev.ex) * ux + (g0.f - prev.ey) * uy) < size * 1.2) {
+      const gap = (g0.e - prev.ex) * ux + (g0.f - prev.ey) * uy;
+      if (gap > size * 0.15 && !/ $/.test(prev.chars[prev.chars.length - 1].t)) prev.chars.push({ ...chars[0], t: ' ' });
+      prev.chars.push(...chars);
+      prev.length += gap + Math.hypot(ex - g0.e, ey - g0.f);
+      [prev.ex, prev.ey] = [ex, ey];
+      continue;
+    }
+    out.push({
+      kind: 'side-text', x: g0.e, y: height - g0.f, w: 0, h: 0, chars, ux, uy, ex, ey,
+      angle: (Math.atan2(uy, ux) * 180) / Math.PI, length: Math.hypot(ex - g0.e, ey - g0.f), height: size * 1.3, faint: r.fillAlpha < 0.9,
+    });
+  }
+  // Bounds from the baseline's start: the box reaches one line up from it.
+  return out.map(({ ux, uy, ex, ey, ...s }) => {
+    void ex; void ey;
+    const up = s.height * 0.8;
+    const down = s.height * 0.2;
+    const pts = [[0, up], [s.length, up], [0, -down], [s.length, -down]].map(([l, n]) => [
+      s.x + l * ux - n * uy, s.y - (l * uy + n * ux)]);
+    const xs = pts.map(p => p[0]);
+    const ys = pts.map(p => p[1]);
+    const x = Math.min(...xs);
+    const y = Math.min(...ys);
+    return { ...s, x, y, w: Math.max(...xs) - x, h: Math.max(...ys) - y };
+  });
+}
+
+// ─── Vector art ─────────────────────────────────────────────────────────────
+
+const THIN = 2.6;
+
+export type Bounds = [number, number, number, number];
+const intersect = (boxes: Bounds[], last: Bounds): Bounds => boxes.reduce((a, b): Bounds =>
+  [Math.max(a[0], b[0]), Math.max(a[1], b[1]), Math.min(a[2], b[2]), Math.min(a[3], b[3])], last);
+
+function clipBounds(clips: ClipPathNode[], point: (x: number, y: number) => [number, number]): Bounds {
+  let box: Bounds = [-1e6, -1e6, 1e6, 1e6];
+  for (const clip of clips) {
+    const xs: number[] = [];
+    const ys: number[] = [];
+    for (const s of clip.segments) for (let i = 0; i + 1 < s.points.length; i += 2) {
+      const [x, y] = point(s.points[i], s.points[i + 1]);
+      xs.push(x);
+      ys.push(y);
+    }
+    if (xs.length) box = [Math.max(box[0], Math.min(...xs)), Math.max(box[1], Math.min(...ys)), Math.min(box[2], Math.max(...xs)), Math.min(box[3], Math.max(...ys))];
+  }
+  return box;
+}
+
+function readPath(item: PathItem, point: (x: number, y: number) => [number, number], clip: Bounds, scale: number, model: PageModel, id: number): void {
+  if (item.paintType === 'none') return;
+  const filled = item.paintType !== 'stroke' && item.fillAlpha > 0.02;
+  const stroked = item.paintType !== 'fill' && item.strokeAlpha > 0.02;
+  if (!filled && !stroked) return;
+  const fill = filled ? hex(item.fillColor) : undefined;
+  const stroke = stroked ? hex(item.strokeColor) : undefined;
+  const lw = Math.max(0.25, item.lineWidth * scale);
+
+  // Subpaths one by one: a table is often a single path of many boxes.
+  const subs: Segment[][] = [];
+  for (const s of item.segments) {
+    const points: number[] = [];
+    for (let i = 0; i + 1 < s.points.length; i += 2) points.push(...point(s.points[i], s.points[i + 1]));
+    if (s.type === 'M' || subs.length === 0) subs.push([]);
+    subs[subs.length - 1].push({ type: s.type, points });
+  }
+  const rest: Segment[][] = [];
+  for (const sub of subs) {
+    const pts = sub.flatMap(s => (s.type === 'Z' ? [] : [s.points.slice(-2) as [number, number]]));
+    if (pts.length < 2) continue;
+    const xs = pts.map(p => p[0]);
+    const ys = pts.map(p => p[1]);
+    let [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+    const straight = sub.every(s => s.type !== 'C');
+    const boxy = straight && pts.every(([x, y]) => (Math.abs(x - x0) < 0.3 || Math.abs(x - x1) < 0.3) && (Math.abs(y - y0) < 0.3 || Math.abs(y - y1) < 0.3));
+    x0 = Math.max(x0, clip[0]); y0 = Math.max(y0, clip[1]); x1 = Math.min(x1, clip[2]); y1 = Math.min(y1, clip[3]);
+    if (x1 < x0 || y1 < y0) continue;
+    if (!boxy) { rest.push(sub); continue; }
+    const [w, h] = [x1 - x0, y1 - y0];
+    if (fill && (w > 0.05 || h > 0.05)) {
+      if (h <= THIN && w > h * 2) model.hRules.push({ x0, x1, y: (y0 + y1) / 2, w: Math.max(h, 0.25), color: fill, id });
+      else if (w <= THIN && h > w * 2) model.vRules.push({ x: (x0 + x1) / 2, y0, y1, w: Math.max(w, 0.25), color: fill, id });
+      else if (w > 0.3 && h > 0.3) model.fills.push({ x: x0, y: y0, w, h, color: fill, alpha: item.fillAlpha, id });
+    }
+    if (stroke) {
+      if (h < 0.3 && w > 0.3) model.hRules.push({ x0, x1, y: y0, w: lw, color: stroke, id });
+      else if (w < 0.3 && h > 0.3) model.vRules.push({ x: x0, y0, y1, w: lw, color: stroke, id });
+      else {
+        const n = pts.length;
+        const closed = n >= 4 || sub.some(s => s.type === 'Z');
+        // Frames are drawings; only thin lines can be a table's.
+        if (!closed || lw > 6) { rest.push(sub); continue; }
+        model.hRules.push({ x0, x1, y: y0, w: lw, color: stroke, id }, { x0, x1, y: y1, w: lw, color: stroke, id });
+        model.vRules.push({ x: x0, y0, y1, w: lw, color: stroke, id }, { x: x1, y0, y1, w: lw, color: stroke, id });
+      }
+    }
+  }
+  if (rest.length === 0) return;
+  const path = rest.flat();
+  const xs = path.flatMap(s => s.points.filter((_, i) => i % 2 === 0));
+  const ys = path.flatMap(s => s.points.filter((_, i) => i % 2 === 1));
+  const x = Math.min(...xs);
+  const y = Math.min(...ys);
+  const shape: Shape = {
+    kind: 'shape', x, y, w: Math.max(...xs) - x, h: Math.max(...ys) - y, path, fill, fillAlpha: item.fillAlpha,
+    stroke, strokeWidth: lw, id,
+  };
+  if (shape.x > clip[2] || shape.y > clip[3] || shape.x + shape.w < clip[0] || shape.y + shape.h < clip[1]) return;
+  // Charts and logos draw many small paths alike: one shape for each run of them.
+  const prev = model.shapes[model.shapes.length - 1];
+  if (prev?.path && !prev.gradient && prev.id === id - 1 && prev.fill === fill && prev.stroke === stroke && prev.fillAlpha === shape.fillAlpha
+    && prev.strokeWidth === lw && prev.path.length < 3000 && !(prev.fill && overlap(prev, shape))) {
+    const [r, b] = [Math.max(prev.x + prev.w, x + shape.w), Math.max(prev.y + prev.h, y + shape.h)];
+    prev.path.push(...path);
+    prev.x = Math.min(prev.x, x);
+    prev.y = Math.min(prev.y, y);
+    prev.w = r - prev.x;
+    prev.h = b - prev.y;
+    prev.id = id;
+  } else model.shapes.push(shape);
+}
+
+const overlap = (a: Shape, b: Shape) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+
+async function readImage(
+  item: ImageItem, upright: M, height: number, page: PDFPageInfo, doc: PDFDocumentData, id: number, clip: Bounds,
+): Promise<Picture | null> {
+  const m = mul(item.ctm, upright);
+  const w = Math.hypot(m.a, m.b);
+  const h = Math.hypot(m.c, m.d);
+  if (w < 0.5 || h < 0.5) return null;
+  const media = await mediaFor(item, page, doc.objects);
+  if (!media) return null;
+  const cx = m.e + (m.a + m.c) / 2;
+  const cy = height - (m.f + (m.b + m.d) / 2);
+  const flipV = m.a * m.d - m.b * m.c < 0;
+  // Word turns clockwise.
+  let rotation = (-Math.atan2(m.b, m.a) * 180) / Math.PI;
+  if (Math.abs(rotation) < 0.05) rotation = 0;
+  const picture: Picture = {
+    kind: 'picture', x: cx - w / 2, y: cy - h / 2, w, h, rotation, flipH: false, flipV, media, behind: false, id,
+  };
+  if (rotation === 0 && !flipV) {
+    const x0 = Math.max(picture.x, clip[0]);
+    const y0 = Math.max(picture.y, clip[1]);
+    const x1 = Math.min(picture.x + w, clip[2]);
+    const y1 = Math.min(picture.y + h, clip[3]);
+    if (x1 <= x0 || y1 <= y0) return null;
+    const crop: [number, number, number, number] = [(x0 - picture.x) / w, (y0 - picture.y) / h, (picture.x + w - x1) / w, (picture.y + h - y1) / h];
+    if (crop.some(c => c > 0.004)) Object.assign(picture, { crop, x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
+  }
+  return picture;
+}
+
+/** "1. Fill in" looks like a title until "2. Send it" turns up with its text at the same place. */
+function numberedItems(rows: Row[]): void {
+  const found = rows.flatMap((row) => {
+    const m = /^(\(?)(\d{1,3}|[a-z])([.)]) +(?=\S)/i.exec(row.chars.map(c => (c.t.length === 1 ? c.t : 'x')).join(''));
+    if (!m || row.chars[m[0].length].style.bold) return [];
+    const digits = /\d/.test(m[2]);
+    return [{ row, kind: `${m[1]}${digits ? '1' : m[2] < 'a' ? 'A' : 'a'}${m[3]}`, value: digits ? Number(m[2]) : m[2].charCodeAt(0), x: row.chars[m[0].length].x0 }];
+  });
+  for (const a of found) {
+    if (found.some(b => b.kind === a.kind && Math.abs(b.value - a.value) === 1 && Math.abs(b.x - a.x) < 1.5)) a.row.chars[0].numbered = true;
+  }
+}
+
+/** Browsers draw list bullets as little circles and squares: turn them back into characters. */
+function drawnBullets(model: PageModel): void {
+  const take = (x: number, y: number, w: number, h: number, mark: string, color: string): boolean => {
+    if (Math.abs(w - h) > 0.8) return false;
+    const mid = y + h / 2;
+    const row = model.rows.find(r => w > r.size * 0.12 && w < r.size * 0.55 && mid < r.baseline - r.size * 0.1 && mid > r.baseline - r.size * 0.6
+      && r.x0 > x + w && r.x0 - x - w < r.size * 2);
+    if (!row || !row.chars.length) return false;
+    const style: CharStyle = { font: row.chars[0].style.font, size: row.size, bold: false, italic: false, color };
+    const i = model.rows.indexOf(row);
+    model.rows[i] = makeRow([{ t: mark, x0: x, x1: x + w, style }, ...row.chars], row.baseline);
+    return true;
+  };
+  model.shapes = model.shapes.filter(s => !s.path?.some(p => p.type === 'C') || s.path.filter(p => p.type === 'M').length !== 1
+    || !take(s.x, s.y, s.w, s.h, s.fill ? '•' : '○', s.fill ?? s.stroke ?? '000000'));
+  model.fills = model.fills.filter(f => !take(f.x, f.y, f.w, f.h, '▪', f.color));
+}
+
+// ─── Marks on text ──────────────────────────────────────────────────────────
+
+/** Apply a style change to the characters whose centres lie in [x0, x1]. */
+function restyle(row: Row, x0: number, x1: number, change: Partial<CharStyle>): boolean {
+  const made = new Map<CharStyle, CharStyle>();
+  let hit = false;
+  for (const c of row.chars) {
+    const mid = (c.x0 + c.x1) / 2;
+    if (mid < x0 || mid > x1) continue;
+    hit = true;
+    let next = made.get(c.style);
+    if (!next) made.set(c.style, next = { ...c.style, ...change });
+    c.style = next;
+  }
+  return hit;
+}
+
+/** Underlines, strike-throughs and highlights become character formatting. */
+function decorate(model: PageModel): void {
+  const fits = (row: Row, x0: number, x1: number) => {
+    const slack = row.size * 0.45;
+    const inside = row.chars.filter(c => c.t.trim() && (c.x0 + c.x1) / 2 > x0 && (c.x0 + c.x1) / 2 < x1);
+    if (inside.length === 0) return false;
+    return Math.abs(inside[0].x0 - x0) < slack && Math.abs(inside[inside.length - 1].x1 - x1) < slack;
+  };
+  model.hRules = model.hRules.filter((rule) => {
+    if (rule.w > 2.2) return true;
+    // Part of a grid: a border, however close to the text.
+    if (model.vRules.some(v => v.x > rule.x0 - 1.5 && v.x < rule.x1 + 1.5 && v.y0 < rule.y + 1.5 && v.y1 > rule.y - 1.5)) return true;
+    for (const row of model.rows) {
+      const drop = rule.y - row.baseline;
+      if (drop > row.size * 0.3 || drop < -row.size * 0.45 || !fits(row, rule.x0, rule.x1)) continue;
+      restyle(row, rule.x0, rule.x1, drop > -row.size * 0.1 ? { underline: true } : { strike: true });
+      return false;
+    }
+    return true;
+  });
+  model.fills = model.fills.filter((f: FillRect) => {
+    for (const row of model.rows) {
+      if (f.h > row.size * 1.9 || row.baseline > f.y + f.h + 1 || row.baseline - row.size * 0.7 < f.y - 1) continue;
+      if (f.w >= (row.x1 - row.x0) * 0.98 && f.w > row.x1 - row.x0 + row.size * 0.9) continue;
+      if (!fits(row, f.x, f.x + f.w)) continue;
+      if (f.color !== 'FFFFFF') restyle(row, f.x, f.x + f.w, { shade: blendOnWhite(f.color, f.alpha) });
+      return false;
+    }
+    return true;
+  });
+}
+
+export function blendOnWhite(color: string, alpha: number): string {
+  if (alpha >= 0.99) return color;
+  return [0, 2, 4].map((i) => {
+    const v = parseInt(color.slice(i, i + 2), 16);
+    return Math.round(v * alpha + 255 * (1 - alpha)).toString(16).padStart(2, '0');
+  }).join('').toUpperCase();
+}
+
+export type { HRule, VRule };
