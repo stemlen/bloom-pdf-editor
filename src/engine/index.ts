@@ -269,6 +269,8 @@ export {
   concatBytes,
   isolateGraphicsState,
 } from './editor/stream-compiler';
+export { addMarkup, changeMarkup, lineAnnotation, listMarkups, onMarkupInk, readMarkup } from './editor/markup-edit';
+export type { Markup, MarkupChange } from './editor/markup-edit';
 export {
   createAnnotationDict,
   addAnnotationToPage,

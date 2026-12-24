@@ -1,5 +1,5 @@
 /** Runs the assistant's tools on the open document, with the same engine calls as the editor's own buttons. */
-import type { AcroFormWidget, DocumentFlow, PDFDocumentData, TextLine } from '@/engine';
+import type { AcroFormWidget, Annotation, DocumentFlow, ImageItem, Markup, PDFDocumentData, PDFRectangle, TextLine } from '@/engine';
 import { insertTextBox, layoutTextBox, loadTextBoxFonts, unsupportedStandardFontChars, unsupportedTextBoxChars, type TextBoxStyle } from '@/engine/editor/text-box';
 import { getFallbackFace } from '@/engine/fonts/embedded-fallback';
 import { shapeText } from '@/engine/fonts/shaper';
@@ -20,6 +20,10 @@ export interface AiHost {
   upright: (page: number) => Promise<void>;
   /** Get a page ready to be changed, and remember how it was for Undo. */
   touch: (page: number) => Promise<void>;
+  /** Scroll to a page. */
+  show: (page: number) => void;
+  /** Keep a copy of a picture about to be removed. Asks first if it is most of the page; false if the person says no. */
+  keepPicture: (page: number, picture: ImageItem) => Promise<boolean>;
   /** Show what a tool has changed so far. */
   changed: () => void;
   confirmDelete: (pages: number[]) => Promise<boolean>;
@@ -45,6 +49,8 @@ interface SeenLine { x: number; baseline: number; text: string }
 /** One conversation's view of the document: the line numbers it was given. */
 export class AiTools {
   private seen = new Map<number, SeenLine[]>();
+  private seenPictures = new Map<number, ImageItem[]>();
+  private seenDrawings = new Map<number, Markup[]>();
   /** Pages were deleted, moved, turned or added; the editor can't undo that. */
   pagesChanged = false;
 
@@ -65,7 +71,7 @@ export class AiTools {
       if (!(err instanceof ToolProblem)) console.error(`[AI] ${name} failed:`, err);
       return { text: err instanceof ToolProblem ? err.message : `That didn't work: ${err instanceof Error ? err.message : 'unknown problem'}`, failed: true };
     } finally {
-      if (name !== 'read_pages' && name !== 'look_at_page') this.host().changed();
+      if (!['read_pages', 'look_at_page', 'go_to_page'].includes(name)) this.host().changed();
     }
   }
 
@@ -98,6 +104,23 @@ export class AiTools {
       out.push(`${i + 1}. (${Math.round(l.x - box.x)}, ${Math.round(top)}) ${Number(l.fontSize.toFixed(1))}pt${more}: ${l.text}`);
     });
     if (!lines.length) out.push('No readable text. It may be a scan or a picture: use look_at_page.');
+    const place = (r: PDFRectangle) => `at (${Math.round(r.x - box.x)}, ${Math.round(box.y + box.height - r.y - r.height)}), ${Math.round(r.width)} by ${Math.round(r.height)} points`;
+    const pictures = this.pictures(p);
+    this.seenPictures.set(p, pictures);
+    if (pictures.length) {
+      out.push('Pictures:');
+      pictures.forEach((it, i) => {
+        const shape = it.width * it.height > box.width * box.height * 0.5 ? 'covers most of the page' : it.height > it.width * 1.1 ? 'upright' : it.width > it.height * 1.1 ? 'wide' : 'square';
+        const kind = guess(it, box, lines);
+        out.push(`- picture ${i + 1}${kind ? `, probably a ${kind}` : ''}: ${place(it)}, ${shape}${wordsBeside(it, lines)}`);
+      });
+    }
+    const drawings = engine.listMarkups(doc(), p);
+    this.seenDrawings.set(p, drawings);
+    if (drawings.length) {
+      out.push('Drawings and marks:');
+      drawings.forEach((d, i) => out.push(`- drawing ${i + 1}: ${hex(d.color)} ${nameOf(d)} ${place(d.box)}`));
+    }
     const fields = engine.detectFormFieldsOnPage(doc(), p);
     if (fields.length) out.push('Form fields:', ...describeFields(engine, fields));
     out.push('</page>');
@@ -125,6 +148,171 @@ export class AiTools {
 
   private async look_at_page({ page }: ToolInput<'look_at_page'>): Promise<ToolResult> {
     return { image: await this.host().picture(this.index(page)) };
+  }
+
+  private async go_to_page({ page }: ToolInput<'go_to_page'>) {
+    this.host().show(this.index(page));
+    return `Page ${page} is on the screen now.`;
+  }
+
+  // ─── Pictures and drawings ────────────────────────────────────────────────
+
+  private pictures(p: number): ImageItem[] {
+    const { engine, doc } = this.host();
+    const page = doc().pages[p];
+    return engine.interpretPage(engine.getPageContentBytes(page, doc().objects), page, doc().objects).displayList
+      .filter((d): d is ImageItem => d.type === 'image' && d.width > 2 && d.height > 2);
+  }
+
+  /** A picture as it is now, by the number it was read with. */
+  private pictureNow(p: number, number: number): ImageItem {
+    const seen = this.seenPictures.get(p);
+    if (!seen) throw new ToolProblem(`Read page ${p + 1} first, to get the numbers of its pictures.`);
+    const was = seen[number - 1];
+    if (!was) throw new ToolProblem(seen.length ? `Page ${p + 1} has pictures 1 to ${seen.length}.` : `Page ${p + 1} has no pictures.`);
+    const off = (a: ImageItem) => Math.abs(a.x - was.x) + Math.abs(a.y - was.y) + Math.abs(a.width - was.width) + Math.abs(a.height - was.height);
+    const now = this.pictures(p).filter(a => a.name === was.name).sort((a, b) => off(a) - off(b))[0];
+    if (!now || off(now) > 2) throw new ToolProblem(`Picture ${number} is not there any more. Read the page again.`);
+    return now;
+  }
+
+  private async change_object({ page, kind, number, shows, action, x, y, width, height, color, thickness }: ToolInput<'change_object'>) {
+    const { engine, doc } = this.host();
+    const p = this.index(page);
+    if (action === 'move' && x === undefined && y === undefined) throw new ToolProblem('Say where to move it: x, y or both.');
+    if (action === 'resize' && !width && !height) throw new ToolProblem('Give the new width or height.');
+    if (action === 'restyle' && (kind === 'picture' || (!color && !thickness))) throw new ToolProblem('restyle is for drawings, with a color or a thickness.');
+    const drawing = kind === 'drawing' ? this.seenDrawings.get(p)?.[number - 1] : undefined;
+    if (kind === 'drawing' && !drawing) throw new ToolProblem(this.seenDrawings.has(p) ? `Page ${page} has no drawing ${number}.` : `Read page ${page} first, to get the numbers of its drawings.`);
+    if (kind === 'picture') {
+      this.pictureNow(p, number);
+      if (!shows) throw new ToolProblem('Say in "shows" what the person asked for: photo, signature, logo or other.');
+      // The wrong picture must not go because of a mixed-up number.
+      const kinds = this.seenPictures.get(p)!.map(it => guess(it, doc().pages[p].mediaBox, this.flow(p).lines));
+      const fit = kinds.flatMap((k, i) => (k === shows ? [i + 1] : []));
+      if (shows !== 'other' && kinds[number - 1] !== shows && (fit.length || kinds[number - 1])) {
+        throw new ToolProblem(`Nothing was changed. Picture ${number} is ${kinds[number - 1] ? `probably a ${kinds[number - 1]}` : 'something else'}${fit.length ? `; the ${shows} is probably picture ${fit.join(' or ')}` : ''}. If you aren't sure which one is meant, ask the person.`);
+      }
+    }
+    await this.host().touch(p);
+
+    const { mediaBox: m, dict } = doc().pages[p];
+    const item = kind === 'picture' ? this.pictureNow(p, number) : null;
+    const mark = drawing ? engine.readMarkup(drawing.ref, doc().objects) : null;
+    const box: PDFRectangle | undefined = item ?? mark?.box;
+    if (!box) throw new ToolProblem(`Drawing ${number} is not there any more. Read the page again.`);
+    if (action === 'remove') {
+      if (item) {
+        if (!(await this.host().keepPicture(p, item))) throw new ToolProblem('The person said no. The picture is still there.');
+        const count = this.pictures(p).length;
+        await engine.deleteObject(doc(), p, editable(item));
+        if (this.pictures(p).length >= count) throw new ToolProblem('The picture could not be taken off the page.');
+      } else engine.removeAnnotationFromPage(dict, mark!.ref, doc().objects);
+      return `Removed ${kind} ${number} from page ${page}. The other numbers stay as they were.`;
+    }
+    const to = { ...box, x: box.x, y: box.y, width: box.width, height: box.height };
+    if (action === 'move') {
+      if (x !== undefined) to.x = m.x + x;
+      if (y !== undefined) to.y = m.y + m.height - y - box.height;
+    } else if (action === 'resize') {
+      to.width = width ?? box.width * (height! / box.height);
+      to.height = height ?? box.height * (width! / box.width);
+      to.y = box.y + box.height - to.height;
+    }
+    if (to.x < m.x - 1 || to.y < m.y - 1 || to.x + to.width > m.x + m.width + 1 || to.y + to.height > m.y + m.height + 1) {
+      throw new ToolProblem(`That runs off the page, which is ${Math.round(m.width)} by ${Math.round(m.height)} points. Nothing was changed.`);
+    }
+    if (item) {
+      // Also right for pictures that are turned or mirrored.
+      const { a, b, c, d, e, f } = item.ctm;
+      const [sx, sy] = [to.width / box.width, to.height / box.height];
+      await engine.applyObjectTransform(doc(), p, editable(item), [a * sx, b * sy, c * sx, d * sy, to.x + (e - box.x) * sx, to.y + (f - box.y) * sy]);
+      const now = this.pictures(p).find(i => i.name === item.name && Math.abs(i.x - to.x) + Math.abs(i.y - to.y) + Math.abs(i.width - to.width) < 2);
+      if (!now) throw new ToolProblem('The picture could not be changed.');
+      this.seenPictures.get(p)![number - 1] = now;
+    } else {
+      const ref = engine.changeMarkup(doc(), p, mark!.ref, action === 'restyle' ? { color: color ? rgbOf(color) : undefined, lineWidth: thickness } : { box: to });
+      const now = ref && engine.readMarkup(ref, doc().objects);
+      if (!now) throw new ToolProblem('The drawing could not be changed.');
+      this.seenDrawings.get(p)![number - 1] = now;
+    }
+    if (action === 'restyle') return `Changed the look of drawing ${number} on page ${page}.`;
+    return `${kind === 'picture' ? 'Picture' : 'Drawing'} ${number} on page ${page} is now at (${Math.round(to.x - m.x)}, ${Math.round(m.y + m.height - to.y - to.height)}), ${Math.round(to.width)} by ${Math.round(to.height)} points.`;
+  }
+
+  private async draw_shape({ page, shape, picture, text, x, y, width, height, to_x, to_y, color, fill, thickness }: ToolInput<'draw_shape'>) {
+    const { engine, doc } = this.host();
+    const p = this.index(page);
+    const pointed = shape === 'line' || shape === 'arrow';
+    if (picture !== undefined && text !== undefined) throw new ToolProblem('Say where in one way: picture or text.');
+    // The picture or the words are where it goes; a guessed spot beside that doesn't matter.
+    if (picture !== undefined || text !== undefined) x = y = undefined;
+    else if (x === undefined && y === undefined) throw new ToolProblem('Say where: picture, text, or x and y.');
+    if (x !== undefined || y !== undefined) {
+      if (x === undefined || y === undefined) throw new ToolProblem('Give both x and y.');
+      if (pointed && (to_x === undefined || to_y === undefined)) throw new ToolProblem(`Give to_x and to_y, where the ${shape} ends.`);
+    }
+    if (x !== undefined && y !== undefined) {
+      const { mediaBox: b } = doc().pages[p];
+      const [w, h] = [width ?? height ?? 16, height ?? width ?? 16];
+      const hit = this.flow(p).lines.filter(l => l.text.trim()).filter((l) => {
+        const [left, right, top, bottom] = [l.x - b.x, l.rightEdge - b.x, b.y + b.height - l.baseline - l.fontSize * 0.8, b.y + b.height - l.baseline + l.fontSize * 0.2];
+        if (shape === 'arrow') return to_x! >= left - 2 && to_x! <= right + 2 && to_y! >= top - 2 && to_y! <= bottom + 2;
+        if (pointed || shape === 'tick' || shape === 'cross') return false;
+        return Math.max(0, Math.min(x! + w, right) - Math.max(x!, left)) * Math.max(0, Math.min(y! + h, bottom) - Math.max(y!, top)) > (right - left) * (bottom - top) * 0.3;
+      });
+      // Positions are only read off a list, so a guess mostly cuts through the words.
+      if (hit.length === 1) throw new ToolProblem(`Nothing was drawn: "${hit[0].text.trim().slice(0, 80)}" is there. To draw at words, give those words as text instead of x and y.`);
+    }
+    if (picture !== undefined) this.pictureNow(p, picture);
+    const words = () => {
+      const at = doc().pages[p];
+      return engine.findTextMatches(engine.interpretPage(engine.getPageContentBytes(at, doc().objects), at, doc().objects).textRuns, text!, false).map(engine.textMatchBounds);
+    };
+    if (text !== undefined && !words().length) throw new ToolProblem(`"${text}" is not on page ${page}. Give the words exactly as they are there, within one line.`);
+    await this.host().touch(p);
+
+    const { mediaBox: m } = doc().pages[p];
+    const lineWidth = thickness ?? 2;
+    const ink = rgbOf(color ?? (shape === 'tick' ? '#16a34a' : '#e5282e'));
+    const small = 16;
+    const targets: PDFRectangle[] = picture !== undefined ? [this.pictureNow(p, picture)] : text !== undefined ? words()
+      : [{ x: m.x + x!, y: m.y + m.height - y! - (height ?? width ?? small), width: width ?? height ?? small, height: height ?? width ?? small }];
+    const outside = (r: PDFRectangle) => r.x < m.x - 1 || r.y < m.y - 1 || r.x + r.width > m.x + m.width + 1 || r.y + r.height > m.y + m.height + 1;
+    const made = targets.map((t): Annotation => {
+      if (pointed) {
+        if (x !== undefined) return engine.lineAnnotation({ x1: m.x + x, y1: m.y + m.height - y!, x2: m.x + to_x!, y2: m.y + m.height - to_y!, arrow: shape === 'arrow' }, ink, lineWidth);
+        const middle = t.y + t.height / 2;
+        if (shape === 'line') return engine.lineAnnotation({ x1: t.x, y1: text ? t.y - 1 : middle, x2: t.x + t.width, y2: text ? t.y - 1 : middle, arrow: false }, ink, lineWidth);
+        // From the side with more room.
+        const fromLeft = t.x - m.x > m.x + m.width - t.x - t.width;
+        const tip = fromLeft ? t.x - 3 : t.x + t.width + 3;
+        const tail = fromLeft ? Math.max(m.x + 6, tip - 60) : Math.min(m.x + m.width - 6, tip + 60);
+        return engine.lineAnnotation({ x1: tail, y1: middle, x2: tip, y2: middle, arrow: true }, ink, lineWidth);
+      }
+      // Words need some air around them; a picture has its own edge.
+      const [px, py] = text === undefined ? [0, 0] : shape === 'circle' ? [Math.max(6, t.width * 0.12), Math.max(4, t.height * 0.45)] : shape === 'rectangle' ? [3, 2] : [0, 0];
+      let r = { x: t.x - px, y: t.y - py, width: t.width + px * 2, height: t.height + py * 2 };
+      if (shape === 'tick' || shape === 'cross') {
+        // Beside words, over the middle of a picture.
+        if (text !== undefined) r = { x: t.x + t.width + 6, y: t.y, width: t.height, height: t.height };
+        const at = (u: number, v: number) => [r.x + r.width * u, r.y + r.height * v];
+        const inkPaths = shape === 'tick' ? [[...at(0, 0.45), ...at(0.35, 0.05), ...at(1, 0.95)]] : [[...at(0, 0), ...at(1, 1)], [...at(0, 1), ...at(1, 0)]];
+        return { type: 'Ink', inkPaths, lineWidth, color: ink, opacity: 1, rect: { x: r.x - lineWidth, y: r.y - lineWidth, width: r.width + lineWidth * 2, height: r.height + lineWidth * 2 } };
+      }
+      return { type: shape === 'circle' ? 'Circle' : 'Square', rect: r, color: ink, opacity: 1, lineWidth, fillColor: fill ? rgbOf(fill) : null };
+    });
+    if (x !== undefined && (pointed ? [[x, y!], [to_x!, to_y!]].some(([u, v]) => u < 0 || v < 0 || u > m.width || v > m.height) : outside(targets[0]))) {
+      throw new ToolProblem(`That runs off the page, which is ${Math.round(m.width)} by ${Math.round(m.height)} points. Nothing was drawn.`);
+    }
+    for (const a of made) {
+      const ref = engine.addMarkup(doc(), p, a);
+      const now = engine.readMarkup(ref, doc().objects);
+      if (now) this.seenDrawings.set(p, [...this.seenDrawings.get(p) ?? engine.listMarkups(doc(), p).filter(d => !d.ref.equals(ref)), now]);
+    }
+    const last = this.seenDrawings.get(p)!.length;
+    const where = picture !== undefined ? `on picture ${picture}` : text !== undefined ? `at "${text}"${made.length > 1 ? `, in ${made.length} places` : ''}` : 'there';
+    return `Drew ${shape === 'arrow' ? 'an' : 'a'} ${shape} ${where} on page ${page}. It is drawing ${made.length > 1 ? `${last - made.length + 1} to ${last}` : last}.`;
   }
 
   // ─── Text ─────────────────────────────────────────────────────────────────
@@ -569,6 +757,8 @@ export class AiTools {
       }
     }
     this.seen.clear();
+    this.seenPictures.clear();
+    this.seenDrawings.clear();
     const now = this.host().doc().pages.length;
     if ((action === 'insert_blank' && now <= total) || (action === 'delete' && now >= total)) throw new Error('the pages could not be changed.');
     this.pagesChanged = true;
@@ -603,6 +793,40 @@ function continues(before: TextLine, line: TextLine, all: TextLine[]): boolean {
   // The next word would not have fitted.
   const word = line.width * (line.text.trim().split(/\s+/)[0].length / Math.max(1, line.text.trim().length));
   return before.rightEdge - before.x > line.fontSize * 15 && before.rightEdge + word + line.fontSize * 1.5 >= edge;
+}
+
+const nameOf = (d: Markup) => (d.line ? (d.line.arrow ? 'arrow' : 'line')
+  : { Square: 'rectangle', Circle: 'circle', Ink: 'freehand drawing', Highlight: 'highlight', Underline: 'underline', StrikeOut: 'strike-out', Squiggly: 'wavy underline', Line: 'line' }[d.type]);
+
+/** What an object of the page needs to be found again in its instructions. */
+const editable = (item: ImageItem) => ({
+  id: `ai-image-${item.name}`, kind: 'image' as const, bbox: { x: item.x, y: item.y, width: item.width, height: item.height },
+  ctm: [item.ctm.a, item.ctm.b, item.ctm.c, item.ctm.d, item.ctm.e, item.ctm.f], source: item,
+});
+
+/** What a picture most likely shows, from its shape, its place and the words by it. */
+function guess(it: ImageItem, page: PDFRectangle, lines: TextLine[]): 'photo' | 'signature' | 'logo' | null {
+  const { width: w, height: h } = it;
+  if (w * h > page.width * page.height * 0.3) return null;
+  const beside = wordsBeside(it, lines);
+  if (w > h * 1.2 && /signature|signatory|sign here|हस्ताक्षर/i.test(beside)) return 'signature';
+  const upright = h > w * 1.05 && h < w * 1.7;
+  if (upright && h > 50 && h < 260 && (/photo|फोटो|चित्र/i.test(beside) || (page.y + page.height - it.y - h) > page.height * 0.12)) return 'photo';
+  const top = page.y + page.height - it.y - h;
+  if (top < page.height * 0.12 && h < 130) return 'logo';
+  return null;
+}
+
+/** The nearest words around a picture: they mostly say what it shows. */
+function wordsBeside(r: PDFRectangle, lines: TextLine[]): string {
+  const across = (l: TextLine) => l.x < r.x + r.width && l.rightEdge > r.x;
+  const level = (l: TextLine) => l.baseline > r.y - 2 && l.baseline < r.y + r.height + 2;
+  const first = (list: TextLine[], far: (l: TextLine) => number) => list.filter(l => far(l) >= -4 && far(l) < 60).sort((a, b) => far(a) - far(b))[0]?.text.trim().slice(0, 60);
+  const found = {
+    under: first(lines.filter(across), l => r.y - l.baseline), above: first(lines.filter(across), l => l.baseline - r.y - r.height),
+    left: first(lines.filter(level), l => r.x - l.rightEdge), right: first(lines.filter(level), l => l.x - r.x - r.width),
+  };
+  return [found.under && `; under it: "${found.under}"`, found.above && `; above it: "${found.above}"`, found.left && `; to its left: "${found.left}"`, found.right && `; to its right: "${found.right}"`].filter(Boolean).join('');
 }
 
 function choicesOf(engine: Engine, places: AcroFormWidget[]): string[] | null {

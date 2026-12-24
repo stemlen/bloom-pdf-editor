@@ -330,6 +330,26 @@ test.describe("ask AI", () => {
     await expect(page.getByTestId("ai-panel")).toContainText("my-model, with your own key");
     await expect(page.getByLabel("Ask or say what to change")).toBeEnabled();
   });
+
+  test("goes to a page when asked, and shows what it changes on another one", async ({ page }) => {
+    await playAi(page, [
+      () => [use("go_to_page", { page: 3 })],
+      () => [say("Here is page 3.")],
+      () => [use("read_pages", { from: 1, to: 1 })],
+      () => [use("draw_shape", { page: 1, shape: "circle", picture: 1 })],
+      () => [say("I drew a circle on the picture on page 1.")],
+    ]);
+    await openInEditor(page);
+    await start(page);
+    await ask(page, "jump to page 3");
+    await finished(page);
+    await expect(page.getByTestId("page-canvas")).toHaveAttribute("data-page", "3");
+    await expect(page.locator('[data-page-slot="2"]')).toBeInViewport();
+    await ask(page, "circle the picture on page 1");
+    await finished(page);
+    await expect(page.getByTestId("page-canvas")).toHaveAttribute("data-page", "1");
+    expect(await annotCount((await downloadPdf(page)).bytes, "Circle")).toBe(1);
+  });
 });
 
 test.describe("ask AI on a phone", () => {

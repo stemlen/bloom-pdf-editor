@@ -53,10 +53,13 @@ function readOwn(): OwnAi | null {
 }
 
 function stepText(name: string, input: unknown): string {
-  const i = (input ?? {}) as { page?: number; from?: number; to?: number; style?: string; action?: string };
+  const i = (input ?? {}) as { page?: number; from?: number; to?: number; style?: string; action?: string; kind?: string };
   switch (name) {
     case 'read_pages': return i.from === i.to ? `Reading page ${i.from}` : `Reading pages ${i.from} to ${i.to}`;
     case 'look_at_page': return `Looking at page ${i.page}`;
+    case 'go_to_page': return `Going to page ${i.page}`;
+    case 'change_object': return `${{ remove: 'Removing', move: 'Moving', resize: 'Resizing' }[i.action ?? ''] ?? 'Changing'} a ${i.kind ?? 'picture'} on page ${i.page}`;
+    case 'draw_shape': return `Drawing on page ${i.page}`;
     case 'replace_lines': return `Rewriting text on page ${i.page}`;
     case 'find_and_replace': return 'Replacing text';
     case 'style_lines': return `Changing how text looks on page ${i.page}`;
