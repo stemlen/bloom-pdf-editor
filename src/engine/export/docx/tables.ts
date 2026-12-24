@@ -81,13 +81,15 @@ function gridTable(hs: HRule[], vs: VRule[], model: PageModel, earlier: FoundTab
   // Text beside the grid shares the baseline but not the table.
   if (rows.length === 0) return null;
 
+  // A line may stop a little short, but not bridge a narrow gap between two boxes.
+  const slack = (a: number, b: number) => Math.min(1, (b - a) * 0.1);
   const hEdge = (r: number, c: number): Border | undefined => {
     const on = hs.filter(h => Math.abs(h.y - ys[r]) < TOL && h.x1 > xs[c] && h.x0 < xs[c + 1]);
-    return coverage(xs[c], xs[c + 1], on.map(h => [h.x0 - 1, h.x1 + 1])) > 0.6 ? strongest(on) : undefined;
+    return coverage(xs[c], xs[c + 1], on.map(h => [h.x0 - slack(xs[c], xs[c + 1]), h.x1 + slack(xs[c], xs[c + 1])])) > 0.6 ? strongest(on) : undefined;
   };
   const vEdge = (r: number, c: number): Border | undefined => {
     const on = vs.filter(v => Math.abs(v.x - xs[c]) < TOL && v.y1 > ys[r] && v.y0 < ys[r + 1]);
-    return coverage(ys[r], ys[r + 1], on.map(v => [v.y0 - 1, v.y1 + 1])) > 0.6 ? strongest(on) : undefined;
+    return coverage(ys[r], ys[r + 1], on.map(v => [v.y0 - slack(ys[r], ys[r + 1]), v.y1 + slack(ys[r], ys[r + 1])])) > 0.6 ? strongest(on) : undefined;
   };
   const H = Array.from({ length: ny + 1 }, (_, r) => Array.from({ length: nx }, (_, c) => hEdge(r, c)));
   const V = Array.from({ length: ny }, (_, r) => Array.from({ length: nx + 1 }, (_, c) => vEdge(r, c)));
@@ -95,6 +97,12 @@ function gridTable(hs: HRule[], vs: VRule[], model: PageModel, earlier: FoundTab
   const fills = model.fills.filter(f => f.x > xs[0] - 3 && f.x + f.w < xs[nx] + 3 && f.y > top - 3 && f.y + f.h < bottom + 3);
   const fillOf = (r: number, c: number): FillRect | undefined => [...fills].reverse().find(f =>
     f.x < xs[c] + 2.5 && f.x + f.w > xs[c + 1] - 2.5 && f.y < ys[r] + 2.5 && f.y + f.h > ys[r + 1] - 2.5);
+
+  // A line under part of a merged cell is drawn by the cells it belongs to, not carried on over the rest.
+  const across = (r: number, c: number, span: number): Border | undefined => {
+    const parts = H[r].slice(c, c + span);
+    return r === 0 || r === ny || parts.every(Boolean) ? parts.find(Boolean) : undefined;
+  };
 
   // Cells with nothing drawn between them are one merged cell, if they form a rectangle.
   const cells: Cell[] = [];
@@ -117,7 +125,7 @@ function gridTable(hs: HRule[], vs: VRule[], model: PageModel, earlier: FoundTab
     for (let rr = r; rr < r + rowSpan; rr++) for (let cc = c; cc < c + colSpan; cc++) done.add(rr * nx + cc);
     cells.push({
       row: r, col: c, rowSpan, colSpan, fill: fill && blendOnWhite(fill.color, fill.alpha), paras: [],
-      borders: { top: H[r][c], bottom: H[r + rowSpan][c], left: V[r][c], right: V[r][c + colSpan] },
+      borders: { top: across(r, c, colSpan), bottom: across(r + rowSpan, c, colSpan), left: V[r][c], right: V[r][c + colSpan] },
     });
   }
   if (cells.length < 2) return null;
@@ -152,15 +160,18 @@ function gridTable(hs: HRule[], vs: VRule[], model: PageModel, earlier: FoundTab
   alignColumns(cells, nx);
 
   model.rows = [...model.rows.filter(r => !used.has(r)), ...outside].sort((a, b) => a.baseline - b.baseline);
-  model.hRules = model.hRules.filter(h => !hs.includes(h) && !(h.y > top && h.y < bottom && h.x0 > xs[0] - 2 && h.x1 < xs[nx] + 2 && hs.some(o => Math.abs(o.y - h.y) < 1)));
+  model.hRules = model.hRules.filter(h => !hs.includes(h) && !(h.y > top && h.y < bottom && h.x0 > xs[0] - 2 && h.x1 < xs[nx] + 2 
+    // Drawn twice, not a box inside a cell that ends at the same height.
+    && coverage(h.x0, h.x1, hs.filter(o => Math.abs(o.y - h.y) < 1).map(o => [o.x0, o.x1])) > 0.9));
   model.vRules = model.vRules.filter(v => !vs.includes(v));
   model.fills = model.fills.filter(f => !fills.includes(f) || !cells.some(c => f.x < xs[c.col] + 2.5 && f.x + f.w > xs[c.col + c.colSpan] - 2.5
     && f.y < ys[c.row] + 2.5 && f.y + f.h > ys[c.row + c.rowSpan] - 2.5));
   return { table: { kind: 'table', xs, ys, cells }, rows: used };
 }
 
-const strongest = (rules: Array<{ w: number; color: string }>): Border | undefined => {
-  const r = [...rules].sort((a, b) => b.w - a.w)[0];
+const strongest = (rules: Array<{ w: number; color: string; id: number }>): Border | undefined => {
+  // Of lines equally thick, the one drawn last is the one you see.
+  const r = [...rules].sort((a, b) => (Math.abs(a.w - b.w) > 0.1 ? b.w - a.w : b.id - a.id))[0];
   return r && { w: r.w, color: r.color };
 };
 

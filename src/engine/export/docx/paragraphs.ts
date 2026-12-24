@@ -2,7 +2,7 @@
 
 import { mainSize } from './collect';
 import { wordCharWidth } from './fonts';
-import type { Align, Box, Char, CharStyle, Inline, ListInfo, Para, Row, TabStop } from './model';
+import { roman, type Align, type Box, type Char, type CharStyle, type Inline, type ListInfo, type Para, type Row, type TabStop } from './model';
 
 const BULLET = /^[•▪▫●○◦■□❖➢➤✓✔→‣⁃–—*·o-]$/;
 const NUMBER = /^(\()?(\d{1,3}|[a-zA-Z]|[ivxIVX]{1,5})([.)])$/;
@@ -50,15 +50,26 @@ export function toParas(rows: Row[], box: Box, options: {
   /** Narrow areas such as table cells: alignment follows the padding. */
   cell?: boolean;
   align?: Align;
+  /** Right edge that justified lines in this area share. */
+  edge?: number;
 } = {}): Para[] {
-  const out: Para[] = [];
+  const groups: Row[][] = [];
   for (let i = 0; i < rows.length;) {
     const group = [rows[i]];
     while (i + group.length < rows.length && continues(group, rows, i + group.length, box, options)) group.push(rows[i + group.length]);
-    out.push(buildPara(group, box, options));
+    groups.push(group);
     i += group.length;
   }
-  return out;
+  const edge = justifiedEdge(groups);
+  return groups.map(g => buildPara(g, box, { edge, ...options }));
+}
+
+/** Where full lines end when the text is justified: ragged lines don't stop at the same place again and again. */
+function justifiedEdge(groups: Row[][]): number | undefined {
+  const ends = groups.flatMap(g => g.slice(0, -1).map(r => r.x1));
+  const same = (x: number) => ends.filter(e => near(e, x, 0.7)).length;
+  const best = [...ends].sort((a, b) => same(b) - same(a))[0];
+  return ends.length > 2 && same(best) >= Math.max(3, ends.length * 0.6) ? best : undefined;
 }
 
 function continues(group: Row[], rows: Row[], at: number, box: Box, options: Parameters<typeof toParas>[2]): boolean {
@@ -75,6 +86,9 @@ function continues(group: Row[], rows: Row[], at: number, box: Box, options: Par
   if (options?.ruled?.(a.baseline, b.baseline)) return false;
   const fa = faces(a);
   if (![...faces(b)].some(f => fa.has(f))) return false;
+  // Two centred lines in a cell with room to spare were typed as two lines.
+  if (options?.cell && group.length === 1 && !marker && Math.abs(a.x0 - b.x0) > fs * 0.5 && near(a.x0 + a.x1, b.x0 + b.x1, fs * 0.3)
+    && a.x1 - a.x0 + fs * 0.3 + firstWord(b) < (box.right - box.left) * 0.92) return false;
 
   const tol = Math.max(1.2, fs * 0.12);
   const bodyX = group.length > 1 ? group[1].x0 : marker ? firstX(group[0]) : b.x0;
@@ -112,11 +126,11 @@ function alignOf(group: Row[], box: Box, options: Parameters<typeof toParas>[2])
   if (group.length > 1) {
     const ragged = group.filter(r => !near(r.x1, rightEdge, tol)).length;
     const moved = lefts.filter(l => !near(l, left, tol)).length;
-    const mid = (left + rightEdge) / 2;
+    const mid = (Math.min(...lefts) + rightEdge) / 2;
     if (moved > 0 && ragged > 0 && group.every(r => near((r.x0 + r.x1) / 2, mid, tol * 1.5))) return 'center';
     if (lefts.slice(1).some(l => !near(l, left, tol)) && ragged === 0 && group.length > 2) return 'right';
     const full = group.slice(0, -1).filter(r => near(r.x1, rightEdge, tol)).length;
-    if (group.length >= 3 ? full >= Math.max(2, (group.length - 1) * 0.75) : full === 1 && stretched(group[0])) return 'both';
+    if (group.length >= 3 ? full >= Math.max(2, (group.length - 1) * 0.75) : full === 1 && (stretched(group[0]) || (options?.edge !== undefined && near(rightEdge, options.edge, 0.7)))) return 'both';
     return 'left';
   }
   if (options?.align) return options.align;
@@ -148,7 +162,7 @@ export function buildPara(group: Row[], box: Box, options: Parameters<typeof toP
   const first = group[0];
   const last = group[group.length - 1];
   const marker = markerOf(first);
-  const align = marker ? (group.length > 2 && alignOf(group, box, options) === 'both' ? 'both' : 'left') : alignOf(group, box, options);
+  const align = marker ? (group.length > 1 && alignOf(group, box, options) === 'both' ? 'both' : 'left') : alignOf(group, box, options);
   const size = mainSize(group.flatMap(r => r.chars));
   const para: Para = {
     kind: 'para', inlines: [], align, indLeft: 0, indRight: 0, firstLine: 0, tabs: [],
@@ -178,7 +192,10 @@ export function buildPara(group: Row[], box: Box, options: Parameters<typeof toP
       const room = box.right - box.left - Math.abs(off) * 2 - (first.x1 - first.x0);
       if (room < size) { para.indLeft -= size; para.indRight -= size; }
     } else {
-      const reach = (x1 - Math.min(...group.map(r => r.x0))) / 2 + slack;
+      // Centred lines grow to both sides: compare widths, not right ends.
+      const widest = Math.max(...group.map(r => r.x1 - r.x0));
+      const room = Math.min(...group.slice(0, -1).map((r, i) => r.x1 - r.x0 + size * 0.2 + firstWord(group[i + 1]))) - widest;
+      const reach = (widest + Math.max(0.6, Math.min(room * 0.7, size * 2))) / 2;
       para.indLeft = mid - reach - box.left;
       para.indRight = box.right - mid - reach;
       void half;
@@ -201,6 +218,7 @@ export function buildPara(group: Row[], box: Box, options: Parameters<typeof toP
 
   const lines = group.map((row, i) => (i === 0 && marker ? row.chars.slice(marker.body) : row.chars));
   if (group.length > 1) keepBreaks(lines, box.right - para.indRight, align === 'both');
+  else keepLength(lines[0]);
   group.forEach((row, i) => {
     let chars = lines[i];
     const next = group[i + 1];
@@ -282,12 +300,29 @@ function addInlines(para: Para, chars: Char[], box: Box, alone: boolean): void {
 function naturalWidth(chars: Char[], spacing?: number): number {
   let w = 0;
   for (const c of chars) {
-    const { fit, size } = c.style;
+    const { size } = c.style;
+    const fit = c.style.fit ?? c.style.face;
     if (fit) for (const ch of c.t) w += (wordCharWidth(fit, ch) ?? (c.x1 - c.x0) / size) * size + (spacing ?? c.style.spacing ?? 0);
     else if (c.t === ' ') w += Math.max(size * 0.2, Math.min(c.x1 - c.x0, size * 0.32));
     else w += c.x1 - c.x0 + (c.style.spacing ?? 0);
   }
   return w;
+}
+
+/** Lines whose words are set closer or wider than the font does end where they do in the PDF. */
+function keepLength(line: Char[]): void {
+  const known = line.every(c => !c.style.fit && c.style.face && !c.style.spacing && !c.style.rise);
+  // Far-apart pieces get tabs: only their places matter.
+  const apart = line.some((c, i) => i > 0 && c.x0 - line[i - 1].x1 > c.style.size * 0.5);
+  if (!known || apart || line.length < 12) return;
+  const spacing = Math.round(((line[line.length - 1].x1 - line[0].x0 - naturalWidth(line)) / line.length) * 20) / 20;
+  if (!spacing || Math.abs(spacing) > line[0].style.size * 0.04) return;
+  const made = new Map<CharStyle, CharStyle>();
+  for (const c of line) {
+    let next = made.get(c.style);
+    if (!next) made.set(c.style, next = { ...c.style, spacing });
+    c.style = next;
+  }
 }
 
 /** Make Word break lines where the PDF does: even out letter spacing, and tie words that would slip up a line. */
@@ -331,19 +366,12 @@ function keepBreaks(lines: Char[][], right: number, justified: boolean): void {
     const room = right - line[0].x0 - naturalWidth(line) - space + (justified ? spaces * space * 0.3 : 0) + 0.5;
     let from = 0;
     for (let tied = 0; tied < 3; tied++) {
-      while (from < next.length && next[from].t !== ' ') from++;
-      if (from >= next.length - 1 || naturalWidth(next.slice(0, from)) > room) break;
-      next[from] = { ...next[from], t: '\u00a0' };
+      while (from < next.length && next[from].t !== ' ' && !(next[from].t === '-' && next[from + 1]?.t.trim())) from++;
+      const hyphen = next[from]?.t === '-';
+      if (from >= next.length - 1 || naturalWidth(next.slice(0, hyphen ? from + 1 : from)) > room) break;
+      next[from] = { ...next[from], t: hyphen ? '\u2011' : '\u00a0' };
     }
   }
-}
-
-const ROMAN: Array<[string, number]> = [['x', 10], ['ix', 9], ['v', 5], ['iv', 4], ['i', 1]];
-function roman(s: string): number {
-  let n = 0;
-  let rest = s.toLowerCase();
-  for (const [r, v] of ROMAN) while (rest.startsWith(r)) { n += v; rest = rest.slice(r.length); }
-  return rest ? 0 : n;
 }
 
 const WORD_BULLETS: Record<string, [string, string]> = {

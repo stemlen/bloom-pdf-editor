@@ -73,13 +73,14 @@ export function createSignatureField(
     doc.objects.set(acroRef.toKey(), acroDict);
     catalog.set('AcroForm', acroRef);
   } else if (acro instanceof PDFDict) {
+    // A new list each time: undo keeps the old one.
     const fields = acro.get('Fields');
-    if (fields instanceof PDFArray) fields.push(ref);
+    if (fields instanceof PDFArray) acro.set('Fields', new PDFArray([...fields.items, ref]));
   } else if (acro instanceof PDFRef) {
     const acroDict = doc.objects.get(acro.toKey());
     if (acroDict instanceof PDFDict) {
       const fields = acroDict.get('Fields');
-      if (fields instanceof PDFArray) fields.push(ref);
+      if (fields instanceof PDFArray) acroDict.set('Fields', new PDFArray([...fields.items, ref]));
       else acroDict.set('Fields', new PDFArray([ref]));
     }
   }

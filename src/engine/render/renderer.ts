@@ -19,6 +19,7 @@
  */
 
 import { parsePDF, getPageContentBytes, resolveRef, getResource } from '../parser/parser';
+import { appearanceToRectMatrix } from '../forms/apply-field';
 import { interpretPage, type DisplayItem, type TextRun, type PathItem, type ImageItem, type FormItem, type ShadingItem, type GlyphPosition, type ClipPathNode } from '../content/interpreter';
 import { buildDocumentFlow, type DocumentFlow, type TextLine } from '../flow';
 import { loadPageFonts, type FontData } from '../fonts/font-parser';
@@ -281,37 +282,19 @@ export async function renderPageToCanvas(
           // paint at the page origin (bottom of the page).
           const rectObj = annotDict.get('Rect');
           const bboxObj = nStream.dict.get('BBox');
-          let mappedToRect = false;
-          if (
-            rectObj instanceof PDFArray && rectObj.items.length >= 4 &&
-            bboxObj instanceof PDFArray && bboxObj.items.length >= 4
-          ) {
-            const rx0 = (rectObj.items[0] as PDFNumber).value;
-            const ry0 = (rectObj.items[1] as PDFNumber).value;
-            const rx1 = (rectObj.items[2] as PDFNumber).value;
-            const ry1 = (rectObj.items[3] as PDFNumber).value;
-            const bx0 = (bboxObj.items[0] as PDFNumber).value;
-            const by0 = (bboxObj.items[1] as PDFNumber).value;
-            const bx1 = (bboxObj.items[2] as PDFNumber).value;
-            const by1 = (bboxObj.items[3] as PDFNumber).value;
-            const bw = (bx1 - bx0) || 1;
-            const bh = (by1 - by0) || 1;
-            ctx.translate(rx0, ry0);
-            ctx.scale((rx1 - rx0) / bw, (ry1 - ry0) / bh);
-            ctx.translate(-bx0, -by0);
-            mappedToRect = true;
-          }
-
-          if (!mappedToRect) {
-            const streamMatrix = nStream.dict.get('Matrix');
-            if (streamMatrix instanceof PDFArray && streamMatrix.items.length === 6) {
-              const m = streamMatrix.items.map((e) => (e as PDFNumber).value);
-              ctx.transform(m[0], m[1], m[2], m[3], m[4], m[5]);
-            } else if (rectObj instanceof PDFArray && rectObj.items.length >= 4) {
-              const x = (rectObj.items[0] as PDFNumber).value;
-              const y = (rectObj.items[1] as PDFNumber).value;
-              ctx.translate(x, y);
-            }
+          const box = rectObj instanceof PDFArray && rectObj.items.length >= 4 ? rectObj.asNumbers() : null;
+          if (box && bboxObj instanceof PDFArray && bboxObj.items.length >= 4) {
+            const [x0, y0, x1, y1] = [Math.min(box[0], box[2]), Math.min(box[1], box[3]), Math.max(box[0], box[2]), Math.max(box[1], box[3])];
+            const m = appearanceToRectMatrix(nStream.dict, { x: x0, y: y0, width: x1 - x0, height: y1 - y0 });
+            ctx.transform(m[0], m[1], m[2], m[3], m[4], m[5]);
+            // The appearance's own /Matrix, such as a field turned with its page, comes first.
+            const own = nStream.dict.getArray('Matrix')?.asNumbers();
+            if (own?.length === 6) ctx.transform(own[0], own[1], own[2], own[3], own[4], own[5]);
+          } else {
+            const streamMatrix = nStream.dict.getArray('Matrix')?.asNumbers();
+            if (streamMatrix?.length === 6) {
+              ctx.transform(streamMatrix[0], streamMatrix[1], streamMatrix[2], streamMatrix[3], streamMatrix[4], streamMatrix[5]);
+            } else if (box) ctx.translate(box[0], box[1]);
           }
 
           for (let j = 0; j < annotInterpreted.displayList.length; j++) {

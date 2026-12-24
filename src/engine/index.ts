@@ -425,6 +425,13 @@ export {
   setComplexTextRasterizer,
   isWinAnsiEncodable,
   rasterLineImage,
+  createFormFields, updateFormField, setFieldRect, deleteFormFields, duplicateFormFields, readFieldSettings, defaultSettings,
+  setTabOrder, sortTabOrder, readsBefore, kindOf, cleanFieldName, DEFAULT_SIZES,
+  recalculateForm, clearForm, readFormData, applyFormData, parseFormFile, toXfdf, toCsv, fromXfdf, fromCsv,
+  DATE_PATTERNS, displayValue, fitsFormat, formatDate, parseDate, parseNumber, findFormFields,
+} from './forms';
+export type {
+  FieldKind, FieldSettings, NewField, ButtonAction, FieldFormat, FieldCalculation, CalculationKind, SeparatorStyle, CheckMark,
 } from './forms';
 export type {
   RasterTextLine,

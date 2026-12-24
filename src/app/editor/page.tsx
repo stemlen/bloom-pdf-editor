@@ -64,6 +64,9 @@ import { ThumbnailsSidebar } from './components/ThumbnailsSidebar';
 import { FindReplacePanel } from './components/FindReplacePanel';
 import { ExportPanel } from './components/ExportPanel';
 import { FormFieldsLayer } from './components/FormFieldsLayer';
+import { FormBuilderLayer } from './components/FormBuilderLayer';
+import { FormsPanel } from './components/FormsPanel';
+import { useFormShortcuts, useFormTools } from './hooks/useFormTools';
 import { isEncryptedDocument, pdfBytesForConversion } from './export-formats';
 import { PasswordDialog } from './components/PasswordDialog';
 import { SecurityPanel } from './components/SecurityPanel';
@@ -810,6 +813,8 @@ export default function EditorPage() {
     await engine.updatePageContent(page.contentRefs, entry.contentBytes, doc.objects);
     restoreHistoryResources(doc, entry);
     restoreAnnotSnapshot(page.dict, doc.objects, entry.annotSnapshot);
+    // Totals can be on another page than the numbers this put back.
+    engine.recalculateForm(doc);
     setDrawnPaths(parseOverlaySnapshot<DrawnPath[]>(entry.overlays.drawnPathsJson));
     setFloatingTexts(parseOverlaySnapshot<FloatingText[]>(entry.overlays.floatingTextsJson));
     setFloatingImages(parseOverlaySnapshot<FloatingImage[]>(entry.overlays.floatingImagesJson));
@@ -2675,10 +2680,12 @@ export default function EditorPage() {
     if (isButton) engine.setButtonFieldValue(doc, field, next as boolean);
     else if (field.fieldType === 'Ch') engine.setChoiceFieldValue(doc, field, value);
     else engine.setFormFieldValue(doc, field, value);
-    const updated = { ...field, value: next };
+    engine.recalculateForm(doc);
+    // Read again: the same field elsewhere, the other radio buttons and any totals changed too.
+    const fresh = engine.detectFormFieldsOnPage(doc, currentPage);
     setFormFieldDraft(isButton ? '' : value);
-    setSelectedFormField(updated);
-    setFormFields(prev => prev.map(f => f.ref.toKey() === field.ref.toKey() ? updated : f));
+    setSelectedFormField(fresh.find(f => f.ref.toKey() === field.ref.toKey()) ?? { ...field, value: next });
+    setFormFields(fresh);
     if (field.fieldType === 'Tx') {
       // One undo step for everything typed before leaving the field.
       formEditPendingRef.current = true;
@@ -2688,7 +2695,7 @@ export default function EditorPage() {
     }
     // Redraw so the regenerated appearance (and radio siblings) show on the canvas.
     bumpRender();
-  }, [doc, bumpRender, pushEditorHistory]);
+  }, [doc, currentPage, bumpRender, pushEditorHistory]);
 
   const handleFormFieldChange = useCallback((value: string) => {
     if (selectedFormField) changeFormField(selectedFormField, value);
@@ -4448,6 +4455,43 @@ export default function EditorPage() {
     }
   }, [doc, redactionMarks, pushEditorHistory, setIsDirty]);
 
+  // ── Forms: making and filling them ──
+  const formTools = useFormTools({
+    engineRef, doc, currentPage, fileName, fields: formFields, setFields: setFormFields,
+    settle: settleEdits, makeUpright, ensureBaseline: ensureHistoryBaseline,
+    record: useCallback((label: string, page: number, batchId?: string) => pushEditorHistory(label, undefined, page, batchId), [pushEditorHistory]),
+    changed: bumpRender,
+    onError: useCallback((what: string, err: unknown) => {
+      console.error('[Editor] Form change failed:', err);
+      setError(actionErrorMessage(what, err));
+    }, []),
+  });
+  const buildingForm = activeTool === 'forms' && formTools.mode === 'build';
+  useFormShortcuts(buildingForm, formTools.shortcuts);
+  /** Every field in the document; only the Forms panel needs them. */
+  const allFormFields = useMemo(() => {
+    void renderKey;
+    void formFields;
+    return doc && engineModule && activeTool === 'forms' ? engineModule.listAllFormWidgets(doc) : [];
+  }, [doc, engineModule, activeTool, renderKey, formFields]);
+
+  const handleFormSign = useCallback((field: AcroFormWidget) => {
+    const target = pdfSignatureFields.find(f => f.id === field.ref.toKey());
+    selectTool('sign');
+    if (!target) return;
+    setSelectedPdfSigFieldId(target.id);
+    void placeLibrarySignatureIntoField(target);
+  }, [pdfSignatureFields, selectTool, placeLibrarySignatureIntoField]);
+
+  const handleFormPress = useCallback((field: AcroFormWidget) => {
+    if (!doc || !engineRef.current) return;
+    const { action } = engineRef.current.readFieldSettings(doc, field);
+    if (action.type === 'reset') void formTools.clear();
+    // Only ordinary addresses: a PDF can carry anything here.
+    else if (action.type === 'link' && /^(https?:|mailto:)/i.test(action.url)) window.open(action.url, '_blank', 'noopener,noreferrer');
+    else if (action.type === 'print') void noticeDialog({ title: 'Print button', description: 'This button prints the form when it is opened in a PDF reader.' });
+  }, [doc, formTools]);
+
   const saveLinkFromPopover = useCallback(async (andClose = true) => {
     if (!doc || !engineRef.current || !selectedLink) {
       if (andClose) closeLinkPopover();
@@ -5028,6 +5072,23 @@ export default function EditorPage() {
     setLinkCreatePending(false);
     setCurrentPage(index);
   }, [settleEdits, commitDrawingsToPdf, closeLinkPopover]);
+
+  /** Go to a field, on whichever page it is, and start typing in it. */
+  const goToFormField = useCallback(async (field: AcroFormWidget) => {
+    if (!doc || !engineRef.current) return;
+    const key = field.ref.toKey();
+    const engine = engineRef.current;
+    const page = doc.pages.findIndex((_, i) => engine.detectFormFieldsOnPage(doc, i).some(f => f.ref.toKey() === key));
+    if (page < 0) return;
+    if (page !== currentPage) await goToPage(page);
+    if (isMobile) setIsPanelOpen(false);
+    // The page may still be drawing: wait for the field to turn up.
+    for (let i = 0; i < 40; i++) {
+      const el = document.querySelector<HTMLElement>(`[data-form-key="${key}"]`);
+      if (el) { el.scrollIntoView({ block: 'center', inline: 'nearest' }); el.focus({ preventScroll: true }); return; }
+      await new Promise(r => setTimeout(r, 50));
+    }
+  }, [doc, currentPage, goToPage, isMobile]);
 
   const goToNext = useCallback(async () => {
     await settleEdits();
@@ -6049,6 +6110,8 @@ export default function EditorPage() {
         if (!e.metaKey && !e.ctrlKey) setActiveTool('redact');
       } else if (e.key === 'l' || e.key === 'L') {
         if (!e.metaKey && !e.ctrlKey) selectTool('link');
+      } else if ((e.key === 'f' || e.key === 'F') && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        selectTool('forms');
       } else if (e.key === 'w' || e.key === 'W') {
         if (!e.metaKey && !e.ctrlKey) setActiveTool('watermark');
       } else if (e.key === 'x' || e.key === 'X') {
@@ -6625,7 +6688,7 @@ export default function EditorPage() {
               );
             })()}
 
-            {renderResult && doc && formFields.length > 0 && !editingLine && (activeTool === 'select' || activeTool === 'text') && (
+            {renderResult && doc && formFields.length > 0 && !editingLine && (activeTool === 'select' || activeTool === 'text' || (activeTool === 'forms' && formTools.mode === 'fill')) && (
               <FormFieldsLayer
                 fields={formFields}
                 mediaBox={doc.pages[currentPage].mediaBox}
@@ -6636,6 +6699,24 @@ export default function EditorPage() {
                 onSelect={handleFormFieldSelect}
                 onChange={changeFormField}
                 onDone={commitFormEdit}
+                onSign={handleFormSign}
+                onPress={handleFormPress}
+              />
+            )}
+            {renderResult && doc && buildingForm && (
+              <FormBuilderLayer
+                fields={formFields}
+                mediaBox={doc.pages[currentPage].mediaBox}
+                scale={scale}
+                selected={formTools.selected}
+                armed={formTools.armed}
+                showOrder={formTools.showOrder}
+                onSelect={formTools.setSelected}
+                onCreate={(kind, rect) => void formTools.create(kind, rect)}
+                onChangeRects={formTools.setRects}
+                onDuplicate={formTools.duplicate}
+                onDelete={formTools.remove}
+                onOpenOptions={() => setIsPanelOpen(true)}
               />
             )}
 
@@ -7376,6 +7457,17 @@ export default function EditorPage() {
                 setIsDirty(true);
               }}
               markDirty={() => setIsDirty(true)}
+              onClose={() => setIsPanelOpen(false)}
+              isMobile={isMobile}
+            />
+          ) : activeTool === 'forms' && doc ? (
+            <FormsPanel
+              tools={formTools}
+              doc={doc}
+              fields={formFields}
+              allFields={allFormFields}
+              totalPages={totalPages}
+              onGoTo={(f) => void goToFormField(f)}
               onClose={() => setIsPanelOpen(false)}
               isMobile={isMobile}
             />

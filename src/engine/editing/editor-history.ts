@@ -425,5 +425,6 @@ export function restoreHistoryResources(doc: PDFDocumentData, entry: EditorHisto
     page.resources = entry.resources;
     page.dict.set('Resources', entry.resources);
   }
-  if (entry.formFields) formOf(doc)?.set('Fields', entry.formFields);
+  // An entry from before the document had a form puts back an empty one.
+  formOf(doc)?.set('Fields', entry.formFields ?? new PDFArray([]));
 }
