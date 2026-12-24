@@ -12,7 +12,8 @@ const nextConfig: NextConfig = {
   images: { unoptimized: true },
   // Developer-only routes (e.g. /debug, the PDF parse debugger) live in `*.dev.tsx` files and are
   // left out of production builds, so they return 404 on the deployed site.
-  pageExtensions: isDev ? ['dev.tsx', 'tsx', 'ts'] : ['tsx', 'ts'],
+  // The AI endpoints live in `route.api.ts` files: a plain static site has no server to run them.
+  pageExtensions: [...(isDev ? ['dev.tsx'] : []), ...(staticExport ? [] : ['api.ts']), 'tsx', 'ts'],
 };
 
 export default nextConfig;

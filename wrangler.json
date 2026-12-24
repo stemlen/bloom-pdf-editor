@@ -3,7 +3,10 @@
   "name": "bloom-pdf-editor",
   "main": ".open-next/worker.js",
   "compatibility_date": "2025-08-04",
-  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "compatibility_flags": [
+    "nodejs_compat",
+    "global_fetch_strictly_public"
+  ],
   "preview_urls": true,
   "assets": {
     "directory": ".open-next/assets",
@@ -11,5 +14,25 @@
   },
   "observability": {
     "enabled": true
-  }
+  },
+  "vars": {
+    "SARVAM_MODEL": "sarvam-105b",
+    "AI_VISITOR_DAILY_INR": "5",
+    "AI_SITE_DAILY_INR": "100"
+  },
+  "kv_namespaces": [
+    {
+      "binding": "AI_USAGE"
+    }
+  ],
+  "ratelimits": [
+    {
+      "name": "AI_BURST",
+      "namespace_id": "4101",
+      "simple": {
+        "limit": 30,
+        "period": 60
+      }
+    }
+  ]
 }

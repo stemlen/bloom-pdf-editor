@@ -44,14 +44,14 @@ export function ToolBar({ activeTool, setActiveTool, onAddImage, isPanelOpen, on
                   aria-label={tool.label}
                   title={isMobile ? tool.label : `${tool.label} (${tool.shortcut})`}
                   onClick={() => setActiveTool(tool.id)}
-                  className={`${base} ${active ? 'bg-primary/10 text-primary' : idle}`}
+                  className={`${base} ${active ? 'bg-primary/10 text-primary' : tool.id === 'ai' ? 'text-primary hover:bg-primary/10' : idle}`}
                 >
                   <tool.icon size={size} strokeWidth={active ? 2.2 : 1.9} />
                   <span className="leading-none whitespace-nowrap">{tool.label}</span>
                 </button>
               );
             })}
-            {g === 0 && (
+            {group[0].id === 'select' && (
               <button type="button" onClick={onAddImage} title="Add a picture to this page" className={`${base} ${idle}`}>
                 <ImagePlus size={size} strokeWidth={1.9} />
                 <span className="leading-none whitespace-nowrap">Add image</span>

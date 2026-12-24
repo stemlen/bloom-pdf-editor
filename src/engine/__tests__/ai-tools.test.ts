@@ -1,0 +1,270 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import * as harfbuzz from 'harfbuzzjs';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
+import * as engine from '@/engine';
+import { AiTools, type AiHost } from '@/lib/ai/tools';
+import { shorten, toChat, type Turn } from '@/lib/ai/chat';
+import { chatRequest, chunkReader } from '@/lib/ai/openai';
+import { cleanUrl, listModels } from '@/lib/ai/services';
+import { listRedactionMarks } from '@/engine/editor/redaction';
+import { setShaper } from '@/engine/fonts/shaper';
+import { uprightPage } from '@/engine/writer/upright-page';
+
+// The browser gets these from the site.
+vi.stubGlobal('fetch', async (url: string) => new Response(readFileSync(join(__dirname, '../../../public', url))));
+
+beforeAll(() => setShaper(harfbuzz));
+
+const fixture = (name: string) => new Uint8Array(readFileSync(join(__dirname, '../../../tests/fixtures', name)));
+
+async function open(name: string, confirm = true) {
+  const doc = await engine.parsePDF(fixture(name));
+  const touched = new Set<number>();
+  const host: AiHost = {
+    engine, doc: () => doc,
+    upright: async (p) => { await uprightPage(doc, p); },
+    touch: async (p) => { await uprightPage(doc, p); touched.add(p); },
+    changed: () => {},
+    confirmDelete: async () => confirm,
+    pages: {
+      delete: p => engine.deletePage(doc, p),
+      rotate: (p, d) => engine.rotatePageBy(doc, p, d as 90),
+      move: (a, b) => engine.movePage(doc, a, b),
+      insertBlank: at => engine.insertBlankPage(doc, at),
+    },
+    picture: async () => 'AAAA',
+  };
+  const tools = new AiTools(() => host);
+  const run = async (name: string, input: unknown) => {
+    const r = await tools.run(name, input);
+    return { text: r.text, bad: !!r.failed };
+  };
+  const lines = (p = 0) => engine.buildDocumentFlow(engine.interpretPage(engine.getPageContentBytes(doc.pages[p], doc.objects), doc.pages[p], doc.objects).textRuns).lines.filter(l => l.text.trim());
+  return { doc, run, lines, touched };
+}
+
+describe('the assistant\'s tools', () => {
+  it('reads numbered lines and changes one without moving the others', async () => {
+    const { run, lines, touched } = await open('sample.pdf');
+    const read = await run('read_pages', { from: 1, to: 1 });
+    expect(read.text).toMatch(/<page number="1"[\s\S]*\n1\. \(\d+, \d+\)/);
+    const before = lines();
+    const n = before.findIndex(l => l.text.length > 12);
+    const word = before[n].text.split(' ')[0];
+    const r = await run('replace_lines', { page: 1, changes: [{ first_line: n + 1, last_line: n + 1, text: before[n].text.replace(word, 'Zebra') }] });
+    expect(r.bad, r.text).toBe(false);
+    const after = lines();
+    expect(after[n].text).toContain('Zebra');
+    expect(Math.abs(after[n].baseline - before[n].baseline)).toBeLessThan(0.1);
+    before.forEach((l, i) => { if (i !== n) expect(after[i].text).toBe(l.text); });
+    expect([...touched]).toEqual([0]);
+  });
+
+  it('lays a paragraph out again within its own space', async () => {
+    const { run, lines } = await open('sample.pdf');
+    await run('read_pages', { from: 1, to: 1 });
+    const before = lines();
+    // Two neighbouring lines that start at the same place.
+    const n = before.findIndex((l, i) => before[i + 1] && Math.abs(before[i + 1].x - l.x) < 1 && l.baseline > before[i + 1].baseline && l.baseline - before[i + 1].baseline < 30);
+    expect(n).toBeGreaterThanOrEqual(0);
+    const r = await run('replace_lines', { page: 1, changes: [{ first_line: n + 1, last_line: n + 2, text: 'Quokkas hop over the quiet hill and then they rest.' }] });
+    expect(r.bad, r.text).toBe(false);
+    const now = lines().map(l => l.text).join(' ');
+    expect(now.replace(/\s+/g, ' ')).toContain('Quokkas hop');
+    expect(now).not.toContain(before[n].text);
+    before.forEach((l, i) => { if (i !== n && i !== n + 1) expect(now).toContain(l.text); });
+  });
+
+  it('refuses text that can\'t fit and leaves the page alone', async () => {
+    const { run, lines } = await open('sample.pdf');
+    await run('read_pages', { from: 1, to: 1 });
+    const before = lines().map(l => l.text);
+    const r = await run('replace_lines', { page: 1, changes: [{ first_line: 1, last_line: 2, text: 'long words '.repeat(900) }] });
+    expect(r.bad).toBe(true);
+    expect(lines().map(l => l.text)).toEqual(before);
+  });
+
+  it('checks what it is given', async () => {
+    const { run } = await open('sample.pdf');
+    expect((await run('replace_lines', { page: 1, changes: [{ first_line: 1, last_line: 1, text: 'x' }] })).text).toContain('Read page 1 first');
+    expect((await run('replace_lines', { page: 1 })).text).toContain('INVALID_INPUT');
+    expect((await run('read_pages', { from: 99, to: 99 })).bad).toBe(true);
+    expect((await run('constructor', {})).bad).toBe(true);
+    expect((await run('describe', {})).bad).toBe(true);
+  });
+
+  it('finds, replaces, marks and adds text', async () => {
+    const { run, lines, doc } = await open('sample.pdf');
+    const word = lines()[0].text.split(' ').find(w => /^[A-Za-z]{4,}$/.test(w))!;
+    expect((await run('mark_text', { style: 'redact', items: [{ text: word }, { text: 'not there at all' }] })).text).toMatch(/Marked .*Remove for good.*Not found/);
+    expect(listRedactionMarks(doc).length).toBeGreaterThan(0);
+    expect((await run('mark_text', { style: 'highlight', items: [{ page: 1, text: word }] })).bad).toBe(false);
+    expect((await run('find_and_replace', { find: word, replace: 'Zebra', match_case: true })).bad).toBe(false);
+    expect(lines().map(l => l.text).join(' ')).toContain('Zebra');
+    const add = await run('add_text', { pages: doc.pages.map((_, i) => i + 1), text: 'Sheet {page} of {pages}', x: 40, y: 10, size: 9 });
+    expect(add.bad, add.text).toBe(false);
+    doc.pages.forEach((_, p) => expect(lines(p).map(l => l.text)).toContain(`Sheet ${p + 1} of ${doc.pages.length}`));
+    expect((await run('add_text', { pages: [1], text: 'Off', x: 5000, y: 10, size: 9 })).text).toContain('runs off');
+  });
+
+  it('fills in a form and says what is wrong', async () => {
+    const { run, doc } = await open('form.pdf');
+    const read = await run('read_pages', { from: 1, to: 1 });
+    expect(read.text).toContain('Form fields:');
+    const text = engine.listAllFormWidgets(doc).find(f => engine.kindOf(f) === 'text')!;
+    const r = await run('fill_form', { answers: [{ field: text.fieldName, value: 'Asha' }, { field: 'nope', value: 'x' }] });
+    expect(r.text).toMatch(/Filled in 1 field.*nope/);
+    expect(engine.listAllFormWidgets(doc).find(f => f.fieldName === text.fieldName)!.value).toBe('Asha');
+  });
+
+  it('makes fields from a printed form', async () => {
+    const { run, doc } = await open('printed-form.pdf');
+    const r = await run('add_form_fields', { pages: [1] });
+    expect(r.bad, r.text).toBe(false);
+    expect(engine.listAllFormWidgets(doc).length).toBeGreaterThan(2);
+  });
+
+  it('changes pages, and deletes only with a yes', async () => {
+    const no = await open('sample.pdf', false);
+    const count = no.doc.pages.length;
+    if (count > 1) expect((await no.run('change_pages', { action: 'delete', pages: [1] })).text).toContain('said no');
+    expect(no.doc.pages.length).toBe(count);
+    expect((await no.run('change_pages', { action: 'insert_blank', pages: [1] })).bad).toBe(false);
+    expect(no.doc.pages.length).toBe(count + 1);
+    const yes = await open('mixed-sizes-rotated.pdf');
+    const n = yes.doc.pages.length;
+    expect((await yes.run('change_pages', { action: 'delete', pages: [1] })).bad).toBe(false);
+    expect(yes.doc.pages.length).toBe(n - 1);
+    expect((await yes.run('change_pages', { action: 'delete', pages: yes.doc.pages.map((_, i) => i + 1) })).text).toContain('at least one page');
+  });
+});
+
+/** Rewriting every line of every fixture with one word changed keeps every other line. */
+describe.each(['sample.pdf', 'cff-fonts.pdf', 'framed-form.pdf', 'hindi-letter.pdf', 'hindi-invoice.pdf', 'hindi-mixed-en.pdf', 'hindi-truetype.pdf', 'rotated-table.pdf', 'scaled-certificate.pdf', 'mixed-sizes-rotated.pdf'])('line edits in %s', (name) => {
+  it('puts the new text where the old one was', async () => {
+    const { run, lines } = await open(name);
+    await run('read_pages', { from: 1, to: 1 });
+    const start = lines();
+    const problems: string[] = [];
+    for (let i = 0; i < Math.min(start.length, 12); i++) {
+      if (start[i].text.trim().length < 3) continue;
+      const words = start[i].text.trimEnd().split(' ');
+      const text = [...words.slice(0, -1), /[\u0900-\u097f]/.test(words[words.length - 1]) ? 'भारत' : 'Zebra'].join(' ');
+      const r = await run('replace_lines', { page: 1, changes: [{ first_line: i + 1, last_line: i + 1, text }] });
+      const flat = (s: string) => s.replace(/\s+/g, '');
+      const near = lines().filter(l => Math.abs(l.baseline - start[i].baseline) < 4).map(l => flat(l.text)).join('|');
+      if (r.bad || !near.includes(flat(text))) problems.push(`${i + 1}: "${start[i].text}" → "${text}": ${r.text} | now ${near}`);
+    }
+    expect(problems).toEqual([]);
+  });
+});
+
+describe('the request', () => {
+  it('always starts the same, so it can be cached, and offers no pictures to a model without eyes', () => {
+    expect(JSON.stringify(chatRequest('m', [], true))).toBe(JSON.stringify(chatRequest('m', [], true)));
+    const names = (images: boolean) => chatRequest('m', [], images).tools.map(t => t.function.name);
+    expect(names(true)).toContain('look_at_page');
+    expect(names(false)).not.toContain('look_at_page');
+    expect(JSON.stringify(chatRequest('m', [], false))).not.toContain('look_at_page');
+  });
+
+  it('refuses a setting in the wrong place instead of ignoring it', async () => {
+    const { run, doc } = await open('sample.pdf');
+    const r = await run('mark_text', { style: 'redact', items: [{ text: 'Bloom' }, { text: 'Garden', style: 'highlight' }] });
+    expect(r.bad).toBe(true);
+    expect(listRedactionMarks(doc)).toHaveLength(0);
+  });
+
+  it('takes numbers and lists written as text', async () => {
+    const { run, doc } = await open('sample.pdf');
+    expect((await run('change_pages', { action: 'rotate', pages: '[3]', degrees: '90' })).text).toContain('Done');
+    expect(doc.pages[2].rotate).toBe(90);
+    expect((await run('change_pages', { action: 'rotate', pages: [3], degrees: 45 })).bad).toBe(true);
+    // Text stays text.
+    expect((await run('add_text', { pages: ['1'], text: '2026', x: '40', y: 10, size: 9 })).bad).toBe(false);
+  });
+
+  it('puts page numbers in the margin by name', async () => {
+    const { run, lines, doc } = await open('sample.pdf');
+    expect((await run('add_text', { pages: [1, 2, 3], text: 'Page {page} of {pages}', place: 'bottom-center', size: 10 })).bad).toBe(false);
+    const l = lines(1).find(x => x.text === 'Page 2 of 3')!;
+    const { width } = doc.pages[1].mediaBox;
+    expect(Math.abs((l.x + l.rightEdge) / 2 - width / 2)).toBeLessThan(1);
+    expect(l.baseline).toBeLessThan(40);
+    expect((await run('add_text', { pages: [1], text: 'x', size: 10 })).bad).toBe(true);
+  });
+
+  it('says which lines belong to one sentence', async () => {
+    const { run } = await open('sample.pdf');
+    const { text } = await run('read_pages', { from: 1, to: 1 });
+    expect(text).toMatch(/3\. .*continues line 2: leave the device/);
+    expect(text).toMatch(/4\. .*continues line 3: /);
+    expect(text).not.toMatch(/5\. .*continues/);
+  });
+});
+
+describe('the conversation', () => {
+  const turns: Turn[] = [
+    { from: 'person', text: 'Hi' },
+    { from: 'ai', text: '', calls: [{ id: 'a', name: 'read_pages', input: { from: 1, to: 1 } }], own: { by: 'x', content: { role: 'assistant', content: null, reasoning_content: 'hm', tool_calls: [] } } },
+    { from: 'tools', results: [{ id: 'a', text: 'words '.repeat(2000) }] },
+    { from: 'ai', text: '', calls: [{ id: 'b', name: 'look_at_page', input: { page: 1 } }] },
+    { from: 'tools', results: [{ id: 'b', text: 'The page', image: 'AAAA' }] },
+  ];
+  it('gives a model its own notes back, and no one else\'s', () => {
+    expect(JSON.stringify(toChat(turns, 'x', true))).toContain('reasoning_content');
+    const other = toChat(turns, 'y', false);
+    expect(JSON.stringify(other)).not.toMatch(/reasoning_content|image_url/);
+    expect(other.map(m => m.role)).toEqual(['user', 'assistant', 'tool', 'assistant', 'tool']);
+    expect(toChat(turns, 'y', true).at(-1)).toMatchObject({ role: 'user', content: [{ type: 'text' }, { type: 'image_url' }] });
+  });
+  it('drops old page text, never the newest, when it gets too long', () => {
+    expect(shorten(turns, 128_000)).toBe(turns);
+    const short = shorten(turns, 5000);
+    expect(JSON.stringify(short[2])).toContain('Left out');
+    expect(short[4]).toEqual(turns[4]);
+    expect(turns[2]).toMatchObject({ results: [{ text: 'words '.repeat(2000) }] });
+  });
+  it('reads a stream that is cut anywhere', () => {
+    const all = 'data: {"choices":[{"delta":{"content":"नमस्ते"}}]}\r\n\r\n: ping\n\ndata: [DONE]\n\n';
+    for (let i = 0; i < all.length; i++) {
+      const read = chunkReader();
+      expect([...read(all.slice(0, i)), ...read(all.slice(i))]).toHaveLength(1);
+    }
+  });
+});
+
+describe('services', () => {
+  it('only takes safe addresses', () => {
+    expect(cleanUrl('https://api.example.com/v1/chat/completions')).toBe('https://api.example.com/v1');
+    expect(cleanUrl('http://localhost:11434/v1/')).toBe('http://localhost:11434/v1');
+    expect(cleanUrl('http://api.example.com/v1')).toBeNull();
+    expect(cleanUrl('javascript:alert(1)')).toBeNull();
+  });
+  it('lists the models that can work the tools', async () => {
+    const before = globalThis.fetch;
+    vi.stubGlobal('fetch', async () => Response.json({ data: [
+      { id: 'glm', type: 'chat', supports_tools: true, supports_image_input: true, context_length: 1e6, display_name: 'GLM' },
+      { id: 'sarvam-105b', type: 'chat', supports_tools: true, context_length: 128000, display_name: 'Sarvam 105B' },
+      { id: 'embed', type: 'embedding' }, { id: 'big', type: 'chat', supports_tools: true, context_length: 1e6, access: 'provisioned' },
+    ] }));
+    const found = await listModels('sarvam', 'k');
+    vi.stubGlobal('fetch', before);
+    expect(found.map(m => [m.id, m.images])).toEqual([['sarvam-105b', false], ['glm', true]]);
+  });
+});
+vi.setConfig({ testTimeout: 30000 });
+
+describe('Hindi without the text shaper', () => {
+  it('says so instead of damaging the line', async () => {
+    setShaper(null as never);
+    const { run, lines } = await open('hindi-mixed-en.pdf');
+    await run('read_pages', { from: 1, to: 1 });
+    const before = lines().map(l => l.text);
+    const r = await run('replace_lines', { page: 1, changes: [{ first_line: 4, last_line: 4, text: before[3].replace('करें', 'भारत') }] });
+    setShaper(harfbuzz);
+    expect(r.bad, `${r.text} ${lines()[3].text}`).toBe(true);
+    expect(lines().map(l => l.text)).toEqual(before);
+  });
+});

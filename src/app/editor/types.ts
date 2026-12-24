@@ -1,9 +1,9 @@
 import {
-  ClipboardList, EyeOff, Eraser, Highlighter, Link2, MousePointer2, Pencil, ShieldCheck, Signature, Stamp, TextCursorInput, Type,
+  ClipboardList, EyeOff, Eraser, Highlighter, Link2, MousePointer2, Pencil, ShieldCheck, Signature, Sparkles, Stamp, TextCursorInput, Type,
   type LucideIcon,
 } from 'lucide-react';
 
-export type EditorTool = 'select' | 'text' | 'addtext' | 'highlight' | 'draw' | 'erase' | 'watermark' | 'redact' | 'sign' | 'link' | 'forms' | 'security';
+export type EditorTool = 'ai' | 'select' | 'text' | 'addtext' | 'highlight' | 'draw' | 'erase' | 'watermark' | 'redact' | 'sign' | 'link' | 'forms' | 'security';
 
 export interface ToolDef {
   id: EditorTool;
@@ -16,6 +16,9 @@ export interface ToolDef {
 
 /** Toolbar groups, in the order most people need them. */
 export const TOOL_GROUPS: ToolDef[][] = [
+  [
+    { id: 'ai', label: 'Ask AI', icon: Sparkles, shortcut: 'I', hint: 'Ask about this PDF, or say what to change.' },
+  ],
   [
     { id: 'select', label: 'Select', icon: MousePointer2, shortcut: 'V', hint: 'Click an image, shape or signature to move, resize or delete it.' },
     { id: 'text', label: 'Edit text', icon: Type, shortcut: 'T', hint: 'Click any text on the page and type. Click an empty spot to write something new.' },

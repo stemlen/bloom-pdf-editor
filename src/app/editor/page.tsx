@@ -65,6 +65,10 @@ import { FindReplacePanel } from './components/FindReplacePanel';
 import { ExportPanel } from './components/ExportPanel';
 import { FormFieldsLayer } from './components/FormFieldsLayer';
 import { FormBuilderLayer } from './components/FormBuilderLayer';
+import { flushSync } from 'react-dom';
+import { AiPanel } from './components/AiPanel';
+import { useAiAssistant } from './hooks/useAiAssistant';
+import type { AiHost } from '@/lib/ai/tools';
 import { FormsPanel } from './components/FormsPanel';
 import { useFormShortcuts, useFormTools } from './hooks/useFormTools';
 import { isEncryptedDocument, pdfBytesForConversion } from './export-formats';
@@ -6011,6 +6015,88 @@ export default function EditorPage() {
     }
   }, [doc, currentPage, refreshAfterPageOp]);
 
+  // ── AI assistant ──
+  // A request goes on over many renders, so it always works through the newest functions here.
+  const aiHostRef = useRef<AiHost | null>(null);
+  const aiRunRef = useRef<{ id: string; touched: Set<number>; changed: boolean }>({ id: '', touched: new Set(), changed: false });
+  const aiFlush = () => {
+    const run = aiRunRef.current;
+    for (const p of [...run.touched].sort((a, b) => a - b)) pushEditorHistory('ai', undefined, p, run.id);
+    run.touched.clear();
+  };
+  const aiPageOp = (change: () => void) => {
+    // Undo steps are kept by page number: finish them before the numbers move.
+    aiFlush();
+    // The next change needs the document this one leaves behind.
+    flushSync(change);
+  };
+  useLayoutEffect(() => {
+    const engine = engineModule;
+    aiHostRef.current = !doc || !engine ? null : {
+      engine,
+      doc: () => doc,
+      upright: p => makeUpright(doc, p),
+      touch: async (p) => {
+        await makeUpright(doc, p);
+        const run = aiRunRef.current;
+        if (!run.touched.has(p) && !historyRef.current.hasPage(p)) pushEditorHistory('baseline', undefined, p);
+        run.touched.add(p);
+        run.changed = true;
+      },
+      changed: () => {
+        if (!aiRunRef.current.touched.size) return;
+        bumpRender();
+        setThumbnailKey(k => k + 1);
+      },
+      confirmDelete: pages => confirmDialog({
+        title: pages.length === 1 ? `Delete page ${pages[0]}?` : `Delete ${pages.length} pages?`,
+        description: `The AI wants to delete ${pages.length === 1 ? 'this page' : `pages ${pages.join(', ')}`}. This can't be undone.`,
+        confirmLabel: 'Delete',
+        destructive: true,
+      }),
+      pages: {
+        delete: p => aiPageOp(() => handleDeletePage(p)),
+        rotate: (p, degrees) => aiPageOp(() => { engine.rotatePageBy(doc, p, degrees as 90 | 180 | 270); refreshAfterPageOp(doc); }),
+        move: (from, to) => aiPageOp(() => handleReorderPages(from, to)),
+        insertBlank: at => aiPageOp(() => handleInsertBlankPage(at)),
+      },
+      picture: async (p) => {
+        const { width, height } = doc.pages[p].mediaBox;
+        const { canvas } = await engine.renderPage(doc, p, { scale: Math.min(2, 1400 / Math.max(width, height)), devicePixelRatio: 1 });
+        return canvas.toDataURL('image/jpeg', 0.8).split(',')[1];
+      },
+    };
+  });
+  const aiFlushRef = useRef(aiFlush);
+  useLayoutEffect(() => { aiFlushRef.current = aiFlush; });
+  const ai = useAiAssistant({
+    hostRef: aiHostRef, currentPage,
+    prepare: useCallback(async (id: string) => {
+      aiRunRef.current = { id, touched: new Set(), changed: false };
+      await settleEdits();
+      await commitDrawingsToPdf();
+    }, [settleEdits, commitDrawingsToPdf]),
+    finish: useCallback(() => {
+      aiFlushRef.current();
+      return aiRunRef.current.changed;
+    }, []),
+  });
+  // While it works, the page can be read and scrolled but not changed.
+  const aiBusy = ai.busy;
+  useEffect(() => {
+    if (!aiBusy) return;
+    const hold = (e: KeyboardEvent) => {
+      const target = e.target instanceof Element ? e.target : null;
+      if (target?.closest('textarea')) return;
+      if (target?.closest('[data-testid="ai-panel"], [data-ai-status], [role="dialog"], [role="alertdialog"]') && ['Tab', 'Enter', ' ', 'Escape'].includes(e.key)) return;
+      e.stopImmediatePropagation();
+    };
+    window.addEventListener('keydown', hold, true);
+    return () => window.removeEventListener('keydown', hold, true);
+  }, [aiBusy]);
+  const holdPointer = aiBusy ? (e: React.SyntheticEvent) => { e.stopPropagation(); } : undefined;
+  const holdDrop = aiBusy ? (e: React.DragEvent) => { e.stopPropagation(); e.preventDefault(); } : undefined;
+
   const handleInsertPdf = useCallback(async (index: number, file: File) => {
     if (!doc || !engineRef.current) return;
     try {
@@ -6112,6 +6198,10 @@ export default function EditorPage() {
         if (!e.metaKey && !e.ctrlKey) selectTool('link');
       } else if ((e.key === 'f' || e.key === 'F') && !e.metaKey && !e.ctrlKey && !e.altKey) {
         selectTool('forms');
+      } else if ((e.key === 'i' || e.key === 'I') && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        // Otherwise the letter lands in the assistant's box, which takes the keyboard.
+        e.preventDefault();
+        selectTool('ai');
       } else if (e.key === 'w' || e.key === 'W') {
         if (!e.metaKey && !e.ctrlKey) setActiveTool('watermark');
       } else if (e.key === 'x' || e.key === 'X') {
@@ -6403,6 +6493,7 @@ export default function EditorPage() {
   return (
     <div className="flex flex-col h-screen font-sans bg-surface text-app selection:bg-primary/30 overflow-hidden">
 
+      <div inert={aiBusy} className="contents">
       <Header
         fileName={fileName}
         isDirty={isDirty}
@@ -6433,11 +6524,13 @@ export default function EditorPage() {
         onTogglePanel={() => setIsPanelOpen(!isPanelOpen)}
         isMobile={isMobile}
       />
+      </div>
 
       <div className="flex-1 flex relative min-h-0 overflow-hidden">
 
         {/* ── Pages (a drawer on phones) ── */}
         {!isMobile && (
+          <div inert={aiBusy} className="contents">
           <ThumbnailsSidebar
             totalPages={totalPages}
             currentPage={currentPage}
@@ -6456,6 +6549,7 @@ export default function EditorPage() {
             onSplitAllPages={handleSplitAllPages}
             onRemoveCurrentPage={(...args) => void settleEdits().then(() => handleRemoveCurrentPage(...args))}
           />
+          </div>
         )}
 
         <input
@@ -6467,7 +6561,11 @@ export default function EditorPage() {
         />
 
         {/* ── Canvas area ── */}
-        <div className="relative flex-1 min-w-0 flex flex-col">
+        <div
+          className="relative flex-1 min-w-0 flex flex-col"
+          onPointerDownCapture={holdPointer} onMouseDownCapture={holdPointer} onClickCapture={holdPointer} onDoubleClickCapture={holdPointer}
+          onDropCapture={holdDrop}
+        >
           {/* Floating Search & OCR Panel (viewport-fixed) */}
           {isSearchOpen && (
             <div className="absolute top-4 left-4 right-4 md:left-auto z-40 flex flex-col items-end gap-3 pointer-events-none animate-in fade-in slide-in-from-top-4 duration-200">
@@ -7446,6 +7544,14 @@ export default function EditorPage() {
           )}
         </div>
 
+        {aiBusy && !(isPanelOpen && activeTool === 'ai') && (
+          <div data-ai-status role="status" className="absolute bottom-28 left-1/2 -translate-x-1/2 z-40 flex items-center gap-2 whitespace-nowrap rounded-full bg-popover border border-border shadow-lg pl-4 pr-1.5 py-1.5 text-[13px] font-medium">
+            <Loader2 size={14} className="animate-spin text-primary" /> The AI is working
+            <button type="button" onClick={() => setIsPanelOpen(true)} className="rounded-full px-2.5 py-1 text-primary hover:bg-muted">Show</button>
+            <button type="button" onClick={ai.stop} className="rounded-full px-2.5 py-1 hover:bg-muted">Stop</button>
+          </div>
+        )}
+
         {/* ── Options for the current tool ── */}
         {isPanelOpen && (
           activeTool === 'security' ? (
@@ -7457,6 +7563,22 @@ export default function EditorPage() {
                 setIsDirty(true);
               }}
               markDirty={() => setIsDirty(true)}
+              onClose={() => setIsPanelOpen(false)}
+              isMobile={isMobile}
+            />
+          ) : activeTool === 'ai' ? (
+            <AiPanel
+              ai={ai}
+              hasFields={formFields.length > 0}
+              totalPages={totalPages}
+              canUndo={runId => historyRef.current.peek()?.batchId === runId}
+              onUndo={() => void handleUndo()}
+              marks={redactionMarks.length}
+              onRemoveMarked={() => void handleApplyRedactions()}
+              onGoToPage={(i) => {
+                void goToPage(i);
+                if (isMobile) setIsPanelOpen(false);
+              }}
               onClose={() => setIsPanelOpen(false)}
               isMobile={isMobile}
             />

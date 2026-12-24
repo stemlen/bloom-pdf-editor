@@ -96,7 +96,7 @@ export default function Home() {
           <div className="hero-in text-center">
             <h1 className="text-[36px] sm:text-[52px] font-bold tracking-[-0.03em] leading-[1.08] text-balance">Edit your PDF like a document</h1>
             <p className="mt-4 text-[17px] sm:text-[19px] leading-relaxed text-muted-foreground max-w-xl mx-auto text-pretty">
-              Click any text and change it. Your file stays on your device, and there is nothing to install or sign up for.
+              Click any text and change it, or ask the AI to do it. Your file stays on your device unless you use the AI, and there is nothing to install or sign up for.
             </p>
           </div>
 
