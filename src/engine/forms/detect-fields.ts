@@ -13,6 +13,7 @@ import {
   PDFRef,
   PDFString,
   PDFHexString,
+  PDFStream,
   type PDFDocumentData,
   type PDFPageInfo,
   type PDFRectangle,
@@ -25,9 +26,11 @@ import type {
   AcroFormWidget,
 } from './types';
 import { parseWidgetRect } from './flatten-field';
+import { readFormat } from './field-format';
+import { inherited } from './inherited';
 
 /** PDF text strings are UTF-16BE (BOM FE FF), UTF-8 (BOM EF BB BF) or PDFDocEncoding. */
-function decodeTextString(bytes: Uint8Array): string {
+export function decodeTextString(bytes: Uint8Array): string {
   if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
     let s = '';
     for (let i = 2; i + 1 < bytes.length; i += 2) s += String.fromCharCode((bytes[i] << 8) | bytes[i + 1]);
@@ -41,7 +44,7 @@ function decodeTextString(bytes: Uint8Array): string {
   return s;
 }
 
-function strVal(obj: PDFObject | undefined): string {
+export function strVal(obj: PDFObject | undefined): string {
   if (obj instanceof PDFName) return obj.name;
   // pdf-lib and many other writers store field names/values as hex or UTF-16 strings.
   if (obj instanceof PDFString) return decodeTextString(obj.toBytes());
@@ -66,33 +69,40 @@ function parseRgbFromEntry(obj: PDFObject | undefined): [number, number, number]
   return [n[0] ?? 0, n[1] ?? 0, n[2] ?? 0];
 }
 
-function buildWidget(
+/** A widget's place in the field tree, read from its dictionary and those above it. */
+export function buildWidget(
   dict: PDFDict,
   ref: PDFRef,
   fieldName: string,
-  fieldType: AcroFormFieldType,
   pageRef: PDFRef | null,
   objects: Map<string, PDFObject>,
-  parent?: PDFDict,
 ): AcroFormWidget {
-  // Ff and Opt are inheritable; split widgets usually carry them on the parent field.
-  const ff = intVal(dict.get('Ff') ?? parent?.get('Ff'));
-  const optObj = resolveRef((dict.get('Opt') ?? parent?.get('Opt')) as PDFObject, objects);
-  const options = optObj instanceof PDFArray
+  // /FT, /Ff, /V, /Opt, /DA and /MaxLen can all sit on any field above the widget.
+  const up = (key: string) => resolveRef(inherited(dict, key, objects) as PDFObject, objects) as PDFObject | undefined;
+  const fieldType = fieldTypeFromFT(up('FT'));
+  const ff = intVal(up('Ff'));
+  const optObj = up('Opt');
+  // Each entry is a text string or a [stored, displayed] pair.
+  const pairs = optObj instanceof PDFArray
     ? optObj.items.map((item) => {
       const entry = resolveRef(item, objects);
-      // Each entry is a text string or an [export, display] pair.
-      return entry instanceof PDFArray ? strVal(entry.get(1) ?? entry.get(0)) : strVal(entry);
+      if (!(entry instanceof PDFArray)) return [strVal(entry), strVal(entry)];
+      const at = (i: number) => strVal(resolveRef(entry.get(i) as PDFObject, objects));
+      return [at(0), entry.length > 1 ? at(1) : at(0)];
     })
     : [];
   const rect = parseWidgetRect(dict);
-  const v = dict.get('V');
+  const rawV = inherited(dict, 'V', objects);
+  const v = resolveRef(rawV as PDFObject, objects) as PDFObject | undefined;
   let value: string | boolean | string[] | null = null;
-  if (v instanceof PDFString || v instanceof PDFHexString || v instanceof PDFName) value = strVal(v);
-  else if (v instanceof PDFArray) value = v.items.map(i => strVal(i));
-  else if (v instanceof PDFRef) {
-    // Signature fields store /V → Sig dictionary ref
-    value = fieldType === 'Sig' ? `[Sig:${v.toKey()}]` : null;
+  if (fieldType === 'Sig') value = rawV instanceof PDFRef ? `[Sig:${rawV.toKey()}]` : null;
+  else if (v instanceof PDFString || v instanceof PDFHexString || v instanceof PDFName) value = strVal(v);
+  else if (v instanceof PDFStream) value = decodeTextString(v.getBytes());
+  else if (v instanceof PDFArray) value = v.items.map(i => strVal(resolveRef(i, objects)));
+  if (fieldType === 'Ch') {
+    const shown = (x: string) => pairs.find(([stored]) => stored === x)?.[1] ?? x;
+    if (typeof value === 'string') value = shown(value);
+    else if (Array.isArray(value)) value = value.map(shown);
   }
 
   // A check box or radio widget is on when its /AS isn't /Off.
@@ -114,7 +124,7 @@ function buildWidget(
     fieldName,
     fieldType,
     value,
-    defaultAppearance: strVal(dict.get('DA')),
+    defaultAppearance: strVal(up('DA')),
     borderWidth: widgetBorderWidth(dict, objects),
     backgroundColor: bg,
     borderColor: [0, 0, 0],
@@ -122,12 +132,24 @@ function buildWidget(
     required: (ff & 2) !== 0,
     buttonFlags: fieldType === 'Btn' ? ff : 0,
     choiceFlags: fieldType === 'Ch' ? ff : 0,
-    exportValue: fieldType === 'Btn' ? onStateName(dict, objects) : null,
+    exportValue: fieldType === 'Btn' ? optionLabel(dict, ref, pairs, objects) ?? onStateName(dict, objects) : null,
     appearanceState: dict.get('AS') instanceof PDFName ? (dict.get('AS') as PDFName).name : null,
     onState: fieldType === 'Btn' ? onStateName(dict, objects) : null,
-    options: fieldType === 'Ch' ? options : [],
+    options: fieldType === 'Ch' ? pairs.map(([, shown]) => shown) : [],
+    ...(fieldType === 'Ch' ? { optionValues: pairs.map(([stored]) => stored) } : {}),
     multiline: fieldType === 'Tx' && (ff & (1 << 12)) !== 0,
+    tooltip: strVal(up('TU')) || undefined,
+    ...(fieldType === 'Tx' ? { maxLength: Math.max(0, intVal(up('MaxLen'))), format: readFormat(dict, objects) } : {}),
   };
+}
+
+/** A radio button or check box can have its real name in /Opt, by its position among its siblings. */
+function optionLabel(dict: PDFDict, ref: PDFRef, pairs: string[][], objects: Map<string, PDFObject>): string | null {
+  if (!pairs.length) return null;
+  const parent = resolveRef(dict.get('Parent') as PDFObject, objects);
+  const kids = parent instanceof PDFDict ? resolveRef(parent.get('Kids') as PDFObject, objects) : null;
+  const at = kids instanceof PDFArray ? kids.items.findIndex(k => k instanceof PDFRef && k.toKey() === ref.toKey()) : 0;
+  return pairs[at]?.[1] || null;
 }
 
 /** The "on" state of a check box or radio widget: the /AP /N key that isn't /Off. */
@@ -166,13 +188,15 @@ function walkField(
   fieldRef: PDFRef,
   objects: Map<string, PDFObject>,
   parentName: string,
+  seen = new Set<string>(),
 ): AcroFormField | null {
   const obj = resolveRef(fieldRef, objects);
-  if (!(obj instanceof PDFDict)) return null;
+  if (!(obj instanceof PDFDict) || seen.has(fieldRef.toKey())) return null;
+  seen.add(fieldRef.toKey());
 
   const partial = strVal(obj.get('T'));
-  const fullName = parentName ? `${parentName}.${partial}` : partial;
-  const ft = fieldTypeFromFT(obj.get('FT'));
+  const fullName = parentName && partial ? `${parentName}.${partial}` : parentName || partial;
+  const ft = fieldTypeFromFT(inherited(obj, 'FT', objects));
   const subtype = obj.get('Subtype');
   const isWidget = subtype instanceof PDFName && subtype.name === 'Widget';
 
@@ -180,10 +204,10 @@ function walkField(
   const kids: AcroFormField[] = [];
 
   if (isWidget) {
-    widgets.push(buildWidget(obj, fieldRef, fullName || partial, ft, resolvePageRef(obj, objects), objects));
+    widgets.push(buildWidget(obj, fieldRef, fullName, resolvePageRef(obj, objects), objects));
   }
 
-  const kidsArr = obj.get('Kids');
+  const kidsArr = resolveRef(obj.get('Kids') as PDFObject, objects);
   if (kidsArr instanceof PDFArray) {
     for (let i = 0; i < kidsArr.length; i++) {
       const kidRef = kidsArr.get(i);
@@ -191,25 +215,15 @@ function walkField(
       const kidObj = resolveRef(kidRef, objects);
       if (!(kidObj instanceof PDFDict)) continue;
 
+      // A widget with a name of its own is a field too: "address" > "address.city".
       const kidSubtype = kidObj.get('Subtype');
-      if (kidSubtype instanceof PDFName && kidSubtype.name === 'Widget') {
-        const kidFt = fieldTypeFromFT(kidObj.get('FT') ?? obj.get('FT'));
-        const widget = buildWidget(
-          kidObj, kidRef, fullName || partial, kidFt,
-          resolvePageRef(kidObj, objects), objects, obj,
-        );
-        // Split field/widget pairs keep /V on the parent field.
-        if (widget.value === null) {
-          const parentV = obj.get('V');
-          if (parentV instanceof PDFString || parentV instanceof PDFHexString || parentV instanceof PDFName) {
-            widget.value = strVal(parentV);
-          }
-        }
-        widgets.push(widget);
+      if (kidSubtype instanceof PDFName && kidSubtype.name === 'Widget' && !kidObj.has('T')) {
+        if (seen.has(kidRef.toKey())) continue;
+        seen.add(kidRef.toKey());
+        widgets.push(buildWidget(kidObj, kidRef, fullName, resolvePageRef(kidObj, objects), objects));
       } else {
-        const child = walkField(kidRef, objects, fullName);
+        const child = walkField(kidRef, objects, fullName, seen);
         if (child) kids.push(child);
-        widgets.push(...child?.widgets ?? []);
       }
     }
   }
@@ -248,12 +262,13 @@ export function parseAcroFormCatalog(doc: PDFDocumentData): AcroFormCatalog | nu
   if (!(acro instanceof PDFDict)) return null;
 
   const fields: AcroFormField[] = [];
-  const fieldsArr = acro.get('Fields');
+  const seen = new Set<string>();
+  const fieldsArr = resolveRef(acro.get('Fields') as PDFObject, doc.objects);
   if (fieldsArr instanceof PDFArray) {
     for (let i = 0; i < fieldsArr.length; i++) {
       const ref = fieldsArr.get(i);
       if (ref instanceof PDFRef) {
-        const field = walkField(ref, doc.objects, '');
+        const field = walkField(ref, doc.objects, '', seen);
         if (field) fields.push(field);
       }
     }
@@ -307,29 +322,16 @@ export function detectFormFieldsOnPage(
   const pageKey = page.ref.toKey();
   const allWidgets = collectAllWidgets(catalog.fields);
 
-  return allWidgets.filter(w => {
-    if (w.pageRef) return w.pageRef.toKey() === pageKey;
-    return widgetOnPageViaAnnots(w, page, doc);
-  });
+  // In the order the page lists them, which is the order Tab goes through.
+  const order = new Map(annotKeys(page, doc).map((key, i) => [key, i]));
+  return allWidgets
+    .filter(w => (w.pageRef ? w.pageRef.toKey() === pageKey : order.has(w.ref.toKey())))
+    .sort((a, b) => (order.get(a.ref.toKey()) ?? Infinity) - (order.get(b.ref.toKey()) ?? Infinity) || 0);
 }
 
-function widgetOnPageViaAnnots(
-  widget: AcroFormWidget,
-  page: PDFPageInfo,
-  doc: PDFDocumentData,
-): boolean {
-  const annots = page.dict.get('Annots');
-  if (!annots) return false;
-
-  const arr = annots instanceof PDFRef ? resolveRef(annots, doc.objects) : annots;
-  if (!(arr instanceof PDFArray)) return false;
-
-  const widgetKey = widget.ref.toKey();
-  for (let i = 0; i < arr.length; i++) {
-    const ref = arr.get(i);
-    if (ref instanceof PDFRef && ref.toKey() === widgetKey) return true;
-  }
-  return false;
+function annotKeys(page: PDFPageInfo, doc: PDFDocumentData): string[] {
+  const arr = resolveRef(page.dict.get('Annots') as PDFObject, doc.objects);
+  return arr instanceof PDFArray ? arr.items.flatMap(ref => (ref instanceof PDFRef ? [ref.toKey()] : [])) : [];
 }
 
 /** Flatten field tree to widget list with bounds. */

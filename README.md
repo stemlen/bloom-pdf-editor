@@ -89,7 +89,7 @@ The client engine handles everything from raw binary parsing to pixel-perfect Ca
 | **Writer** (`writer/`) | Incremental PDF save (append-only updates), full serialization, page operations (insert, delete, reorder, rotate, extract) | `IncrementalUpdateSession`, `RevisionChain`, `OffsetManager` |
 | **Signatures** (`signatures/`) | Complete digital signature engine — visual signatures (draw/type/upload), signature fields, DER/CMS parsing, PKCS#12 import, timestamp authority, LTV, DSS, ByteRange finalization | `VisualSignature`, `CMSSignedData`, `CertificateInfo`, `SignatureField`, `SignatureLibrary` |
 | **Security** (`security/`) | Full PDF encryption/decryption engine — RC4, AES, password auth, permissions, public-key encryption, metadata stripping, JavaScript scanning, redaction verification, integrity scanning | `EncryptionContext`, `PdfPermissions`, `SecurityPolicy`, `FullSecurityReport` |
-| **Forms** (`forms/`) | AcroForm parsing, widget detection, field value setting, appearance stream generation, checkbox/radio/choice support, calculation order | `AcroFormField`, `AcroFormWidget`, `FlattenFieldResult` |
+| **Forms** (`forms/`) | AcroForm parsing, widget detection, field value setting, appearance stream generation, checkbox/radio/choice support, calculation order. Builds forms too: finds the places to fill in on a printed page (`find-fields.ts`), creates and edits fields (`build-fields.ts`), number and date formats and totals stored as Acrobat's own scripts, which are recognised but never run (`field-format.ts`), and XFDF/CSV answers (`form-data.ts`) | `AcroFormWidget`, `NewField`, `FieldSettings`, `FieldFormat` |
 | **Editing Infrastructure** (`editing/`) | QuadTree spatial index, undo/redo transaction stack, scene graph, affine transforms, snap-to-guide alignment | `QuadTree`, `TransactionStack`, `EditorHistory`, `SceneGraph`, `SnapGuide` |
 | **Color** (`color/`) | ICC profile parsing, LUT-based color transforms, DeviceCMYK→RGB conversion | `ICCProfile`, `ICCLutInfo`, `Mft2Table` |
 | **Watermark** (`watermark/`) | Text/image/pattern watermark creation, detection, and removal | `Watermark`, `DetectedWatermark`, `RemovalResult` |
@@ -387,6 +387,7 @@ curl http://localhost:8787/health
 - [x] Complete digital signature engine (visual, cryptographic, LTV)
 - [x] PDF encryption/decryption (RC4, AES, public-key)
 - [x] AcroForm support (text, checkbox, radio, choice, calculation order)
+- [x] Form builder: automatic field detection, eight kinds of field, totals, Tab order, XFDF/CSV import and export
 - [x] Incremental save + full serialization
 - [x] Server conversion pipeline (12-stage)
 - [x] 12 export format plugins (DOCX, XLSX, PPTX, HTML, MD, EPUB, RTF, ODT, TXT, JSON, XML, SVG)

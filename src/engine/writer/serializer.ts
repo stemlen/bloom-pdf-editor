@@ -302,9 +302,9 @@ function stringToBytes(str: string): Uint8Array {
  */
 export function getNextObjNum(doc: PDFDocumentData): number {
   let max = 0;
-  const entries = Array.from(doc.objects.keys());
-  for (let i = 0; i < entries.length; i++) {
-    const objNum = parseInt(entries[i].split('_')[0], 10);
+  // Keys look like "12_0": parseInt stops at the underscore.
+  for (const key of doc.objects.keys()) {
+    const objNum = parseInt(key, 10);
     if (objNum > max) max = objNum;
   }
   return max + 1;

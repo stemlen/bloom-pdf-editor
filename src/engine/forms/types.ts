@@ -46,8 +46,16 @@ export interface AcroFormWidget {
   onState: string | null;
   /** For Ch: display options from /Opt (own or inherited). */
   options: string[];
+  /** For Ch: what is stored for each option; the same as `options` unless the file pairs them. */
+  optionValues?: string[];
   /** For Tx: multiline flag (Ff bit 13). */
   multiline: boolean;
+  /** The name read out to people using the form (/TU). */
+  tooltip?: string;
+  /** For Tx: most characters allowed, 0 for no limit. */
+  maxLength?: number;
+  /** How the value is written out: a number, an amount, a date. */
+  format?: import('./field-format').FieldFormat;
 }
 
 /** Parsed AcroForm catalog entry. */

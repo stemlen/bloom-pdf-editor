@@ -1,9 +1,9 @@
 import {
-  EyeOff, Eraser, Highlighter, Link2, MousePointer2, Pencil, ShieldCheck, Signature, Stamp, TextCursorInput, Type,
+  ClipboardList, EyeOff, Eraser, Highlighter, Link2, MousePointer2, Pencil, ShieldCheck, Signature, Stamp, TextCursorInput, Type,
   type LucideIcon,
 } from 'lucide-react';
 
-export type EditorTool = 'select' | 'text' | 'addtext' | 'highlight' | 'draw' | 'erase' | 'watermark' | 'redact' | 'sign' | 'link' | 'security';
+export type EditorTool = 'select' | 'text' | 'addtext' | 'highlight' | 'draw' | 'erase' | 'watermark' | 'redact' | 'sign' | 'link' | 'forms' | 'security';
 
 export interface ToolDef {
   id: EditorTool;
@@ -28,6 +28,7 @@ export const TOOL_GROUPS: ToolDef[][] = [
   ],
   [
     { id: 'sign', label: 'Sign', icon: Signature, shortcut: 'S', hint: 'Create a signature, then click the page where it should go.' },
+    { id: 'forms', label: 'Forms', icon: ClipboardList, shortcut: 'F', hint: 'Make a form people can fill in, or fill one in.' },
     { id: 'link', label: 'Link', icon: Link2, shortcut: 'L', hint: 'Find the links on this page or add one to selected text.' },
     { id: 'redact', label: 'Redact', icon: EyeOff, shortcut: 'R', hint: 'Click a line or drag a box over what to remove, then confirm. It is gone for good.' },
     { id: 'watermark', label: 'Watermark', icon: Stamp, shortcut: 'W', hint: 'Put text or an image across your pages.' },

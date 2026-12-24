@@ -7,21 +7,23 @@ import { updatePageContent, concatBytes, isolateGraphicsState } from '../editor/
 import {
   PDFArray,
   PDFDict,
-  PDFHexString,
   PDFName,
   PDFNumber,
   PDFObject,
   PDFRef,
   PDFStream,
-  PDFString,
   type PDFDocumentData,
 } from '../types';
 import type { AcroFormWidget } from './types';
 import { DEFAULT_FLATTEN_OPTIONS } from './types';
-import { flattenWidgets } from './flatten-field';
+import { flattenWidgets, parseWidgetRect } from './flatten-field';
 import { getNextObjNum } from '../writer/serializer';
 import { onStateName } from './detect-fields';
 import { regenerateTextAppearance } from './text-appearance';
+import { encodeTextString } from './text-string';
+import { displayValue } from './field-format';
+
+export { encodeTextString };
 
 function stringToBytes(str: string): Uint8Array {
   const bytes = new Uint8Array(str.length);
@@ -41,18 +43,6 @@ export function fieldDictForWidget(widget: AcroFormWidget, objects: Map<string, 
   return parent instanceof PDFDict ? parent : dict;
 }
 
-/**
- * Encode a PDF text string: printable ASCII stays a literal string; anything
- * else (newlines, curly quotes, accents, non-Latin scripts) becomes UTF-16BE
- * with a byte-order mark, which every conforming reader decodes.
- */
-export function encodeTextString(value: string): PDFString | PDFHexString {
-  if (/^[\x20-\x7e]*$/.test(value) && !/[()\\]/.test(value)) return new PDFString(value);
-  let hex = 'FEFF';
-  for (let i = 0; i < value.length; i++) hex += value.charCodeAt(i).toString(16).padStart(4, '0').toUpperCase();
-  return new PDFHexString(hex);
-}
-
 /** Widget dictionaries that belong to the same terminal field (radio group siblings). */
 function siblingWidgets(field: PDFDict, objects: Map<string, PDFObject>): PDFDict[] {
   const kids = resolveRef(field.get('Kids') as PDFObject, objects);
@@ -70,7 +60,7 @@ function siblingWidgets(field: PDFDict, objects: Map<string, PDFObject>): PDFDic
  * convention (Helv, ZaDb), so viewers that rebuild appearances don't warn
  * about unknown fonts.
  */
-function ensureDefaultResources(doc: PDFDocumentData): void {
+export function ensureDefaultResources(doc: PDFDocumentData): void {
   let acro = doc.catalog.get('AcroForm');
   if (acro instanceof PDFRef) acro = resolveRef(acro, doc.objects);
   if (!(acro instanceof PDFDict)) return;
@@ -122,14 +112,21 @@ export function setFormFieldValue(
     }
     dict.set('AS', new PDFName(value ? onName : 'Off'));
   } else {
-    field.set('V', encodeTextString(value));
+    const index = widget.fieldType === 'Ch' ? widget.options.indexOf(value) : -1;
+    const stored = index >= 0 ? widget.optionValues?.[index] ?? value : value;
+    if (stored === '' && widget.fieldType === 'Ch') field.delete('V');
+    else field.set('V', encodeTextString(stored));
     if (widget.fieldType === 'Ch') {
       // /I (selected option indices) wins over /V in some viewers; keep it in step.
-      const index = widget.options.indexOf(value);
       if (index >= 0) field.set('I', new PDFArray([new PDFNumber(index)]));
       else field.delete('I');
     }
-    const rasterized = regenerateTextAppearance(doc, widget, value);
+    // The same field can be shown in several places.
+    let rasterized = false;
+    for (const place of field === dict ? [dict] : siblingWidgets(field, doc.objects)) {
+      const shown = place === dict ? widget : { ...widget, dict: place, rect: parseWidgetRect(place) };
+      if (regenerateTextAppearance(doc, shown, displayValue(value, widget.format))) rasterized = true;
+    }
     if (rasterized) {
       // The new appearance draws text Helvetica can't encode. Viewers that
       // honour NeedAppearances would rebuild it from /DA and show mojibake.
@@ -205,7 +202,7 @@ function normalAppearanceRef(dict: PDFDict, objects: Map<string, PDFObject>): PD
  * Matrix that maps a form XObject's (Matrix-transformed) BBox onto the widget
  * rectangle — ISO 32000-2 §12.5.5, Algorithm "appearance streams".
  */
-function appearanceToRectMatrix(dict: PDFDict, rect: { x: number; y: number; width: number; height: number }): number[] {
+export function appearanceToRectMatrix(dict: PDFDict, rect: { x: number; y: number; width: number; height: number }): number[] {
   const nums = (key: string, n: number): number[] | null => {
     const v = dict.get(key);
     if (!(v instanceof PDFArray) || v.length < n) return null;
@@ -313,7 +310,7 @@ export async function flattenFormFieldsOnPage(
  * Drop flattened widgets from the AcroForm field tree, and any field left with
  * no widgets, so the form no longer lists them.
  */
-function removeFieldsForWidgets(doc: PDFDocumentData, removedRefs: PDFRef[]): void {
+export function removeFieldsForWidgets(doc: PDFDocumentData, removedRefs: PDFRef[]): void {
   let acro = doc.catalog.get('AcroForm');
   if (acro instanceof PDFRef) acro = resolveRef(acro, doc.objects);
   if (!(acro instanceof PDFDict)) return;

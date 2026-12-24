@@ -15,6 +15,7 @@ import { resolveRef } from '../parser/parser';
 import { getStandardFont } from '../fonts/standard14';
 import { getNextObjNum } from '../writer/serializer';
 import type { AcroFormWidget } from './types';
+import { inherited } from './inherited';
 
 /** WinAnsiEncoding bytes 0x80–0x9F (the rest of Latin-1 maps 1:1). */
 const WIN_ANSI_HIGH: Record<number, number> = {
@@ -153,16 +154,25 @@ function mkColor(obj: PDFObject | undefined, stroke: boolean): string | null {
   return null;
 }
 
-/** An inherited field attribute: the widget's own, else its parents'. */
-function inherited(dict: PDFDict, key: string, objects: Map<string, PDFObject>): PDFObject | undefined {
-  let cur: PDFDict | null = dict;
-  for (let depth = 0; cur && depth < 32; depth++) {
-    const v = cur.get(key);
-    if (v !== undefined) return v;
-    const parent = resolveRef(cur.get('Parent') as PDFObject, objects);
-    cur = parent instanceof PDFDict ? parent : null;
+/** Breaks a paragraph into lines no wider than `room`; a word longer than that is split. */
+function wrapLine(text: string, room: number, width: (line: string) => number): string[] {
+  const out: string[] = [];
+  let line = '';
+  for (const word of text.split(/(?<=\s)(?=\S)/)) {
+    if (width((line + word).trimEnd()) <= room) { line += word; continue; }
+    if (line) out.push(line.trimEnd());
+    line = word;
+    while (width(line.trimEnd()) > room) {
+      const letters = [...line];
+      let n = letters.length - 1;
+      while (n > 1 && width(letters.slice(0, n).join('')) > room) n--;
+      if (n < 1) break;
+      out.push(letters.slice(0, n).join(''));
+      line = letters.slice(n).join('');
+    }
   }
-  return undefined;
+  out.push(line.trimEnd());
+  return out;
 }
 
 const fmt = (n: number) => (Math.abs(n) < 1e-9 ? '0' : Number(n.toFixed(3)).toString());
@@ -179,7 +189,6 @@ export function regenerateTextAppearance(doc: PDFDocumentData, widget: AcroFormW
   const daString = widget.defaultAppearance
     || String((inherited(widget.dict, 'DA', objects) as { value?: string } | undefined)?.value ?? '');
   const { size: daSize, color, rgb } = parseDa(daString);
-  const lines = widget.multiline ? value.split(/\r\n|\r|\n/) : [value.replace(/\s*[\r\n]+\s*/g, ' ')];
 
   const mk = resolveRef(widget.dict.get('MK') as PDFObject, objects);
   const bg = mk instanceof PDFDict ? mkColor(mk.get('BG'), false) : null;
@@ -200,18 +209,41 @@ export function regenerateTextAppearance(doc: PDFDocumentData, widget: AcroFormW
   const combCells = (ff & (1 << 24)) && !widget.multiline && maxLenObj instanceof PDFNumber && maxLenObj.value > 0
     ? maxLenObj.value : 0;
 
+  // A list shows its options, with the chosen one marked; a dropdown only the chosen one.
+  const isList = widget.fieldType === 'Ch' && (ff & (1 << 17)) === 0;
+  const text = widget.fieldType === 'Tx' && (ff & (1 << 13)) ? '*'.repeat([...value].length) : value;
+  let lines = isList ? widget.options
+    : widget.multiline ? text.split(/\r\n|\r|\n/) : [text.replace(/\s*[\r\n]+\s*/g, ' ')];
+
   const rasterize = complexTextRasterizer;
   const needsRaster = (line: string) => !!rasterize && !isWinAnsiEncodable(line);
 
   // Font size: /DA's, or auto — the box height, shrunk until the longest line fits.
   let size = daSize;
+  const room = w - pad * 2;
   if (size <= 0) {
-    size = widget.multiline ? 10 : Math.max(4, Math.min(12, (h - 4) * 0.75));
-    if (!widget.multiline && !combCells && !needsRaster(lines[0])) {
+    size = widget.multiline || isList ? 10 : Math.max(4, Math.min(12, (h - 4) * 0.75));
+    if (!widget.multiline && !isList && !combCells && !needsRaster(lines[0])) {
       const tw = helveticaWidth(lines[0], size);
-      const room = w - pad * 2;
       if (tw > room && tw > 0) size = Math.max(4, size * (room / tw));
     }
+  }
+  if (widget.multiline) {
+    const words = new Map<string, number>();
+    const widthOf = (line: string, at: number) => {
+      if (!needsRaster(line)) return helveticaWidth(line, at);
+      // Shaping is slow, so each word is measured once.
+      return line.split(/(\s+)/).reduce((sum, word) => {
+        let em = words.get(word);
+        if (em == null) words.set(word, em = needsRaster(word) ? (rasterize!(word, 10, rgb)?.advancePt ?? 0) / 10 : helveticaWidth(word, 1));
+        return sum + em * at;
+      }, 0);
+    };
+    const paragraphs = lines;
+    const wrap = (at: number) => paragraphs.flatMap(p => wrapLine(p, room, line => widthOf(line, at)));
+    lines = wrap(size);
+    // Automatic size: smaller letters rather than lost lines.
+    while (daSize <= 0 && size > 5 && lines.length * size * 1.15 > h - pad * 2) lines = wrap(size -= 0.5);
   }
   const leading = size * 1.15;
 
@@ -240,14 +272,24 @@ export function regenerateTextAppearance(doc: PDFDocumentData, widget: AcroFormW
   }
   push(`/Tx BMC\nq\n${fmt(borderWidth)} ${fmt(borderWidth)} ${fmt(w - borderWidth * 2)} ${fmt(h - borderWidth * 2)} re W n\n`);
 
+  const chosen = isList ? widget.options.indexOf(value) : -1;
+  // Scrolled so the chosen option is in view.
+  const visible = Math.max(1, Math.floor((h - pad * 2) / leading));
+  if (chosen >= visible) lines = lines.slice(chosen - visible + 1);
+  if (chosen >= 0) {
+    const row = Math.min(chosen, visible - 1);
+    push(`0.6 0.757 0.855 rg ${fmt(borderWidth)} ${fmt(h - pad - (row + 1) * leading)} ${fmt(w - borderWidth * 2)} ${fmt(leading)} re f\n`);
+  }
+
   const xobjects = new PDFDict();
   let rasterized = false;
-  const firstBaseline = widget.multiline ? h - pad - size * 0.8 : (h - size * 0.72) / 2;
+  const firstBaseline = widget.multiline || isList ? h - pad - size * 0.8 : (h - size * 0.72) / 2;
   const alignX = (lineWidth: number) =>
     quadding === 1 ? (w - lineWidth) / 2 : quadding === 2 ? w - pad - lineWidth : pad;
 
   lines.forEach((line, i) => {
     const baseline = firstBaseline - i * leading;
+    if (!line || baseline < -leading) return;
     const raster = needsRaster(line) ? rasterize!(line, size, rgb) : null;
     if (raster) {
       rasterized = true;
