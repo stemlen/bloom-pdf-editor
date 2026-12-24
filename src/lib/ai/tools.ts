@@ -1,5 +1,4 @@
 /** Runs the assistant's tools on the open document, with the same engine calls as the editor's own buttons. */
-import type Anthropic from '@anthropic-ai/sdk';
 import type { AcroFormWidget, DocumentFlow, PDFDocumentData, TextLine } from '@/engine';
 import { insertTextBox, layoutTextBox, loadTextBoxFonts, unsupportedStandardFontChars, unsupportedTextBoxChars, type TextBoxStyle } from '@/engine/editor/text-box';
 import { getFallbackFace } from '@/engine/fonts/embedded-fallback';
@@ -34,7 +33,9 @@ export interface AiHost {
   picture: (page: number) => Promise<string>;
 }
 
-type ToolResult = string | Anthropic.Beta.BetaToolResultBlockParam['content'];
+/** `image` is a JPEG, base64. */
+type ToolResult = string | { image: string };
+export interface ToolReply { text: string; image?: string; failed?: boolean }
 
 /** A problem the assistant should hear about and work around. */
 class ToolProblem extends Error {}
@@ -49,17 +50,20 @@ export class AiTools {
 
   constructor(private host: () => AiHost) {}
 
-  async run(name: string, raw: unknown): Promise<{ content: ToolResult; is_error?: boolean }> {
-    if (!Object.hasOwn(TOOL_INPUTS, name)) return { content: `There is no tool called ${name}.`, is_error: true };
-    const parsed = TOOL_INPUTS[name as ToolName].safeParse(raw);
+  async run(name: string, raw: unknown): Promise<ToolReply> {
+    if (!Object.hasOwn(TOOL_INPUTS, name)) return { text: `There is no tool called ${name}.`, failed: true };
+    const schema = TOOL_INPUTS[name as ToolName];
+    let parsed = schema.safeParse(raw);
+    if (!parsed.success) parsed = schema.safeParse(unquoted(raw, parsed.error.issues.map(i => i.path)));
     if (!parsed.success) {
-      return { content: JSON.stringify({ INVALID_INPUT: JSON.stringify(raw).slice(0, 2000), problems: parsed.error.issues.map(i => `${i.path.join('.')}: ${i.message}`) }), is_error: true };
+      return { text: JSON.stringify({ INVALID_INPUT: JSON.stringify(raw).slice(0, 2000), problems: parsed.error.issues.map(i => `${i.path.join('.')}: ${i.message}`) }), failed: true };
     }
     try {
-      return { content: await (this[name as ToolName] as (input: unknown) => Promise<ToolResult>).call(this, parsed.data) };
+      const said = await (this[name as ToolName] as (input: unknown) => Promise<ToolResult>).call(this, parsed.data);
+      return typeof said === 'string' ? { text: said } : { text: 'The page as it looks now.', image: said.image };
     } catch (err) {
       if (!(err instanceof ToolProblem)) console.error(`[AI] ${name} failed:`, err);
-      return { content: err instanceof ToolProblem ? err.message : `That didn't work: ${err instanceof Error ? err.message : 'unknown problem'}`, is_error: true };
+      return { text: err instanceof ToolProblem ? err.message : `That didn't work: ${err instanceof Error ? err.message : 'unknown problem'}`, failed: true };
     } finally {
       if (name !== 'read_pages' && name !== 'look_at_page') this.host().changed();
     }
@@ -90,7 +94,8 @@ export class AiTools {
     const out = [`<page number="${pageNumber}" width="${Math.round(box.width)}" height="${Math.round(box.height)}">`];
     lines.forEach((l, i) => {
       const top = box.y + box.height - l.baseline - l.fontSize * 0.8;
-      out.push(`${i + 1}. (${Math.round(l.x - box.x)}, ${Math.round(top)}) ${Number(l.fontSize.toFixed(1))}pt: ${l.text}`);
+      const more = i > 0 && continues(lines[i - 1], l, lines) ? `, continues line ${i}` : '';
+      out.push(`${i + 1}. (${Math.round(l.x - box.x)}, ${Math.round(top)}) ${Number(l.fontSize.toFixed(1))}pt${more}: ${l.text}`);
     });
     if (!lines.length) out.push('No readable text. It may be a scan or a picture: use look_at_page.');
     const fields = engine.detectFormFieldsOnPage(doc(), p);
@@ -102,20 +107,24 @@ export class AiTools {
   private async read_pages({ from, to }: ToolInput<'read_pages'>) {
     if (to < from) throw new ToolProblem('"to" must not be before "from".');
     this.index(from);
-    const last = Math.min(to, from + 19, this.host().doc().pages.length);
+    const wanted = Math.min(to, this.host().doc().pages.length);
+    let last = Math.min(from + 19, wanted);
     const out: string[] = [];
+    let letters = 0;
     for (let n = from; n <= last; n++) {
       out.push(await this.describe(n));
+      letters += out[out.length - 1].length;
+      // Enough for one answer: the rest can be asked for next.
+      if (letters > 40000) last = n;
       // Let the screen breathe between long pages.
       await new Promise(r => setTimeout(r, 0));
     }
-    if (last < to) out.push(`Stopped after page ${last} of ${this.host().doc().pages.length}.`);
+    if (last < wanted) out.push(`Stopped after page ${last} of ${this.host().doc().pages.length}. Ask for the next pages if you need them.`);
     return out.join('\n');
   }
 
   private async look_at_page({ page }: ToolInput<'look_at_page'>): Promise<ToolResult> {
-    const data = await this.host().picture(this.index(page));
-    return [{ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data } }];
+    return { image: await this.host().picture(this.index(page)) };
   }
 
   // ─── Text ─────────────────────────────────────────────────────────────────
@@ -345,19 +354,28 @@ export class AiTools {
     return `Changed the look of ${plural(done, 'line')}.`;
   }
 
-  private async add_text({ pages, text, x, y, width, size, align, bold, italic, serif, color }: ToolInput<'add_text'>) {
+  private async add_text({ pages, text, place, x: givenX, y: givenY, width: givenWidth, size, align, bold, italic, serif, color }: ToolInput<'add_text'>) {
     const { engine, doc } = this.host();
     const total = doc().pages.length;
     const list = [...new Set(pages.map(n => this.index(n)))];
     const style: Partial<TextBoxStyle> = {
       fontSize: size, align: align ?? 'left', bold: !!bold, italic: !!italic, color: color ?? '#000000', fontFamily: serif ? 'Times New Roman' : 'Helvetica',
     };
-    if (style.align !== 'left' && !width) throw new ToolProblem('Give a width for centred or right-aligned text.');
+    if (!place && (givenX === undefined || givenY === undefined)) throw new ToolProblem('Say where: place, or x and y.');
+    if (!place && style.align !== 'left' && !givenWidth) throw new ToolProblem('Give a width for centred or right-aligned text, with x its left edge.');
+    if (place) style.align = place.endsWith('left') ? 'left' : place.endsWith('right') ? 'right' : 'center';
     const lost = await cannotWrite(text, style);
     if (lost) throw new ToolProblem(lost);
     const words = (p: number) => text.replaceAll('{page}', String(p + 1)).replaceAll('{pages}', String(total));
+    const spot = (p: number) => {
+      if (!place) return { x: givenX!, y: givenY!, width: givenWidth };
+      const { width: w, height: h } = this.shown(p);
+      const width = w - 72;
+      return { x: 36, y: place.startsWith('top') ? 24 : h - 24 - layoutTextBox(words(p), style, width).height, width };
+    };
     const outside = list.filter((p) => {
       const { width: w, height: h } = this.shown(p);
+      const { x, y, width } = spot(p);
       const box = layoutTextBox(words(p), style, width);
       return x < 0 || y < 0 || x + box.width > w + 1 || y + box.height > h + 1;
     });
@@ -366,13 +384,14 @@ export class AiTools {
       await this.host().touch(p);
       const page = doc().pages[p];
       const { mediaBox: m } = page;
+      const { x, y, width } = spot(p);
       const bytes = insertTextBox(
         engine.isolateGraphicsState(new Uint8Array(engine.getPageContentBytes(page, doc().objects))), page, doc().objects,
         words(p), style, m.x + x, m.y + m.height - y, width,
       );
       await engine.updatePageContent(page.contentRefs, bytes, doc().objects, true, page);
     }
-    return `Added the text to ${plural(list.length, 'page')}.`;
+    return `Added the text to ${plural(list.length, 'page')}.${/\{pages?\}/.test(text) ? ` Page ${list[0]} says: ${words(list[0])}` : ''}`;
   }
 
   /** Page size the way it is shown. */
@@ -497,7 +516,7 @@ export class AiTools {
         if (!(await host.confirmDelete(list.map(p => p + 1)))) throw new ToolProblem('The person said no. The pages are still there.');
         for (const p of list.reverse()) this.host().pages.delete(p);
       } else if (action === 'rotate') {
-        if (!degrees) throw new ToolProblem('Say how many degrees to rotate.');
+        if (degrees !== 90 && degrees !== 180 && degrees !== 270) throw new ToolProblem('degrees must be 90, 180 or 270.');
         for (const p of list) this.host().pages.rotate(p, degrees);
       } else {
         if (!to || list.length !== 1) throw new ToolProblem('Give one page and "to", the number it should have.');
@@ -510,6 +529,33 @@ export class AiTools {
     this.pagesChanged = true;
     return `Done. The document has ${plural(this.host().doc().pages.length, 'page')} now.`;
   }
+}
+
+/** Some models write numbers, lists and yes or no as text ("90"): where that was refused, take what it says. */
+function unquoted(raw: unknown, paths: PropertyKey[][]): unknown {
+  const copy = structuredClone(raw);
+  for (const path of paths) {
+    let at = copy as Record<PropertyKey, unknown>;
+    for (const key of path.slice(0, -1)) at = at?.[key] as Record<PropertyKey, unknown>;
+    const key = path[path.length - 1];
+    const value = at?.[key];
+    if (typeof value !== 'string') continue;
+    try {
+      const said = JSON.parse(value.trim());
+      if (typeof said !== 'string') at[key] = said;
+    } catch { /* it really is text */ }
+  }
+  return copy;
+}
+
+/** The line before ran to the edge, so this one goes on with its sentence. */
+function continues(before: TextLine, line: TextLine, all: TextLine[]): boolean {
+  const drop = before.baseline - line.baseline;
+  if (Math.abs(before.fontSize - line.fontSize) > 0.6 || drop <= 0 || drop > line.fontSize * 2 || Math.abs(before.x - line.x) > line.fontSize * 3) return false;
+  const edge = Math.max(...all.filter(l => Math.abs(l.x - line.x) < line.fontSize * 3 && Math.abs(l.fontSize - line.fontSize) < 0.6).map(l => l.rightEdge));
+  // The next word would not have fitted.
+  const word = line.width * (line.text.trim().split(/\s+/)[0].length / Math.max(1, line.text.trim().length));
+  return before.rightEdge - before.x > line.fontSize * 15 && before.rightEdge + word + line.fontSize * 1.5 >= edge;
 }
 
 function choicesOf(engine: Engine, places: AcroFormWidget[]): string[] | null {

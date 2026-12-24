@@ -16,8 +16,9 @@
     "enabled": true
   },
   "vars": {
-    "AI_VISITOR_DAILY_USD": "0.25",
-    "AI_SITE_DAILY_USD": "5"
+    "SARVAM_MODEL": "sarvam-105b",
+    "AI_VISITOR_DAILY_INR": "5",
+    "AI_SITE_DAILY_INR": "100"
   },
   "kv_namespaces": [
     {

@@ -6,5 +6,5 @@ export const dynamic = 'force-dynamic';
 export async function GET(request: Request): Promise<Response> {
   const a = await allowanceFor(request).catch(() => null);
   const left = a && a.siteLeft > 0 && a.visitorLimit > 0 ? a.visitorLeft / a.visitorLimit : 0;
-  return Response.json({ offered: !!a, left }, { headers: { 'cache-control': 'no-store' } });
+  return Response.json({ offered: !!a, left, images: a?.model.images ?? false, context: a?.model.context ?? 0 }, { headers: { 'cache-control': 'no-store' } });
 }

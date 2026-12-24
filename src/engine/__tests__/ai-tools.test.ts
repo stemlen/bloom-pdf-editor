@@ -4,7 +4,9 @@ import * as harfbuzz from 'harfbuzzjs';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import * as engine from '@/engine';
 import { AiTools, type AiHost } from '@/lib/ai/tools';
-import { buildRequest, costOf, TOOLS } from '@/lib/ai/request';
+import { shorten, toChat, type Turn } from '@/lib/ai/chat';
+import { chatRequest, chunkReader } from '@/lib/ai/openai';
+import { cleanUrl, listModels } from '@/lib/ai/services';
 import { listRedactionMarks } from '@/engine/editor/redaction';
 import { setShaper } from '@/engine/fonts/shaper';
 import { uprightPage } from '@/engine/writer/upright-page';
@@ -36,7 +38,7 @@ async function open(name: string, confirm = true) {
   const tools = new AiTools(() => host);
   const run = async (name: string, input: unknown) => {
     const r = await tools.run(name, input);
-    return { text: typeof r.content === 'string' ? r.content : JSON.stringify(r.content), bad: !!r.is_error };
+    return { text: r.text, bad: !!r.failed };
   };
   const lines = (p = 0) => engine.buildDocumentFlow(engine.interpretPage(engine.getPageContentBytes(doc.pages[p], doc.objects), doc.pages[p], doc.objects).textRuns).lines.filter(l => l.text.trim());
   return { doc, run, lines, touched };
@@ -159,14 +161,97 @@ describe.each(['sample.pdf', 'cff-fonts.pdf', 'framed-form.pdf', 'hindi-letter.p
 });
 
 describe('the request', () => {
-  it('always starts the same, so it can be cached', () => {
-    const a = buildRequest([]); const b = buildRequest([]);
-    expect(JSON.stringify(a)).toBe(JSON.stringify(b));
-    for (const t of TOOLS) expect(t.input_schema.type).toBe('object');
+  it('always starts the same, so it can be cached, and offers no pictures to a model without eyes', () => {
+    expect(JSON.stringify(chatRequest('m', [], true))).toBe(JSON.stringify(chatRequest('m', [], true)));
+    const names = (images: boolean) => chatRequest('m', [], images).tools.map(t => t.function.name);
+    expect(names(true)).toContain('look_at_page');
+    expect(names(false)).not.toContain('look_at_page');
+    expect(JSON.stringify(chatRequest('m', [], false))).not.toContain('look_at_page');
   });
-  it('knows what a reply costs', () => {
-    expect(costOf({ input_tokens: 1e6, output_tokens: 1e6 })).toBe(24);
-    expect(costOf({ cache_read_input_tokens: 1e6, cache_creation_input_tokens: 1e6 })).toBeCloseTo(5.2);
+
+  it('refuses a setting in the wrong place instead of ignoring it', async () => {
+    const { run, doc } = await open('sample.pdf');
+    const r = await run('mark_text', { style: 'redact', items: [{ text: 'Bloom' }, { text: 'Garden', style: 'highlight' }] });
+    expect(r.bad).toBe(true);
+    expect(listRedactionMarks(doc)).toHaveLength(0);
+  });
+
+  it('takes numbers and lists written as text', async () => {
+    const { run, doc } = await open('sample.pdf');
+    expect((await run('change_pages', { action: 'rotate', pages: '[3]', degrees: '90' })).text).toContain('Done');
+    expect(doc.pages[2].rotate).toBe(90);
+    expect((await run('change_pages', { action: 'rotate', pages: [3], degrees: 45 })).bad).toBe(true);
+    // Text stays text.
+    expect((await run('add_text', { pages: ['1'], text: '2026', x: '40', y: 10, size: 9 })).bad).toBe(false);
+  });
+
+  it('puts page numbers in the margin by name', async () => {
+    const { run, lines, doc } = await open('sample.pdf');
+    expect((await run('add_text', { pages: [1, 2, 3], text: 'Page {page} of {pages}', place: 'bottom-center', size: 10 })).bad).toBe(false);
+    const l = lines(1).find(x => x.text === 'Page 2 of 3')!;
+    const { width } = doc.pages[1].mediaBox;
+    expect(Math.abs((l.x + l.rightEdge) / 2 - width / 2)).toBeLessThan(1);
+    expect(l.baseline).toBeLessThan(40);
+    expect((await run('add_text', { pages: [1], text: 'x', size: 10 })).bad).toBe(true);
+  });
+
+  it('says which lines belong to one sentence', async () => {
+    const { run } = await open('sample.pdf');
+    const { text } = await run('read_pages', { from: 1, to: 1 });
+    expect(text).toMatch(/3\. .*continues line 2: leave the device/);
+    expect(text).toMatch(/4\. .*continues line 3: /);
+    expect(text).not.toMatch(/5\. .*continues/);
+  });
+});
+
+describe('the conversation', () => {
+  const turns: Turn[] = [
+    { from: 'person', text: 'Hi' },
+    { from: 'ai', text: '', calls: [{ id: 'a', name: 'read_pages', input: { from: 1, to: 1 } }], own: { by: 'x', content: { role: 'assistant', content: null, reasoning_content: 'hm', tool_calls: [] } } },
+    { from: 'tools', results: [{ id: 'a', text: 'words '.repeat(2000) }] },
+    { from: 'ai', text: '', calls: [{ id: 'b', name: 'look_at_page', input: { page: 1 } }] },
+    { from: 'tools', results: [{ id: 'b', text: 'The page', image: 'AAAA' }] },
+  ];
+  it('gives a model its own notes back, and no one else\'s', () => {
+    expect(JSON.stringify(toChat(turns, 'x', true))).toContain('reasoning_content');
+    const other = toChat(turns, 'y', false);
+    expect(JSON.stringify(other)).not.toMatch(/reasoning_content|image_url/);
+    expect(other.map(m => m.role)).toEqual(['user', 'assistant', 'tool', 'assistant', 'tool']);
+    expect(toChat(turns, 'y', true).at(-1)).toMatchObject({ role: 'user', content: [{ type: 'text' }, { type: 'image_url' }] });
+  });
+  it('drops old page text, never the newest, when it gets too long', () => {
+    expect(shorten(turns, 128_000)).toBe(turns);
+    const short = shorten(turns, 5000);
+    expect(JSON.stringify(short[2])).toContain('Left out');
+    expect(short[4]).toEqual(turns[4]);
+    expect(turns[2]).toMatchObject({ results: [{ text: 'words '.repeat(2000) }] });
+  });
+  it('reads a stream that is cut anywhere', () => {
+    const all = 'data: {"choices":[{"delta":{"content":"नमस्ते"}}]}\r\n\r\n: ping\n\ndata: [DONE]\n\n';
+    for (let i = 0; i < all.length; i++) {
+      const read = chunkReader();
+      expect([...read(all.slice(0, i)), ...read(all.slice(i))]).toHaveLength(1);
+    }
+  });
+});
+
+describe('services', () => {
+  it('only takes safe addresses', () => {
+    expect(cleanUrl('https://api.example.com/v1/chat/completions')).toBe('https://api.example.com/v1');
+    expect(cleanUrl('http://localhost:11434/v1/')).toBe('http://localhost:11434/v1');
+    expect(cleanUrl('http://api.example.com/v1')).toBeNull();
+    expect(cleanUrl('javascript:alert(1)')).toBeNull();
+  });
+  it('lists the models that can work the tools', async () => {
+    const before = globalThis.fetch;
+    vi.stubGlobal('fetch', async () => Response.json({ data: [
+      { id: 'glm', type: 'chat', supports_tools: true, supports_image_input: true, context_length: 1e6, display_name: 'GLM' },
+      { id: 'sarvam-105b', type: 'chat', supports_tools: true, context_length: 128000, display_name: 'Sarvam 105B' },
+      { id: 'embed', type: 'embedding' }, { id: 'big', type: 'chat', supports_tools: true, context_length: 1e6, access: 'provisioned' },
+    ] }));
+    const found = await listModels('sarvam', 'k');
+    vi.stubGlobal('fetch', before);
+    expect(found.map(m => [m.id, m.images])).toEqual([['sarvam-105b', false], ['glm', true]]);
   });
 });
 vi.setConfig({ testTimeout: 30000 });

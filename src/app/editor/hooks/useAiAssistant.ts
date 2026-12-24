@@ -1,11 +1,12 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
-import type { AiErrorKind, Message } from '@/lib/ai/chat';
+import type { AiErrorKind, Turn } from '@/lib/ai/chat';
+import type { OwnAi } from '@/lib/ai/services';
 import type { AiHost, AiTools } from '@/lib/ai/tools';
 
 const AGREED = 'bloom-ai-agreed';
-const KEY = 'bloom-ai-key';
+const OWN = 'bloom-ai-own';
 
 export type AiEntry =
   | { id: number; from: 'person'; text: string }
@@ -31,17 +32,25 @@ const write = (key: string, value: string | null) => {
 };
 
 const PROBLEMS: Record<AiErrorKind, string> = {
-  'visitor-limit': 'You have used today\'s free AI allowance. It starts again tomorrow, or you can go on now with your own Claude key.',
-  'site-limit': 'The free AI allowance for everyone is used up for today. Try tomorrow, or go on now with your own Claude key.',
-  unavailable: 'Free AI use isn\'t available on this site right now. You can use your own Claude key.',
-  'bad-key': 'Claude didn\'t accept that key. Check it and try again.',
-  'no-credit': 'The Claude account of that key has no credit left. Add some at console.anthropic.com.',
-  busy: 'Claude is very busy at the moment. Wait a little and try again.',
-  'too-long': 'This conversation has become too long. Start a new one, and ask about fewer pages at a time.',
-  refused: 'Claude can\'t help with that request.',
-  offline: 'Couldn\'t reach Claude. Check your internet connection and try again.',
+  'visitor-limit': 'You have used today\'s free AI allowance. It starts again tomorrow, or you can go on now with your own key.',
+  'site-limit': 'The free AI allowance for everyone is used up for today. Try tomorrow, or go on now with your own key.',
+  unavailable: 'Free AI use isn\'t available on this site right now. You can use your own key.',
+  'bad-key': 'The AI service didn\'t accept that key. Check it and try again.',
+  'no-credit': 'The account of that key has no credit left. Add some with the AI service, or use another key.',
+  'no-model': 'The AI service doesn\'t offer that model to this key. Choose another one.',
+  busy: 'The AI is very busy at the moment. Wait a little and try again.',
+  'too-long': 'That was too much for the AI at once. Start a new conversation, and ask about fewer pages at a time.',
+  refused: 'The AI can\'t help with that request.',
+  offline: 'Couldn\'t reach the AI. Check your internet connection and try again.',
   other: 'Something went wrong. Try again.',
 };
+
+function readOwn(): OwnAi | null {
+  try {
+    const own = JSON.parse(read(OWN) ?? 'null') as OwnAi | null;
+    return own?.service && own.model?.id ? own : null;
+  } catch { return null; }
+}
 
 function stepText(name: string, input: unknown): string {
   const i = (input ?? {}) as { page?: number; from?: number; to?: number; style?: string; action?: string };
@@ -62,24 +71,23 @@ function stepText(name: string, input: unknown): string {
 }
 
 export function useAiAssistant({ hostRef, currentPage, prepare, finish }: Options) {
-  const [agreed, setAgreed] = useState(false);
-  const [key, setKeyState] = useState<string | null>(null);
+  /** Agreed to the site's AI. Choosing one's own AI is a choice of its own. */
+  const [agreedToSite, setAgreed] = useState(false);
+  const [own, setOwnState] = useState<OwnAi | null>(null);
   /** The site's own allowance: null until known. */
-  const [free, setFree] = useState<{ offered: boolean; left: number } | null>(null);
+  const [free, setFree] = useState<{ offered: boolean; left: number; images: boolean; context: number } | null>(null);
   const [entries, setEntries] = useState<AiEntry[]>([]);
   const [busy, setBusy] = useState(false);
   const stopRef = useRef<AbortController | null>(null);
-  const messagesRef = useRef<Message[]>([]);
+  const turnsRef = useRef<Turn[]>([]);
   const toolsRef = useRef<AiTools | null>(null);
-  /** The key the conversation was last carried on with. */
-  const usedKeyRef = useRef<string | null>(null);
   const nextId = useRef(1);
 
   useEffect(() => {
     // Only the browser knows these, so they come after the first render.
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setAgreed(read(AGREED) === 'yes');
-    setKeyState(read(KEY));
+    setOwnState(readOwn());
     return () => stopRef.current?.abort();
   }, []);
 
@@ -87,14 +95,14 @@ export function useAiAssistant({ hostRef, currentPage, prepare, finish }: Option
     try {
       const res = await fetch('/api/ai/status', { cache: 'no-store' });
       const said = res.ok && res.headers.get('content-type')?.includes('json') ? await res.json() : null;
-      setFree({ offered: said?.offered === true, left: Number(said?.left) || 0 });
+      setFree({ offered: said?.offered === true, left: Number(said?.left) || 0, images: said?.images === true, context: Number(said?.context) || 32_000 });
     } catch {
-      setFree({ offered: false, left: 0 });
+      setFree({ offered: false, left: 0, images: false, context: 0 });
     }
   }, []);
 
   const agree = useCallback(() => { write(AGREED, 'yes'); setAgreed(true); }, []);
-  const setKey = useCallback((next: string | null) => { write(KEY, next); setKeyState(next); }, []);
+  const setOwn = useCallback((next: OwnAi | null) => { write(OWN, next && JSON.stringify(next)); setOwnState(next); }, []);
 
   const push = useCallback((entry: Omit<Extract<AiEntry, { from: 'person' | 'ai' | 'step' }>, 'id'> | Omit<Extract<AiEntry, { from: 'problem' }>, 'id'> | Omit<Extract<AiEntry, { from: 'changes' }>, 'id'>) => {
     const id = nextId.current++;
@@ -113,22 +121,20 @@ export function useAiAssistant({ hostRef, currentPage, prepare, finish }: Option
     let redactions = false;
     let onPages = false;
     try {
-      const [{ ask, AiError, withoutNotes }, { AiTools }] = await Promise.all([import('@/lib/ai/chat'), import('@/lib/ai/tools')]);
+      const [{ ask, AiError }, { AiTools }] = await Promise.all([import('@/lib/ai/chat'), import('@/lib/ai/tools')]);
       try {
         await prepare(runId);
         const tools = toolsRef.current ??= new AiTools(() => hostRef.current!);
         tools.pagesChanged = false;
-        if (usedKeyRef.current !== key) messagesRef.current = withoutNotes(messagesRef.current);
-        usedKeyRef.current = key;
-        const messages = messagesRef.current;
+        const turns = turnsRef.current;
         const total = hostRef.current.doc().pages.length;
         const state = `The document has ${total} page${total === 1 ? '' : 's'}. The person is looking at page ${currentPage + 1}.`;
         // The page in view comes along with the first question, which is mostly about it.
-        const view = messages.length ? '' : `\nIt says now:\n${await tools.describe(currentPage + 1)}`;
-        messages.push({ role: 'user', content: [{ type: 'text', text: `<editor_state>${state}${view}</editor_state>` }, { type: 'text', text: words }] });
+        const view = turns.length ? '' : `\nIt says now:\n${await tools.describe(currentPage + 1)}`;
+        turns.push({ from: 'person', text: `<editor_state>${state}${view}</editor_state>\n${words}` });
         let writing: number | null = null;
-        await ask(messages, {
-          key, tools, signal: stop.signal,
+        await ask(turns, {
+          own, site: { images: free?.images ?? false, context: free?.context || 32_000 }, tools, signal: stop.signal,
           onText: (more) => {
             if (writing === null) writing = push({ from: 'ai', text: '' });
             const id = writing;
@@ -155,19 +161,19 @@ export function useAiAssistant({ hostRef, currentPage, prepare, finish }: Option
       if (finish() || onPages) push({ from: 'changes', runId, canUndo: !onPages, redactions });
       stopRef.current = null;
       setBusy(false);
-      if (!key) void refreshFree();
+      if (!own) void refreshFree();
     }
-  }, [hostRef, key, currentPage, prepare, finish, push, refreshFree]);
+  }, [hostRef, own, free, currentPage, prepare, finish, push, refreshFree]);
 
   const stop = useCallback(() => stopRef.current?.abort(), []);
   const startOver = useCallback(() => {
     stopRef.current?.abort();
-    messagesRef.current = [];
+    turnsRef.current = [];
     toolsRef.current = null;
     setEntries([]);
   }, []);
 
-  return { agreed, agree, key, setKey, free, refreshFree, entries, busy, send, stop, startOver };
+  return { agreed: agreedToSite || own !== null, agreedToSite, agree, own, setOwn, free, refreshFree, entries, busy, send, stop, startOver };
 }
 
 export type AiAssistant = ReturnType<typeof useAiAssistant>;
