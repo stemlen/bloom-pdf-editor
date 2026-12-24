@@ -65,7 +65,22 @@ The project has two major subsystems:
 └─────────────────────────────────────────────────────────────────┘
 ```
 
-The editor is a **fully static site** and the document engine runs **in a Web Worker inside the browser tab** — the PDF never leaves the device, and conversion needs no server, no API key and no second terminal. The same engine package can also run as an optional standalone HTTP server (`npm run server:dev` on `:8787`) for Docker/ops deployments.
+The editor and the document engine run **inside the browser tab**, conversion in a Web Worker — editing and converting never send the PDF anywhere, and need no server, no API key and no second terminal. The one exception is the optional AI assistant, which sends what it reads to Claude, and only after the person agrees (see below). The same engine package can also run as an optional standalone HTTP server (`npm run server:dev` on `:8787`) for Docker/ops deployments.
+
+### AI assistant
+
+**Ask AI** answers questions about the open PDF and edits it: rewriting and translating text, find and replace, styles, new text and page numbers, highlights, redaction marks, forms, watermarks and pages. Claude decides what to do; the browser does it, with the same engine calls as the editor's own tools (`src/lib/ai/tools.ts`), and one Undo takes a request back (except changes to whole pages).
+
+It can run in two ways:
+
+- **On the site's key**, within a small daily allowance. `src/app/api/ai` passes conversations on to Claude and counts what the replies really cost. It needs the `ANTHROPIC_API_KEY` secret and the `AI_USAGE` KV namespace, and is off if either is missing.
+- **On the visitor's own key**, kept in their browser and sent only to Anthropic. This also works on a static export (`npm run build:static`), which has no server.
+
+To turn on the site's allowance on Cloudflare:
+
+1. `npx wrangler secret put ANTHROPIC_API_KEY`, or add it as a **Secret** under the Worker's *Settings → Variables and Secrets*.
+2. Set a monthly spend limit for that key's workspace in the Claude Console. The daily limits below are counted in KV, which can lag by up to a minute, so this is the hard cap.
+3. Change `AI_VISITOR_DAILY_USD` (default 0.25) and `AI_SITE_DAILY_USD` (default 5, for everyone together) in `wrangler.json` if you like. Days are in UTC; `0` turns the allowance off.
 
 ---
 

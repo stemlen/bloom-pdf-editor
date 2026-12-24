@@ -10,7 +10,7 @@ export const metadata: Metadata = {
   metadataBase: new URL("https://editor.bloompdf.app"),
   title: "BloomPDF Editor — Edit PDFs right in your browser",
   description:
-    "Edit text, images, forms and signatures in any PDF — free, open source and 100% private. Your file never leaves your device.",
+    "Edit text, images, forms and signatures in any PDF — free and open source. Your file stays on your device unless you ask the AI about it.",
   icons: {
     icon: [
       { url: "/favicon.ico", sizes: "any" },
