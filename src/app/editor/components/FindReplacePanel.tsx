@@ -1,7 +1,7 @@
 'use client';
 
 import React from 'react';
-import { Search, Replace, ChevronUp, ChevronDown, CaseSensitive, X, Loader2 } from 'lucide-react';
+import { Replace, ChevronUp, ChevronDown, CaseSensitive, X, Loader2 } from 'lucide-react';
 
 export interface FindReplacePanelProps {
   findText: string;
@@ -18,6 +18,8 @@ export interface FindReplacePanelProps {
   onToggleCaseSensitive: () => void;
   onClose?: () => void;
   busy?: boolean;
+  /** Read the text of a scanned page so it can be searched. */
+  onRecognizeText?: () => void;
 }
 
 export function FindReplacePanel({
@@ -35,6 +37,7 @@ export function FindReplacePanel({
   onToggleCaseSensitive,
   onClose,
   busy = false,
+  onRecognizeText,
 }: FindReplacePanelProps) {
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter') {
@@ -50,12 +53,11 @@ export function FindReplacePanel({
   const noMatches = findText.trim() !== '' && matchCount === 0;
 
   return (
-    <div className="p-3 space-y-2.5 bg-popover backdrop-blur-md rounded-xl border border-border shadow-2xl w-full md:w-72 font-sans">
+    <div className="p-3 space-y-2.5 bg-popover backdrop-blur-md rounded-xl border border-border shadow-[0_16px_40px_-12px_rgba(0,0,0,0.3)] w-full md:w-[320px]">
       {/* Header */}
       <div className="flex items-center justify-between">
-        <div className="flex items-center gap-1.5 text-[11px] font-bold tracking-wider text-foreground/90 uppercase">
-          <Search size={13} className="text-primary" />
-          Find & Replace
+        <div className="flex items-center gap-1.5 text-[14px] font-semibold">
+          Find & replace
         </div>
         {onClose && (
           <button
@@ -63,7 +65,7 @@ export function FindReplacePanel({
             className="text-muted-foreground hover:text-foreground p-1 rounded-md hover:bg-muted transition-colors"
             title="Close Search"
           >
-            <X size={14} />
+            <X size={16} />
           </button>
         )}
       </div>
@@ -77,13 +79,13 @@ export function FindReplacePanel({
             onKeyDown={handleKeyDown}
             placeholder="Search text in PDF…"
             autoFocus
-            className={`w-full bg-muted border border-border focus:border-primary focus:ring-1 focus:ring-primary rounded-lg pl-2.5 ${noMatches ? 'pr-36' : 'pr-24'} py-1.5 text-xs text-foreground placeholder:text-muted-foreground outline-none transition-all`}
+            className={`w-full bg-muted border border-border focus:border-primary focus:ring-1 focus:ring-primary rounded-lg pl-2.5 ${noMatches ? 'pr-36' : 'pr-24'} h-9 text-[13.5px] text-foreground placeholder:text-muted-foreground outline-none transition-all`}
           />
 
           <div className="absolute right-1 flex items-center gap-0.5">
             {/* Match Counter Badge */}
             {findText.trim() !== '' && (
-              <span data-testid="match-count" className="text-[10px] font-mono whitespace-nowrap px-1.5 py-0.5 rounded bg-muted text-foreground/90 mr-1">
+              <span data-testid="match-count" className="text-[12.5px] font-mono whitespace-nowrap px-1.5 py-0.5 rounded bg-muted text-foreground/90 mr-1">
                 {matchCount > 0 ? `${currentMatchIndex + 1}/${matchCount}` : 'No matches'}
               </span>
             )}
@@ -98,7 +100,7 @@ export function FindReplacePanel({
                   : 'text-muted-foreground hover:text-foreground hover:bg-border'
               }`}
             >
-              <CaseSensitive size={14} />
+              <CaseSensitive size={16} />
             </button>
 
             {/* Prev / Next Buttons */}
@@ -108,7 +110,7 @@ export function FindReplacePanel({
               title="Previous Match (Shift+Enter)"
               className="p-1 text-muted-foreground hover:text-foreground hover:bg-border rounded disabled:opacity-30 transition-colors"
             >
-              <ChevronUp size={14} />
+              <ChevronUp size={16} />
             </button>
             <button
               onClick={onNextMatch}
@@ -116,7 +118,7 @@ export function FindReplacePanel({
               title="Next Match (Enter)"
               className="p-1 text-muted-foreground hover:text-foreground hover:bg-border rounded disabled:opacity-30 transition-colors"
             >
-              <ChevronDown size={14} />
+              <ChevronDown size={16} />
             </button>
           </div>
         </div>
@@ -128,7 +130,7 @@ export function FindReplacePanel({
           value={replaceText}
           onChange={(e) => onReplaceTextChange(e.target.value)}
           placeholder="Replace with…"
-          className="w-full bg-muted border border-border focus:border-primary focus:ring-1 focus:ring-primary rounded-lg px-2.5 py-1.5 text-xs text-foreground placeholder:text-muted-foreground outline-none transition-all"
+          className="w-full bg-muted border border-border focus:border-primary focus:ring-1 focus:ring-primary rounded-lg px-2.5 h-9 text-[13.5px] text-foreground placeholder:text-muted-foreground outline-none transition-all"
         />
       </div>
 
@@ -137,7 +139,7 @@ export function FindReplacePanel({
         <button
           onClick={onReplaceCurrent}
           disabled={busy || matchCount === 0 || !findText.trim()}
-          className="flex items-center justify-center gap-1.5 py-1.5 px-2 bg-muted hover:bg-border text-foreground border border-border hover:border-border-strong rounded-lg text-xs font-semibold disabled:opacity-40 transition-all"
+          className="flex items-center justify-center gap-1.5 py-1.5 px-2 bg-muted hover:bg-border text-foreground border border-border hover:border-border-strong rounded-lg text-[13px] font-semibold disabled:opacity-40 transition-all"
         >
           {busy ? <Loader2 size={12} className="animate-spin" /> : <Replace size={12} />}
           Replace
@@ -145,12 +147,17 @@ export function FindReplacePanel({
         <button
           onClick={onReplaceAll}
           disabled={busy || matchCount === 0 || !findText.trim()}
-          className="flex items-center justify-center gap-1.5 py-1.5 px-2 bg-primary/20 hover:bg-primary/30 text-primary border border-primary/40 rounded-lg text-xs font-semibold disabled:opacity-40 transition-all"
+          className="flex items-center justify-center gap-1.5 py-1.5 px-2 bg-primary hover:brightness-105 text-primary-foreground border border-primary rounded-lg text-[13px] font-semibold disabled:opacity-40 transition-all"
         >
           {busy ? <Loader2 size={12} className="animate-spin" /> : <Replace size={12} />}
           Replace All
         </button>
       </div>
+      {onRecognizeText && (
+        <button type="button" onClick={onRecognizeText} data-testid="search-ocr-button" className="w-full text-left text-[12.5px] leading-snug text-muted-foreground hover:text-foreground transition-colors">
+          Scanned page? <span className="font-medium text-primary">Recognize text</span> to search it.
+        </button>
+      )}
     </div>
   );
 }

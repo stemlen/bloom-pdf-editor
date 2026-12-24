@@ -47,7 +47,7 @@ export function fontNameStyleFlags(fontName: string): { bold: boolean; italic: b
 /** Resolve style flags using FontData when the resource key alone is opaque (F1, etc.). */
 export function resolveRunStyleFlags(
   fontName: string,
-  fontData?: { baseFont?: string; standardMetrics?: { isBold: boolean; isItalic: boolean } | null } | null,
+  fontData?: { baseFont?: string; fontWeight?: number | null; flags?: number; standardMetrics?: { isBold: boolean; isItalic: boolean } | null } | null,
 ): { bold: boolean; italic: boolean } {
   if (fontData?.standardMetrics) {
     return {
@@ -56,7 +56,12 @@ export function resolveRunStyleFlags(
     };
   }
   if (fontData?.baseFont) return fontNameStyleFlags(fontData.baseFont);
-  return fontNameStyleFlags(fontName);
+  const named = fontNameStyleFlags(fontName);
+  // Nameless fonts (Chrome's Type 3) only state their weight in the descriptor.
+  return {
+    bold: named.bold || (fontData?.fontWeight ?? 0) >= 600,
+    italic: named.italic || ((fontData?.flags ?? 0) & 64) !== 0,
+  };
 }
 
 /** Median glyph baseline (PDF y coordinate). */

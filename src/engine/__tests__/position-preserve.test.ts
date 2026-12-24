@@ -111,9 +111,9 @@ describe('position-preserving line edit', () => {
     expect(after.textRuns.some(r => r.text.includes('Second'))).toBe(true);
   });
 
-  it('shifts same-baseline peers when a split title cell grows', () => {
-    // Title | tags | date already column-split (large gutters). Growing the
-    // title-only cell must still push tags and date — segment shifts are empty.
+  it('keeps same-baseline peers in place and never runs into them', () => {
+    // Title | tags | date in separate columns. The longer title has to fit its
+    // own column; the others are separate content and must not move.
     const content =
       'BT\n/F1 12 Tf\n1 0 0 1 40 700 Tm\n(Assignme Title) Tj\nET\n' +
       'BT\n/F1 12 Tf\n1 0 0 1 250 700 Tm\n( | HTML, CSS) Tj\nET\n' +
@@ -166,16 +166,13 @@ describe('position-preserving line edit', () => {
       flow,
     );
     const after = interpretPage(result.newContentBytes, page, objects);
-    const tagsAfter = after.textRuns.find(r => r.text.includes('HTML'));
-    const dateAfter = after.textRuns.find(r => r.text.includes('Aug'));
-    expect(tagsAfter).toBeTruthy();
-    expect(dateAfter).toBeTruthy();
-    expect(tagsAfter!.x).toBeGreaterThan(tagsBefore!.x + 20);
-    expect(dateAfter!.x).toBeGreaterThan(dateBefore!.x + 20);
-    // No pile-up: title must end before tags start
-    const titleAfter = after.textRuns.find(r => r.text.includes('Assignme'));
-    expect(titleAfter).toBeTruthy();
-    expect(titleAfter!.x + titleAfter!.width).toBeLessThan(tagsAfter!.x + 1);
+    const xOf = (runs: typeof after.textRuns, ch: string) => runs.flatMap(r => r.glyphs).filter(g => g.unicode === ch).at(-1)!.tRm.e;
+    for (const ch of ['|', 'C', '2']) expect(xOf(after.textRuns, ch)).toBeCloseTo(xOf(before.textRuns, ch), 3);
+    const text = after.textRuns.map(r => r.text).join('');
+    expect(text).toContain('Assignme Title EXTRA WORDS HERE');
+    // The last title letter ends before the tags begin.
+    const lastE = after.textRuns.flatMap(r => r.glyphs).filter(g => g.unicode === 'E').at(-1)!;
+    expect(lastE.tRm.e + lastE.textSpaceWidth * 12).toBeLessThan(tagsBefore!.x);
   });
 
   it('shifts cm outside q (cm q BT … ET Q)', () => {

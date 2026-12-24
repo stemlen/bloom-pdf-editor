@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { annotCount, downloadPdf, editLine, openInEditor, pdfPoint, pdfText, pickTool, trackErrors } from "./helpers";
+import { annotCount, downloadPdf, editLine, openInEditor, openWithPdfJs, pdfPoint, pdfText, pickTool, trackErrors } from "./helpers";
 
 // Text positions in tests/fixtures/sample.pdf (PDF points, baseline):
 // title y=770 (26pt) · paragraph y=730/713/696 · contact line y=666 · page 2 table rows y=720…648.
@@ -28,7 +28,7 @@ test("style the line being edited: size and bold", async ({ page }) => {
   await expect(page.getByLabel("Edit line")).toBeFocused();
   await page.keyboard.press("ControlOrMeta+a");
   await page.getByTitle("Bold").click();
-  await page.getByRole("button", { name: "36", exact: true }).click();
+  await page.getByLabel("Size", { exact: true }).fill("36");
   await page.getByLabel("Edit line").focus();
   await page.keyboard.press("Enter");
   await expect(page.getByLabel("Edit line")).toHaveCount(0);
@@ -69,7 +69,7 @@ test("undo and redo step one edit at a time", async ({ page }) => {
 
 test("add a text box", async ({ page }) => {
   await openInEditor(page);
-  await page.getByRole("button", { name: "Add Text Box" }).click();
+  await pickTool(page, "addtext");
   const at = await pdfPoint(page, 300, 120);
   await page.mouse.click(at.x, at.y);
   const box = page.locator("textarea").filter({ hasText: "New Text" }).first();
@@ -79,25 +79,39 @@ test("add a text box", async ({ page }) => {
   expect(await pdfText(bytes)).toContain("Approved by the garden club");
 });
 
-test("typing Hindi the PDF's fonts can't carry warns instead of silently writing '?'", async ({ page }) => {
+test("Hindi can be typed into an English line and into a new text box", async ({ page }) => {
+  const errors = trackErrors(page);
   await openInEditor(page);
-  const toast = page.getByTestId("error-toast");
-
-  // Existing line (Helvetica): the edit falls back to Helvetica, which has no Devanagari.
   await editLine(page, await pdfPoint(page, CONTACT.x, CONTACT.y), "Contact: नमस्ते");
-  await expect(toast).toContainText('appear as "?"');
-  await page.getByRole("button", { name: "Dismiss" }).click();
 
-  // New text box (Standard 14 / WinAnsi).
-  await page.getByRole("button", { name: "Add Text Box" }).click();
+  await pickTool(page, "addtext");
   const at = await pdfPoint(page, 300, 120);
   await page.mouse.click(at.x, at.y);
   const box = page.getByTestId("text-box-input");
   await expect(box).toBeFocused();
-  await box.fill("Approved");
-  await expect(toast).toHaveCount(0);
-  await box.fill("Approved — क्षत्रिय");
-  await expect(toast).toContainText('appear as "?"');
+  await box.fill("मंज़ूर — क्षत्रिय ₹500");
+  await expect(page.getByTestId("error-toast")).toHaveCount(0);
+
+  const { bytes } = await downloadPdf(page);
+  // pdf.js reads glyph by glyph and guesses the spaces; Bloom also reads the spelling stored with each word.
+  const glyphs = (await openWithPdfJs(bytes)).text.replace(/\s+/g, "");
+  expect(glyphs).toContain("Contact:नमस्ते");
+  expect(glyphs).toContain("मंज़ूर—".normalize("NFC"));
+  const text = await pdfText(bytes);
+  expect(text).toContain("नमस्ते");
+  expect(text).toContain("क्षत्रिय");
+  expect(text).toContain("₹");
+  expect(text).not.toContain("?");
+  expect(errors).toEqual([]);
+});
+
+test("letters no font has are reported instead of silently written as '?'", async ({ page }) => {
+  await openInEditor(page);
+  await pickTool(page, "addtext");
+  const at = await pdfPoint(page, 300, 120);
+  await page.mouse.click(at.x, at.y);
+  await page.getByTestId("text-box-input").fill("Approved 漢字");
+  await expect(page.getByTestId("error-toast")).toContainText('appear as "?"');
 });
 
 test("duplicate a line below", async ({ page }) => {

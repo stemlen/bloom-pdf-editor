@@ -28,6 +28,7 @@ import {
 } from './metrics';
 import { detectTablesOnPage, findCellForLine } from './table-detect';
 import { buildClusterInventory, hasComplexScriptText, measureTextFromClusters } from '../editor/indic-cluster-encoder';
+import { rebuildLineEdit } from '../editor/line-rebuild';
 import type { DocumentFlow, TextLine } from './types';
 
 /** Normalize bullets/dashes so "• " still matches rewritten "- ". */
@@ -306,6 +307,8 @@ function collectPeerShiftsAfter(
 }
 
 export interface LineTextEditOptions {
+  /** Paper colour (0–1 RGB) painted under an edited line of a scan's hidden text. */
+  coverColor?: [number, number, number];
   /** Original line text at edit-session start (for caret-aware redistribute). */
   oldText?: string;
   /** Caret index after the edit (matches overlay preview). */
@@ -398,6 +401,17 @@ export function applyLineTextEdit(
   flow?: DocumentFlow,
   options?: LineTextEditOptions,
 ): EditResult {
+  const rebuilt = rebuildLineEdit(contentBytes, page, objects, line, newText, options);
+  if (rebuilt) {
+    return {
+      newContentBytes: rebuilt.bytes,
+      needsFontAugmentation: false,
+      missingCharCodes: rebuilt.missing,
+      rebuilt: true,
+    };
+  }
+
+  // Shaped scripts and unusual text: edit each run in place.
   const plan = buildLayoutPlan(flow, line, newText);
   const edits: TextEdit[] = [];
   const oldText = options?.oldText ?? line.text;

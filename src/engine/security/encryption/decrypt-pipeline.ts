@@ -2,6 +2,7 @@
  * Decrypt all encrypted strings and streams in a PDF document.
  */
 
+import { liftInlineImages } from '../../parser/inline-images';
 import {
   PDFArray,
   PDFDict,
@@ -57,6 +58,8 @@ export async function decryptDocumentObjects(
       }
     }
   }
+
+  await liftInlineImages(doc);
 
   // Trailer strings (rarely encrypted for ID)
   // Re-decode page content is handled by stream decrypt + filters

@@ -69,6 +69,8 @@ export interface EditResult {
   needsFontAugmentation: boolean;
   /** Character codes that are missing from the font */
   missingCharCodes: number[];
+  /** The whole line was laid out again, so no spacing fix-ups are needed. */
+  rebuilt?: boolean;
 }
 
 export interface RunPositionShift {
@@ -161,18 +163,6 @@ export function applyTextEdits(
     }
 
     const rawIndices = edit.targetRun.sourceInstructionIndices ?? [];
-
-    // Cover original run ink before rewrite (grow or shrink). Prevents ghost
-    // glyphs when sibling fragments / subset fonts leave paint behind.
-    if (edit.newText !== edit.targetRun.text && rawIndices.length > 0) {
-      const inserted = insertEraseRectForRun(
-        instructions,
-        edit.targetRun,
-        edit.newText,
-        Math.min(...rawIndices) + indexOffset,
-      );
-      indexOffset += inserted;
-    }
 
     const sourceInstructionIndices = rawIndices.map(i => i + indexOffset);
 
@@ -1084,7 +1074,7 @@ export function encodeTextWinAnsi(text: string): EncodedText {
 }
 
 /** True when encoding dropped/replaced glyphs the user typed (causes missing text / `?`). */
-function isEncodingLossy(
+export function isEncodingLossy(
   text: string,
   encoded: EncodedText,
   fontData: FontData | null,
@@ -1246,61 +1236,6 @@ function isTextShowingOperator(op: string): boolean {
   return op === 'Tj' || op === 'TJ' || op === "'" || op === '"';
 }
 
-/**
- * Paint a white rectangle over the text run's bounding box before replacing text.
- * Prevents longer edits from visually overlapping adjacent content.
- */
-function insertEraseRectForRun(
-  instructions: CSInstruction[],
-  run: TextRun,
-  newText: string,
-  hintIndex: number,
-): number {
-  if (hintIndex < 0 || hintIndex >= instructions.length) return 0;
-
-  // Always cover the ORIGINAL run bounds before rewriting. Growing still needs
-  // this when subset-font glyphs / sibling fragments would otherwise ghost under
-  // the replacement. Never expand the erase past the original run width.
-  let btIndex = hintIndex;
-  for (let i = hintIndex; i >= 0; i--) {
-    if (instructions[i].operator === 'BT') {
-      btIndex = i;
-      break;
-    }
-    if (instructions[i].operator === 'ET') break;
-  }
-
-  const fontSize = run.fontSize || run.glyphs[0]?.fontSize || 12;
-  const pad = Math.max(1, fontSize * 0.08);
-  // Cover ONLY the original run bounds (baseline-relative)
-  const eraseWidth = Math.max(run.width, fontSize * 0.5) + pad * 2;
-  const ascent = fontSize * 0.85;
-  const descent = fontSize * 0.25;
-  const eraseHeight = ascent + descent + pad * 2;
-  const eraseX = run.x - pad;
-  const eraseY = run.y - descent - pad;
-
-  // The rectangle is in page space, but it's painted under whatever CTM is in
-  // effect at the BT (Chromium output runs under a scaled, flipped CTM): map
-  // it into that user space, or it lands — and erases — somewhere else.
-  const rect = pageRectToUserSpace(instructions, btIndex, eraseX, eraseY, eraseWidth, eraseHeight);
-
-  const eraseOps: CSInstruction[] = [
-    { operator: 'q', operands: [], offset: 0 },
-    { operator: 'rg', operands: [new PDFNumber(1), new PDFNumber(1), new PDFNumber(1)], offset: 0 },
-    {
-      operator: 're',
-      operands: rect.map(v => new PDFNumber(v)),
-      offset: 0,
-    },
-    { operator: 'f', operands: [], offset: 0 },
-    { operator: 'Q', operands: [], offset: 0 },
-  ];
-
-  instructions.splice(btIndex, 0, ...eraseOps);
-  return eraseOps.length;
-}
-
 // ─── Marked content & cluster edits ─────────────────────────────────────────
 
 /**
@@ -1373,47 +1308,6 @@ function applyClusterTextEdit(
   const replacement = [...lead, ...ops, ...restore];
   instructions.splice(primaryIdx, 1, ...replacement);
   return replacement.length - 1;
-}
-
-/**
- * Axis-aligned page-space rectangle → [x, y, w, h] in the user space of the CTM
- * in effect just before instructions[index] (walks q/Q/cm from the start).
- */
-function pageRectToUserSpace(
-  instructions: CSInstruction[],
-  index: number,
-  x: number,
-  y: number,
-  w: number,
-  h: number,
-): [number, number, number, number] {
-  type M = [number, number, number, number, number, number];
-  let ctm: M = [1, 0, 0, 1, 0, 0];
-  const stack: M[] = [];
-  for (let i = 0; i < index && i < instructions.length; i++) {
-    const { operator, operands } = instructions[i];
-    if (operator === 'q') stack.push(ctm);
-    else if (operator === 'Q') ctm = stack.pop() ?? ctm;
-    else if (operator === 'cm' && operands.length === 6) {
-      const [a, b, c, d, e, f] = operands.map(o => (o instanceof PDFNumber ? o.value : 0));
-      const [A, B, C, D, E, F] = ctm;
-      ctm = [a * A + b * C, a * B + b * D, c * A + d * C, c * B + d * D, e * A + f * C + E, e * B + f * D + F];
-    }
-  }
-  const [a, b, c, d, e, f] = ctm;
-  const det = a * d - b * c;
-  if (Math.abs(det) < 1e-12 || (a === 1 && b === 0 && c === 0 && d === 1 && e === 0 && f === 0)) return [x, y, w, h];
-  const toUser = (px: number, py: number) => {
-    const dx = px - e;
-    const dy = py - f;
-    return [(dx * d - dy * c) / det, (dy * a - dx * b) / det];
-  };
-  const pts = [toUser(x, y), toUser(x + w, y), toUser(x, y + h), toUser(x + w, y + h)];
-  const xs = pts.map(p => p[0]);
-  const ys = pts.map(p => p[1]);
-  const minX = Math.min(...xs);
-  const minY = Math.min(...ys);
-  return [minX, minY, Math.max(...xs) - minX, Math.max(...ys) - minY];
 }
 
 // ─── Grouped text edit (multi-instruction spans) ────────────────────────────

@@ -1,4 +1,6 @@
 import { expect, test } from "@playwright/test";
+import { PDFDocument } from "pdf-lib";
+import { writeFileSync } from "node:fs";
 import { downloadPdf, fx, openInEditor, openWithPdfJs, pdfText, trackErrors } from "./helpers";
 
 test("find text across pages, replace one match, then replace all", async ({ page }) => {
@@ -119,7 +121,6 @@ test("OCR adds a searchable text layer", async ({ page }) => {
   const find = page.getByPlaceholder("Search text in PDF…");
   await find.fill("Garden");
   await expect(page.getByTestId("match-count")).toHaveText("1/1");
-  // Needs the tesseract.js worker + English data from the jsDelivr CDN.
   const ocrLog = page.waitForEvent("console", { predicate: (m) => /\[OCR\] Inserted/.test(m.text()), timeout: 150_000 });
   await page.getByTestId("search-ocr-button").click();
   await ocrLog;
@@ -128,4 +129,36 @@ test("OCR adds a searchable text layer", async ({ page }) => {
   await find.fill("");
   await find.fill("Garden");
   await expect(page.getByTestId("match-count")).toHaveText(/^1\/[2-9]$/);
+});
+
+test("a scanned page in Hindi and English becomes searchable, without contacting another server", async ({ page, baseURL }) => {
+  test.setTimeout(180_000);
+  const elsewhere: string[] = [];
+  page.on("request", (r) => { if (/^https?:/.test(r.url()) && !r.url().startsWith(baseURL!)) elsewhere.push(r.url()); });
+  await page.goto("/");
+  const picture = await page.evaluate(async () => {
+    await document.fonts.load('64px "Bloom Devanagari"', "नमस्ते");
+    const canvas = document.createElement("canvas");
+    canvas.width = 1240; canvas.height = 1754;
+    const c = canvas.getContext("2d")!;
+    c.fillStyle = "#fff"; c.fillRect(0, 0, 1240, 1754);
+    c.fillStyle = "#111";
+    c.font = '64px "Bloom Devanagari"'; c.fillText("नमस्ते भारत", 150, 300);
+    c.font = "56px Arial, sans-serif"; c.fillText("Garden Report 2026", 150, 480);
+    return canvas.toDataURL("image/png");
+  });
+  const doc = await PDFDocument.create();
+  doc.addPage([595, 842]).drawImage(await doc.embedPng(picture), { x: 0, y: 0, width: 595, height: 842 });
+  const file = test.info().outputPath("scan.pdf");
+  writeFileSync(file, await doc.save());
+
+  await openInEditor(page, file);
+  await page.getByTestId("scan-hint").getByRole("button", { name: "Read text" }).click();
+  await expect(page.getByTestId("page-canvas")).toHaveAttribute("data-text-lines", /^[1-9]/, { timeout: 150_000 });
+  await expect(page.getByTestId("scan-hint")).toHaveCount(0);
+  const { text } = await openWithPdfJs((await downloadPdf(page)).bytes);
+  expect(text.replace(/\s+/g, " ")).toContain("Garden Report 2026");
+  // pdf.js guesses spaces around Hindi vowel signs.
+  expect(text.replace(/\s+/g, "")).toContain("नमस्तेभारत");
+  expect(elsewhere).toEqual([]);
 });

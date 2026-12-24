@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { readFileSync } from "node:fs";
 import { PDFDocument } from "pdf-lib";
-import { downloadPdf, fx, openInEditor, openWithPdfJs, pdfDoc, pdfPoint, pickTool, trackErrors } from "./helpers";
+import { downloadPdf, fx, isLandscape, openInEditor, openWithPdfJs, pdfDoc, pdfPoint, pickTool, trackErrors } from "./helpers";
 
 test("open a password-protected PDF", async ({ page }) => {
   const errors = trackErrors(page);
@@ -52,6 +52,7 @@ test("inspect, strip metadata and apply a policy", async ({ page }) => {
   await pickTool(page, "security");
   const panel = page.getByTestId("security-panel");
   await expect(panel.getByText(/\d+\/100/)).toBeVisible();
+  await panel.getByRole("button", { name: "Inspect", exact: true }).click();
   await panel.getByRole("button", { name: "Rescan" }).click();
   await expect(panel.getByText("Integrity scan complete")).toBeVisible();
 
@@ -103,8 +104,24 @@ test("edit and download a password-protected PDF: content and protection are kep
   const reopened = await openWithPdfJs(bytes, "bloom123");
   expect(reopened.text.trim().length).toBeGreaterThan(0);
   expect(reopened.text).toBe(original.text);
-  expect((await pdfDoc(bytes)).getPage(0).getRotation().angle % 360).not.toBe(0);
+  expect(await isLandscape(bytes, 0)).toBe(true);
   expect(errors.filter((e) => !/password/i.test(e))).toEqual([]);
+});
+
+test("saving one page of a protected PDF says the password is dropped", async ({ page }) => {
+  await unlock(page, fx("encrypted.pdf"), "bloom123");
+  const save = async () => {
+    await page.getByRole("button", { name: "Page options" }).click();
+    await page.getByRole("menuitem", { name: "Save this page as a PDF" }).click();
+  };
+  await save();
+  await expect(page.getByText("Save this page without a password?")).toBeVisible();
+  await page.getByRole("button", { name: "Cancel" }).click();
+  await save();
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Save without password" }).click();
+  const bytes = readFileSync(await (await download).path());
+  expect((await openWithPdfJs(bytes)).text.trim().length).toBeGreaterThan(0);
 });
 
 test("remove the password from an opened PDF", async ({ page }) => {
@@ -135,14 +152,14 @@ test("pages still render after Encrypt PDF, and later edits are saved encrypted"
   await expect(panel.getByText("Document encrypted")).toBeVisible();
   await page.getByRole("button", { name: "Next page" }).click();
   await expect(page.getByTestId("page-indicator")).toHaveText("2 / 3");
-  await expect(page.getByText(/[1-9]\d* lines on this page/i)).toBeVisible();
+  await expect(page.getByTestId("page-canvas")).toHaveAttribute("data-text-lines", /^[1-9]/);
   await page.getByRole("button", { name: "Rotate page 2" }).click();
   const { bytes } = await downloadPdf(page);
   await expect(openWithPdfJs(bytes)).rejects.toThrow(/password/i);
   const opened = await openWithPdfJs(bytes, "tulip42");
   expect(opened.pages).toBe(3);
   expect(opened.text).toContain("Quarterly Garden Report");
-  expect((await pdfDoc(bytes)).getPage(1).getRotation().angle % 360).not.toBe(0);
+  expect(await isLandscape(bytes, 1)).toBe(true);
 });
 
 test("remove attachments from a PDF that has them", async ({ page }) => {
@@ -154,6 +171,7 @@ test("remove attachments from a PDF that has them", async ({ page }) => {
   await expect(page.locator("[data-testid=page-canvas] canvas").first()).toBeVisible();
   await pickTool(page, "security");
   const panel = page.getByTestId("security-panel");
+  await panel.getByRole("button", { name: "Inspect", exact: true }).click();
   await expect(panel.getByText("Attachments").locator("..")).toContainText("1");
   await panel.getByRole("button", { name: "Clean", exact: true }).click();
   await panel.getByRole("button", { name: "Remove attachments" }).click();
@@ -202,10 +220,10 @@ test.describe("Hindi", () => {
     await pickTool(page, "redact");
     const at = await pdfPoint(page, x + 10, y + 4, pageHeight);
     await page.mouse.click(at.x, at.y);
-    await expect(page.getByText("1 line marked on this page")).toBeVisible();
-    await page.getByRole("button", { name: "Apply Redactions" }).click();
-    await page.getByRole("button", { name: "Apply redactions" }).click();
-    await expect(page.getByText("No lines marked on this page")).toBeVisible();
+    await expect(page.getByText("1 area marked")).toBeVisible();
+    await page.getByRole("button", { name: "Remove marked content" }).click();
+    await page.getByRole("button", { name: "Remove for good" }).click();
+    await expect(page.getByText("Nothing marked yet")).toBeVisible();
     const { bytes } = await downloadPdf(page);
     // pdf.js reads the text from the content stream: it is gone, not just covered.
     expect((await openWithPdfJs(bytes)).text).not.toContain("नमस्ते");

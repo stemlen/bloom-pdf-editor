@@ -17,13 +17,15 @@ import { PDFDocument } from 'pdf-lib';
 import {
   PDFName,
   PDFNumber,
+  PDFArray,
   PDFStream,
   type PDFDocumentData,
   type PDFObject,
 } from '../types';
 import { decodeImage } from '../render/image-decoder';
 import { renderPage } from '../render/renderer';
-import { serializeDocument, serializeDocumentCompact } from '../writer/serializer';
+import { saveOptimized } from '../writer/save-pipeline';
+import { serializeDocumentCompact } from '../writer/serializer';
 import { garbageCollect, rootsFromTrailer } from './garbage-collect';
 import { recompressStreams } from './stream-recompress';
 import { subsetFonts } from './font-subsetter';
@@ -32,6 +34,8 @@ export interface ImageCompressOptions {
   quality: number;
   dpi: number;
   targetBytes?: number;
+  /** The document differs from its rawBytes, so the original file must never be returned instead. */
+  edited?: boolean;
   onProgress?: (current: number, total: number, phase: string) => void;
 }
 
@@ -97,7 +101,7 @@ async function serializeOptimizedCopy(doc: PDFDocumentData): Promise<Uint8Array>
       for (const [k, v] of saved) doc.objects.set(k, v);
     }
   } catch {
-    return serializeDocument(doc);
+    return saveOptimized(doc);
   }
 }
 
@@ -199,7 +203,9 @@ async function recompressEmbeddedImages(
     if (obj.dict.getBool('ImageMask')) continue;
 
     try {
-      const decoded = await decodeImage(obj, doc.objects);
+      // Transparency and colour keys live beside the pixels: keep them, or leave the image alone.
+      if (obj.dict.get('Mask') instanceof PDFArray) continue;
+      const decoded = await decodeImage(obj, doc.objects, { alpha: false });
       if (!decoded || decoded.width < 8 || decoded.height < 8) continue;
 
       const jpeg = await rgbaToJpegBytes(
@@ -222,8 +228,7 @@ async function recompressEmbeddedImages(
       obj.dict.set('Filter', new PDFName('DCTDecode'));
       obj.dict.set('Length', new PDFNumber(jpeg.length));
       obj.dict.delete('DecodeParms');
-      obj.dict.delete('SMask');
-      obj.dict.delete('Mask');
+      obj.dict.delete('Decode');
       obj.dict.delete('ImageMask');
       obj.rawBytes = jpeg;
       obj.decodedBytes = null;
@@ -288,15 +293,15 @@ export async function compressDocumentImages(
   const target = options.targetBytes;
 
   // Always measure against the *original file bytes* the user uploaded.
-  const raw = doc.rawBytes?.length ? doc.rawBytes : null;
-  const originalBytes = raw?.length ?? 0;
+  const raw = doc.rawBytes?.length && !options.edited ? doc.rawBytes : null;
+  const originalBytes = doc.rawBytes?.length ?? 0;
 
   options.onProgress?.(0, 1, 'baseline');
   let baseline: Uint8Array;
   try {
     baseline = await serializeOptimizedCopy(doc);
   } catch {
-    baseline = raw ? raw.slice() : new Uint8Array(0);
+    baseline = raw ? raw.slice() : await saveOptimized(doc);
   }
 
   // Start from whichever is smaller: original file or our optimized rewrite.

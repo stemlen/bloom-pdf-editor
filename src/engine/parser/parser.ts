@@ -13,6 +13,7 @@
  * This is the entry point for loading any PDF file.
  */
 
+import { liftInlineImages } from './inline-images';
 import { PDFLexer, TokenType } from './lexer';
 import { buildFullXref, parseObject as parseObjectFromXref, reconstructXref } from './xref';
 import { applyFilters } from './filters';
@@ -122,15 +123,10 @@ async function parseWithXref(
   // 7. Extract document info (may contain encrypted strings — leave as-is)
   const info = extractDocInfo(xref.trailerDict, resolve);
 
-  return {
-    version,
-    objects,
-    xref,
-    catalog,
-    pages,
-    info,
-    rawBytes: data,
-  };
+  const doc: PDFDocumentData = { version, objects, xref, catalog, pages, info, rawBytes: data };
+  // Encrypted files are still unreadable here; decryptDocumentObjects does this for them.
+  if (!encrypted) await liftInlineImages(doc);
+  return doc;
 }
 
 // ─── Header parsing ─────────────────────────────────────────────────────────

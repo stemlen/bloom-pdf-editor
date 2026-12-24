@@ -5,14 +5,13 @@
 import {
   PDFDict,
   PDFName,
-  PDFRef,
   PDFString,
   type PDFDocumentData,
 } from '../types';
-import { getPageContentBytes, resolveRef } from '../parser/parser';
+import { getPageContentBytes } from '../parser/parser';
 import { updatePageContent, concatBytes, isolateGraphicsState } from './stream-compiler';
 import { serializeToString } from './stream-compiler';
-import { encodeWinAnsi, measureTextBoxString } from './text-box';
+import { embedOnPage, encodeWinAnsi, fontDictOf, measureTextBoxString, pageResources, textBoxRuns, utf16Hex } from './text-box';
 
 export interface InvisibleWord {
   text: string;
@@ -21,15 +20,9 @@ export interface InvisibleWord {
 }
 
 function ensureHelv(page: PDFDocumentData['pages'][0], objects: PDFDocumentData['objects']): void {
-  const resourcesObj = page.dict.get('Resources');
-  let resources = resourcesObj instanceof PDFRef ? resolveRef(resourcesObj, objects) : resourcesObj;
-  if (!(resources instanceof PDFDict)) {
-    resources = new PDFDict();
-    page.dict.set('Resources', resources);
-  }
-  let fontDict = resources.get('Font');
-  if (fontDict instanceof PDFRef) fontDict = resolveRef(fontDict, objects);
-  if (!(fontDict instanceof PDFDict)) {
+  const resources = pageResources(page, objects);
+  let fontDict = fontDictOf(resources, objects);
+  if (!fontDict) {
     fontDict = new PDFDict();
     resources.set('Font', fontDict);
   }
@@ -59,16 +52,28 @@ export async function insertInvisibleTextLayer(
   for (const w of words) {
     if (!w.text.trim()) continue;
     const fontSize = Math.max(4, Math.min(72, w.bbox.height * 0.9));
-    // WinAnsi bytes (one per character), so accented words survive.
-    const text = encodeWinAnsi(w.text.slice(0, 200));
-    const escaped = serializeToString(new PDFString(text));
+    const word = w.text.slice(0, 200);
     // Stretch the word over its box so search highlights and selection line up.
-    const natural = measureTextBoxString(w.text.slice(0, 200), 'Helvetica', fontSize);
-    const tz = natural > 0 && w.bbox.width > 0 ? Math.max(10, Math.min(1000, (w.bbox.width / natural) * 100)) : 100;
-    parts.push(`/Helv ${fontSize.toFixed(2)} Tf`);
-    parts.push(`${tz.toFixed(2)} Tz`);
-    parts.push(`1 0 0 1 ${w.bbox.x.toFixed(2)} ${w.bbox.y.toFixed(2)} Tm`);
-    parts.push(`${escaped} Tj`);
+    const natural = measureTextBoxString(word, 'Helvetica', fontSize);
+    const stretch = natural > 0 && w.bbox.width > 0 ? Math.max(0.1, Math.min(10, w.bbox.width / natural)) : 1;
+    let x = w.bbox.x;
+    parts.push(`${(stretch * 100).toFixed(2)} Tz`);
+    for (const run of textBoxRuns(word, 'Helvetica')) {
+      if (run.glyphs) {
+        // Hindi and other letters Helvetica lacks, in an embedded font.
+        parts.push(`/Span <</ActualText <FEFF${utf16Hex(run.text)}>>> BDC`, `/${embedOnPage(page, doc.objects, run.face)} ${fontSize.toFixed(2)} Tf`);
+        for (const g of run.glyphs) {
+          parts.push(`1 0 0 1 ${(x + g.dx * fontSize * stretch).toFixed(2)} ${(w.bbox.y + g.dy * fontSize).toFixed(2)} Tm <${g.gid.toString(16).padStart(4, '0')}> Tj`);
+        }
+        parts.push('EMC');
+        x += run.glyphs.reduce((sum, g) => sum + g.advance, 0) * fontSize * stretch;
+      } else {
+        // WinAnsi bytes (one per character), so accented words survive.
+        parts.push(`/Helv ${fontSize.toFixed(2)} Tf`, `1 0 0 1 ${x.toFixed(2)} ${w.bbox.y.toFixed(2)} Tm`);
+        parts.push(`${serializeToString(new PDFString(encodeWinAnsi(run.text)))} Tj`);
+        x += measureTextBoxString(run.text, 'Helvetica', fontSize) * stretch;
+      }
+    }
   }
   parts.push('ET', 'Q\n');
 

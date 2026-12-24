@@ -313,7 +313,8 @@ function parseInlineImage(lexer: PDFLexer, data: Uint8Array): PDFDict | null {
           dict.set(key, new PDFBoolean(valToken.value as boolean));
           break;
         case TokenType.Keyword:
-          if (valToken.value === '[') dict.set(key, parseCSArray(lexer));
+          if (valToken.value === '[') dict.set(key, expandInlineArray(parseCSArray(lexer)));
+          else if (valToken.value === '<<') dict.set(key, parseCSDictionary(lexer));
           break;
         default:
           break;
@@ -323,20 +324,20 @@ function parseInlineImage(lexer: PDFLexer, data: Uint8Array): PDFDict | null {
 
   // Read image data until we find 'EI'
   const startPos = lexer.position;
-  const eiPos = lexer.searchForward('EI', startPos);
+  // Unfiltered samples have a known size, so an "EI" among them can't end the image.
+  const eiPos = lexer.searchForward('EI', startPos + (dict.has('Filter') ? 0 : plainImageSize(dict)));
 
   if (eiPos === -1) return null;
 
-  // Verify EI is preceded by whitespace (to avoid matching inside data)
+  // EI stands alone and is followed by more operators, unlike the same letters inside the data.
+  const space = (b: number | undefined) => b === undefined || b === 0x0a || b === 0x0d || b === 0x20 || b === 0x09 || b === 0;
   let actualEiPos = eiPos;
   while (actualEiPos > startPos) {
-    const prevByte = data[actualEiPos - 1];
-    if (prevByte === 0x0a || prevByte === 0x0d || prevByte === 0x20) {
-      break;
-    }
+    const after = data.subarray(actualEiPos + 2, actualEiPos + 14);
+    if (space(data[actualEiPos - 1]) && space(after[0]) && after.every((b) => space(b) || (b >= 0x20 && b < 0x7f))) break;
     // Search for next EI
     const nextEi = lexer.searchForward('EI', actualEiPos + 2);
-    if (nextEi === -1) break;
+    if (nextEi === -1) { actualEiPos = eiPos; break; }
     actualEiPos = nextEi;
   }
 
@@ -348,6 +349,20 @@ function parseInlineImage(lexer: PDFLexer, data: Uint8Array): PDFDict | null {
   dict.set('__imageDataLength', new PDFNumber(imageData.length));
 
   return dict;
+}
+
+/** Bytes of an unfiltered inline image, or 0 when its colours are defined elsewhere. */
+function plainImageSize(dict: PDFDict): number {
+  const cs = dict.get('ColorSpace');
+  const mask = dict.getBool('ImageMask') === true;
+  const components = mask || cs instanceof PDFArray ? 1
+    : { DeviceGray: 1, DeviceRGB: 3, DeviceCMYK: 4 }[cs instanceof PDFName ? cs.name : ''] ?? 0;
+  const bits = mask ? 1 : dict.getNumber('BitsPerComponent') ?? 8;
+  return Math.ceil(((dict.getNumber('Width') ?? 0) * components * bits) / 8) * (dict.getNumber('Height') ?? 0);
+}
+
+function expandInlineArray(arr: PDFArray): PDFArray {
+  return new PDFArray(arr.items.map((v) => (v instanceof PDFName ? new PDFName(expandInlineImageValue(v.name)) : v)));
 }
 
 /**

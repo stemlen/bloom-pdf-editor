@@ -208,6 +208,11 @@ export function wrapCFFInOTF(cffData: Uint8Array, options: CFFWrapOptions = {}):
     { tag: 'post', data: postTable },
   ];
 
+  return assembleSfnt(0x4F54544F /* 'OTTO' */, tables);
+}
+
+/** Write an sfnt file. Tables must be sorted by tag. */
+export function assembleSfnt(version: number, tables: { tag: string; data: Uint8Array }[]): Uint8Array {
   const numTables = tables.length;
   const headerSize = 12 + numTables * 16;
 
@@ -243,7 +248,7 @@ export function wrapCFFInOTF(cffData: Uint8Array, options: CFFWrapOptions = {}):
   const view = new DataView(otf.buffer);
 
   // 1. sfnt header
-  view.setUint32(0, 0x4F54544F, false); // 'OTTO'
+  view.setUint32(0, version, false);
   view.setUint16(4, numTables, false);
   const entrySelector = Math.floor(Math.log2(numTables));
   const searchRange = (1 << entrySelector) * 16;
@@ -429,7 +434,7 @@ function buildCmapTable(numGlyphs: number): Uint8Array {
   return buf;
 }
 
-function buildNameTable(familyName: string, isBold: boolean, isItalic: boolean): Uint8Array {
+export function buildNameTable(familyName: string, isBold: boolean, isItalic: boolean): Uint8Array {
   const cleanFamily = familyName.replace(/[^a-zA-Z0-9 _-]/g, '').trim() || 'EmbeddedFont';
   let subfamily = 'Regular';
   if (isBold && isItalic) subfamily = 'Bold Italic';
@@ -492,7 +497,7 @@ function buildNameTable(familyName: string, isBold: boolean, isItalic: boolean):
   return buf;
 }
 
-function buildOS2Table(
+export function buildOS2Table(
   familyName: string,
   weight: number,
   isBold: boolean,
@@ -555,7 +560,7 @@ function buildOS2Table(
   return buf;
 }
 
-function buildPostTable(italicAngle: number): Uint8Array {
+export function buildPostTable(italicAngle: number): Uint8Array {
   const buf = new Uint8Array(32);
   const view = new DataView(buf.buffer);
 

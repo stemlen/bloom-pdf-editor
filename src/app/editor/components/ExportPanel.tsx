@@ -307,7 +307,7 @@ export function ExportPanel({
           <div className="flex items-center justify-between px-6 py-5 border-b border-border">
             <div>
               <h2 className="text-lg font-extrabold text-foreground tracking-tight">Export document</h2>
-              <p className="text-xs text-muted-foreground mt-0.5 truncate max-w-[360px]">
+              <p className="text-[13px] text-muted-foreground mt-0.5 truncate max-w-[360px]">
                 {fileName} · {totalPages} page{totalPages !== 1 ? 's' : ''}
               </p>
             </div>
@@ -340,7 +340,7 @@ export function ExportPanel({
                     setExportError(null);
                   }}
                   className={`
-                    flex-1 px-3 py-2 text-xs font-medium rounded-lg transition-all duration-200
+                    flex-1 px-3 py-2 text-[13px] font-medium rounded-lg transition-all duration-200
                     ${
                       mode === opt.value
                         ? 'bg-card text-foreground shadow-sm font-semibold'
@@ -355,7 +355,7 @@ export function ExportPanel({
 
             {mode === 'render' ? (
               <div>
-                <label className="text-[11px] font-bold text-muted-foreground uppercase tracking-wider mb-3 block">
+                <label className="text-[12.5px] font-bold text-muted-foreground  mb-3 block">
                   Render format
                 </label>
                 <div className="grid grid-cols-2 gap-2">
@@ -392,7 +392,7 @@ export function ExportPanel({
                         >
                           {fmt.label}
                         </div>
-                        <div className="text-[10px] text-muted-foreground truncate leading-snug mt-0.5">
+                        <div className="text-[12.5px] text-muted-foreground truncate leading-snug mt-0.5">
                           {fmt.extension}
                         </div>
                       </div>
@@ -406,23 +406,23 @@ export function ExportPanel({
                     </button>
                   ))}
                 </div>
-                <p className="mt-3 text-xs text-muted-foreground leading-relaxed">{formatInfo.description}</p>
+                <p className="mt-3 text-[13px] text-muted-foreground leading-relaxed">{formatInfo.description}</p>
               </div>
             ) : (
               <div className="space-y-4">
                 <div className="flex items-start gap-2">
                   {engineOnline === null ? (
-                    <p className="text-xs text-muted-foreground flex items-center gap-1.5">
+                    <p className="text-[13px] text-muted-foreground flex items-center gap-1.5">
                       <Loader2 size={12} className="animate-spin" />
                       Checking Bloom engine…
                     </p>
                   ) : engineOnline ? (
-                    <p className="text-xs text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5">
+                    <p className="text-[13px] text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5">
                       <Check size={12} />
                       Converts on your device — nothing is uploaded
                     </p>
                   ) : (
-                    <p className="text-xs text-amber-700 dark:text-amber-400 flex items-start gap-1.5">
+                    <p className="text-[13px] text-amber-700 dark:text-amber-400 flex items-start gap-1.5">
                       <AlertCircle size={12} className="mt-0.5 flex-shrink-0" />
                       <span>Document conversion needs a browser with Web Worker support.</span>
                     </p>
@@ -433,7 +433,7 @@ export function ExportPanel({
                   const items = CONVERT_FORMATS.filter((f) => f.group === group);
                   return (
                     <div key={group}>
-                      <label className="text-[11px] font-bold text-muted-foreground uppercase tracking-wider mb-2 block">
+                      <label className="text-[12.5px] font-bold text-muted-foreground  mb-2 block">
                         {CONVERT_GROUP_LABELS[group]}
                       </label>
                       <div className="grid grid-cols-2 gap-2">
@@ -450,13 +450,13 @@ export function ExportPanel({
                     </div>
                   );
                 })}
-                <p className="text-xs text-muted-foreground leading-relaxed">{convertInfo.description}</p>
+                <p className="text-[13px] text-muted-foreground leading-relaxed">{convertInfo.description}</p>
               </div>
             )}
 
             {/* Page Range */}
             <div>
-              <label className="text-[11px] font-bold text-muted-foreground uppercase tracking-wider mb-3 block">
+              <label className="text-[12.5px] font-bold text-muted-foreground  mb-3 block">
                 Pages
               </label>
               <div className="flex gap-1.5 p-1 bg-muted rounded-xl border border-border">
@@ -469,7 +469,7 @@ export function ExportPanel({
                     key={opt.value}
                     onClick={() => setPageRange(opt.value)}
                     className={`
-                      flex-1 px-3 py-2 text-xs font-medium rounded-lg transition-all duration-200
+                      flex-1 px-3 py-2 text-[13px] font-medium rounded-lg transition-all duration-200
                       ${
                         pageRange === opt.value
                           ? 'bg-card text-foreground shadow-sm font-semibold'
@@ -485,7 +485,7 @@ export function ExportPanel({
               {pageRange === 'custom' && (
                 <div className="flex items-center gap-3 mt-3">
                   <div className="flex-1">
-                    <label className="text-[10px] text-muted-foreground mb-1 block">From</label>
+                    <label className="text-[12.5px] text-muted-foreground mb-1 block">From</label>
                     <input
                       type="number"
                       min={1}
@@ -498,9 +498,9 @@ export function ExportPanel({
                       className="w-full px-3 py-2 text-sm bg-card border border-border rounded-lg text-foreground focus:ring-2 focus:ring-primary/30 focus:border-primary/50 outline-none transition-all"
                     />
                   </div>
-                  <span className="text-muted-foreground text-xs mt-4">to</span>
+                  <span className="text-muted-foreground text-[13px] mt-4">to</span>
                   <div className="flex-1">
-                    <label className="text-[10px] text-muted-foreground mb-1 block">To</label>
+                    <label className="text-[12.5px] text-muted-foreground mb-1 block">To</label>
                     <input
                       type="number"
                       min={1}
@@ -519,15 +519,15 @@ export function ExportPanel({
 
             {mode === 'render' && (formatInfo.supportsDpi || formatInfo.supportsQuality) && (
               <div className="space-y-4">
-                <label className="text-[11px] font-bold text-muted-foreground uppercase tracking-wider block">
+                <label className="text-[12.5px] font-bold text-muted-foreground  block">
                   Quality Settings
                 </label>
 
                 {formatInfo.supportsDpi && (
                   <div>
                     <div className="flex items-center justify-between mb-2">
-                      <span className="text-xs text-muted-foreground">Resolution (DPI)</span>
-                      <span className="text-xs font-mono text-foreground bg-muted px-2 py-0.5 rounded">
+                      <span className="text-[13px] text-muted-foreground">Resolution (DPI)</span>
+                      <span className="text-[13px] font-mono text-foreground bg-muted px-2 py-0.5 rounded">
                         {dpi}
                       </span>
                     </div>
@@ -542,7 +542,7 @@ export function ExportPanel({
                           key={opt.value}
                           onClick={() => setDpi(opt.value)}
                           className={`
-                            flex-1 px-2 py-2 text-xs font-medium rounded-lg transition-all duration-200
+                            flex-1 px-2 py-2 text-[13px] font-medium rounded-lg transition-all duration-200
                             ${
                               dpi === opt.value
                                 ? 'bg-card text-foreground shadow-sm font-semibold'
@@ -551,7 +551,7 @@ export function ExportPanel({
                           `}
                         >
                           <div>{opt.label}</div>
-                          <div className="text-[9px] opacity-60 mt-0.5">{opt.value} DPI</div>
+                          <div className="text-[11.5px] opacity-60 mt-0.5">{opt.value} DPI</div>
                         </button>
                       ))}
                     </div>
@@ -561,8 +561,8 @@ export function ExportPanel({
                 {formatInfo.supportsQuality && (
                   <div>
                     <div className="flex items-center justify-between mb-2">
-                      <span className="text-xs text-muted-foreground">JPEG Quality</span>
-                      <span className="text-xs font-mono text-foreground bg-muted px-2 py-0.5 rounded">
+                      <span className="text-[13px] text-muted-foreground">JPEG Quality</span>
+                      <span className="text-[13px] font-mono text-foreground bg-muted px-2 py-0.5 rounded">
                         {jpegQuality}%
                       </span>
                     </div>
@@ -576,8 +576,8 @@ export function ExportPanel({
                       style={{ height: '4px' }}
                     />
                     <div className="flex justify-between mt-1">
-                      <span className="text-[10px] text-muted-foreground">Smaller file</span>
-                      <span className="text-[10px] text-muted-foreground">Best quality</span>
+                      <span className="text-[12.5px] text-muted-foreground">Smaller file</span>
+                      <span className="text-[12.5px] text-muted-foreground">Best quality</span>
                     </div>
                   </div>
                 )}
@@ -585,13 +585,13 @@ export function ExportPanel({
             )}
 
             {exportError && (
-              <div role="alert" data-testid="export-error" className="p-3 rounded-xl bg-destructive/10 border border-destructive/20 text-destructive text-xs">
+              <div role="alert" data-testid="export-error" className="p-3 rounded-xl bg-destructive/10 border border-destructive/20 text-destructive text-[13px]">
                 {exportError}
               </div>
             )}
 
             {exportDone && (
-              <div data-testid="export-done" className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-700 dark:text-emerald-400 text-xs flex items-center gap-2">
+              <div data-testid="export-done" className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-700 dark:text-emerald-400 text-[13px] flex items-center gap-2">
                 <Check size={14} />
                 {mode === 'convert' ? 'Conversion complete — file downloaded!' : 'Export complete — file downloaded!'}
               </div>
@@ -601,7 +601,7 @@ export function ExportPanel({
           <div className="px-6 py-4 border-t border-border bg-muted/40">
             {isExporting ? (
               <div className="space-y-3">
-                <div className="flex items-center justify-between text-xs">
+                <div className="flex items-center justify-between text-[13px]">
                   <span className="text-muted-foreground flex items-center gap-1.5">
                     <Loader2 size={12} className="animate-spin" />
                     {mode === 'convert' ? (jobLabel ?? 'Converting…') : 'Exporting…'}
@@ -681,7 +681,7 @@ function ConvertFormatButton({
         <div className={`text-sm font-semibold truncate ${selected ? 'text-foreground' : 'text-foreground/80'}`}>
           {fmt.label}
         </div>
-        <div className="text-[10px] text-muted-foreground truncate mt-0.5">{fmt.extension}</div>
+        <div className="text-[12.5px] text-muted-foreground truncate mt-0.5">{fmt.extension}</div>
       </div>
       {selected && (
         <div className="flex-shrink-0 w-5 h-5 rounded-full flex items-center justify-center text-primary bg-card">

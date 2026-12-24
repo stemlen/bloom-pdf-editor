@@ -231,7 +231,7 @@ export function SignatureOverlay(props: SignatureOverlayProps) {
             className={`absolute inset-0 border-2 ${sig.locked ? 'border-amber-500' : 'border-primary'} border-dashed pointer-events-none`}
           />
           <div className="absolute -top-8 left-0 flex items-center gap-1 whitespace-nowrap">
-            <span className="flex items-center gap-1 px-1.5 py-0.5 bg-primary text-white text-[10px] rounded shadow">
+            <span className="flex items-center gap-1 px-1.5 py-0.5 bg-primary text-white text-[12.5px] rounded shadow">
               <PenLine size={10} /> Signature
               {sig.locked && <Lock size={10} />}
             </span>

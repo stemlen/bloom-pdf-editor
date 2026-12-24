@@ -247,8 +247,8 @@ export function normalizeIndicText(text: string): string {
   // 1. Reorder pre-base vowel signs and clean dotted circles
   let s = reorderPreBaseVowels(text);
 
-  // "पिता/पित का नाम" / "पिता / पति का नाम"
-  s = s.replace(/(फ्ता|फिता|ि\s*पता|पिता|पता)\s*\/\s*(पति|पित)\s+का\s+नाम/g, 'पिता / पति का नाम');
+  // "पिता/पित का नाम" / "पिता / पति का नाम". A plain "पता" is left alone: it means "address".
+  s = s.replace(/(फ्ता|फिता|ि\s*पता|पिता)\s*\/\s*(पति|पित)\s+का\s+नाम/g, 'पिता / पति का नाम');
 
   // "समाटरमीटर" → "स्मार्ट मीटर"
   s = s.replace(/समाटर\s*मीटर/g, 'स्मार्ट मीटर');

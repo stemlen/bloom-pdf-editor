@@ -20,8 +20,7 @@
 
 import { parsePDF, getPageContentBytes, resolveRef, getResource } from '../parser/parser';
 import { interpretPage, type DisplayItem, type TextRun, type PathItem, type ImageItem, type FormItem, type ShadingItem, type GlyphPosition, type ClipPathNode } from '../content/interpreter';
-import { buildDocumentFlow, buildFlowDrawIndex, type DocumentFlow, type TextLine } from '../flow';
-import type { FlowGlyphDraw } from '../flow/flow-draw';
+import { buildDocumentFlow, type DocumentFlow, type TextLine } from '../flow';
 import { loadPageFonts, type FontData } from '../fonts/font-parser';
 import { isTrueTypeFontData } from '../fonts/truetype-parser';
 import { getCSSFontFamily, getStandardFont } from '../fonts/standard14';
@@ -168,8 +167,6 @@ export async function renderPageToCanvas(
     await prepareType3Images(fonts, objects);
   }
 
-  const flowDraw = buildFlowDrawIndex(documentFlow.lines, fonts);
-  const drawnJustifiedRuns = new Set<TextRun>();
   const softMaskMap = await buildSoftMaskMap(interpreted.displayList, page, objects, options);
 
   // Render display list
@@ -181,8 +178,8 @@ export async function renderPageToCanvas(
         if (renderPaths) drawPath(ctx, item, softMaskMap);
         break;
       case 'text':
-        if (renderText) {
-          drawTextRunWithFlow(ctx, item, fonts, flowDraw, drawnJustifiedRuns, softMaskMap);
+        if (renderText && !item.invisible) {
+          drawTextRun(ctx, item, fonts, softMaskMap);
         }
         break;
       case 'image':
@@ -321,7 +318,7 @@ export async function renderPageToCanvas(
             const item = annotInterpreted.displayList[j];
             switch (item.type) {
               case 'path': if (renderPaths) drawPath(ctx, item); break;
-              case 'text': if (renderText) drawTextRun(ctx, item, annotFonts); break;
+              case 'text': if (renderText && !item.invisible) drawTextRun(ctx, item, annotFonts); break;
               case 'image': if (renderImages) await drawImage(ctx, item, mockPage, objects); break;
               case 'form': await drawFormItem(ctx, item, mockPage, objects, options); break;
               case 'shading': if (renderImages) drawShadingItem(ctx, item, mockPage, objects); break;
@@ -578,7 +575,16 @@ function drawPath(
     if (item.paintType === 'stroke' || item.paintType === 'both') {
       if (item.strokeColor) {
         ctx.strokeStyle = rgbToCSSColor(item.strokeColor, item.strokeAlpha);
-        ctx.lineWidth = item.lineWidth;
+        // Hairlines stay visible: never thinner than most of a screen pixel.
+        const { a, b, c, d } = ctx.getTransform();
+        ctx.lineWidth = Math.max(item.lineWidth, 0.7 / (Math.sqrt(Math.abs(a * d - b * c)) || 1));
+        ctx.lineCap = (['butt', 'round', 'square'] as const)[item.lineCap ?? 0] ?? 'butt';
+        ctx.lineJoin = (['miter', 'round', 'bevel'] as const)[item.lineJoin ?? 0] ?? 'miter';
+        ctx.miterLimit = item.miterLimit || 10;
+        if (item.dash?.some((v) => v > 0)) {
+          ctx.setLineDash(item.dash);
+          ctx.lineDashOffset = item.dashPhase ?? 0;
+        }
         ctx.stroke();
       }
     }
@@ -612,230 +618,8 @@ function isDingbatOrSymbolFamily(baseFont: string): boolean {
   return lower.includes('zapf') || lower.includes('dingbat') || lower === 'symbol' || lower.endsWith('symbol');
 }
 
-type FlowDrawIndex = ReturnType<typeof buildFlowDrawIndex>;
-
-function drawTextRunWithFlow(
-  ctx: CanvasRenderingContext2D,
-  run: TextRun,
-  fonts: Map<string, FontData>,
-  flowDraw: FlowDrawIndex,
-  drawnJustifiedRuns: Set<TextRun>,
-  maskMap: Map<PDFDict, HTMLCanvasElement> = new Map(),
-): void {
-  if (drawnJustifiedRuns.has(run)) return;
-
-  const line = flowDraw.runToLine.get(run);
-  if (line && flowDraw.justifiedLines.has(line)) {
-    drawJustifiedTextLine(ctx, line, flowDraw, fonts, drawnJustifiedRuns, maskMap);
-    return;
-  }
-
-  drawTextRun(ctx, run, fonts, maskMap);
-}
-
-function drawJustifiedTextLine(
-  ctx: CanvasRenderingContext2D,
-  line: TextLine,
-  flowDraw: FlowDrawIndex,
-  fonts: Map<string, FontData>,
-  drawnJustifiedRuns: Set<TextRun>,
-  maskMap: Map<PDFDict, HTMLCanvasElement> = new Map(),
-): void {
-  const drawMap = flowDraw.drawMaps.get(line);
-  if (!drawMap) {
-    for (let r = 0; r < line.runs.length; r++) {
-      drawTextRun(ctx, line.runs[r], fonts, maskMap);
-      drawnJustifiedRuns.add(line.runs[r]);
-    }
-    return;
-  }
-
-  for (let r = 0; r < line.runs.length; r++) {
-    const run = line.runs[r];
-    const positions = drawMap.get(run);
-    if (positions && positions.length > 0) {
-      drawTextRunAtPositions(ctx, run, fonts, positions, maskMap);
-    } else {
-      drawTextRun(ctx, run, fonts, maskMap);
-    }
-    drawnJustifiedRuns.add(run);
-  }
-}
-
-function drawTextRunAtPositions(
-  ctx: CanvasRenderingContext2D,
-  run: TextRun,
-  fonts: Map<string, FontData>,
-  positions: FlowGlyphDraw[],
-  maskMap: Map<PDFDict, HTMLCanvasElement> = new Map(),
-): void {
-  if (positions.length === 0) return;
-
-  const bounds = { x: run.x, y: run.y, width: run.width, height: run.height };
-  drawWithSoftMask(ctx, run.softMask, maskMap, bounds, () => {
-    ctx.save();
-    ctx.globalCompositeOperation = toCanvasBlendMode(run.blendMode);
-    applyClipPaths(ctx, run.clipPaths, bounds);
-
-    const fontData = fonts.get(run.fontName);
-    const fillColor = rgbToCSSColor(run.fillColor, run.fillAlpha);
-    const { family, weight, style } = getCanvasFontProperties(run.fontName, fontData);
-    ctx.fillStyle = fillColor;
-
-    if (usesGlyphOutlines(fontData)) {
-      // Exact embedded glyphs at their own PDF positions — no substitute-font
-      // width mismatch for flow positions to compensate.
-      drawOutlineRun(ctx, run, fontData, family, weight, style, fillColor);
-    } else if (fontData?.charProcs) {
-      // Type3 — must draw glyph-by-glyph
-      for (let i = 0; i < positions.length; i++) {
-        const glyph = positions[i].glyph;
-        if (glyph.unicode === ' ' || glyph.unicode === '\u00A0') continue;
-        const charName = type3CharName(fontData, glyph.charCode ?? glyph.unicode.charCodeAt(0));
-        if (charName) {
-          drawType3Glyph(
-            ctx, fontData, charName, positions[i].x, positions[i].f, run.fontSize
-          );
-        } else {
-          drawGlyph(ctx, glyph, run, family, weight, style, fillColor, positions[i].x, positions[i].f);
-        }
-      }
-    } else {
-      // Group glyphs into chunks; split on whitespace OR large/negative TJ gaps.
-      type Chunk = { start: number; end: number; text: string };
-      const chunks: Chunk[] = [];
-      let ci = 0;
-      const gapFrac = CHUNK_GAP_FRAC;
-
-      while (ci < positions.length) {
-        if (positions[ci].glyph.unicode === ' ' || positions[ci].glyph.unicode === '\u00A0') {
-          ci++;
-          continue;
-        }
-        const start = ci;
-        let text = positions[ci].glyph.unicode;
-        ci++;
-        while (
-          ci < positions.length &&
-          positions[ci].glyph.unicode !== ' ' &&
-          positions[ci].glyph.unicode !== '\u00A0'
-        ) {
-          const prev = positions[ci - 1];
-          const cur = positions[ci];
-          const gap = cur.x - (prev.x + prev.glyph.width);
-          const fs = cur.glyph.fontSize || run.fontSize || 12;
-          const isIndic =
-            hasIndicText(cur.glyph.unicode) ||
-            hasIndicText(prev.glyph.unicode) ||
-            isIndicCombiningChar(cur.glyph.unicode) ||
-            isIndicCombiningChar(prev.glyph.unicode);
-
-          if (isIndic) {
-            // Never split inside an Indic word across intra-word kerning/vowel gaps
-            if (gap > fs * 1.5) break;
-          } else {
-            if (gap > fs * gapFrac || gap < -fs * 0.02) break;
-          }
-          text += cur.glyph.unicode;
-          ci++;
-        }
-        if (text.length > 0) {
-          chunks.push({ start, end: ci, text });
-        }
-      }
-
-      const nextDrawable = (from: number): number => {
-        for (let i = from; i < positions.length; i++) {
-          const u = positions[i].glyph.unicode;
-          if (u !== ' ' && u !== '\u00A0') return i;
-        }
-        return -1;
-      };
-
-      for (const chunk of chunks) {
-        const firstPos = positions[chunk.start];
-        const { tRm } = firstPos.glyph;
-        const effFontSize = Math.sqrt(tRm.c * tRm.c + tRm.d * tRm.d);
-        if (effFontSize < 0.1) continue;
-
-        let originX = firstPos.x;
-        const isIndic = hasIndicText(chunk.text);
-        if (isIndic) {
-          let minX = Infinity;
-          for (let i = chunk.start; i < chunk.end; i++) {
-            if (positions[i].x < minX) minX = positions[i].x;
-          }
-          if (minX < Infinity) originX = minX;
-        }
-
-        let pdfSpan = chunkPdfSpan(
-          i => positions[i].x,
-          i => positions[i].glyph.width,
-          i => positions[i].glyph.fontSize || run.fontSize || 12,
-          chunk.start,
-          chunk.end,
-          positions.length,
-          nextDrawable,
-        );
-
-        if (isIndic && originX < firstPos.x) {
-          pdfSpan += (firstPos.x - originX);
-        }
-
-        ctx.save();
-        ctx.transform(
-          tRm.a / effFontSize, tRm.b / effFontSize,
-          tRm.c / effFontSize, tRm.d / effFontSize,
-          originX, firstPos.f,
-        );
-        ctx.scale(1, -1);
-
-        if (isBulletOnlyText(chunk.text)) {
-          fillBulletDot(ctx, effFontSize, pdfSpan, fillColor);
-          ctx.restore();
-          continue;
-        }
-
-        ctx.font = `${style} ${weight} ${effFontSize}px ${family}`;
-
-        const drawText = normalizeIndicText(chunk.text);
-        if (pdfSpan > 0.5 && drawText.length > 0) {
-          const browserWidth = ctx.measureText(drawText).width;
-          if (browserWidth > 0.1) {
-            const hScale = Math.abs(tRm.a) / effFontSize;
-            const expectedWidth = pdfSpan / (hScale || 1);
-            let ratio = expectedWidth / browserWidth;
-            // Clamp extreme ratios from missing FontFace / bad widths.
-            ratio = Math.max(0.4, Math.min(2.5, ratio));
-            if (Math.abs(ratio - 1) > 0.005) {
-              ctx.scale(ratio, 1);
-            }
-          }
-        }
-
-        ctx.fillText(drawText, 0, 0);
-
-        if (run.isUnderline) {
-          const underlineY = effFontSize * 0.15;
-          const underlineThickness = Math.max(1, effFontSize * 0.05);
-          const charWidth = ctx.measureText(chunk.text).width;
-          ctx.beginPath();
-          ctx.moveTo(0, underlineY);
-          ctx.lineTo(charWidth, underlineY);
-          ctx.lineWidth = underlineThickness;
-          ctx.strokeStyle = fillColor;
-          ctx.stroke();
-        }
-
-        ctx.restore();
-      }
-    }
-
-    ctx.restore();
-  });
-}
-
 import { drawType3Glyph, prepareType3Images, type3CharName } from './type3';
+import { webFontBytes } from '../fonts/font-repair';
 import { drawOutlineGlyph, outlineGlyphId, usesGlyphOutlines } from './glyph-outlines';
 
 function drawTextRun(
@@ -1374,8 +1158,14 @@ async function drawImage(
   const bounds = { x: item.x, y: item.y, width: item.width, height: item.height };
 
   try {
+    let pixels = decoded.data;
+    if (decoded.stencil && item.fillColor?.some((c) => c > 0)) {
+      const [r, g, b] = item.fillColor.map((c) => Math.round(c * 255));
+      pixels = new Uint8ClampedArray(pixels);
+      for (let k = 0; k < pixels.length; k += 4) { pixels[k] = r; pixels[k + 1] = g; pixels[k + 2] = b; }
+    }
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const imageData = new ImageData(decoded.data as any, decoded.width, decoded.height);
+    const imageData = new ImageData(pixels as any, decoded.width, decoded.height);
 
     drawWithSoftMask(ctx, item.softMask, maskMap, bounds, () => {
       ctx.save();
@@ -1392,6 +1182,8 @@ async function drawImage(
       const tmpCtx = tmpCanvas.getContext('2d')!;
       tmpCtx.putImageData(imageData, 0, 0);
 
+      ctx.globalAlpha *= item.fillAlpha ?? 1;
+      ctx.imageSmoothingQuality = 'high';
       ctx.scale(1 / decoded.width, -1 / decoded.height);
       ctx.translate(0, -decoded.height);
       ctx.drawImage(tmpCanvas, 0, 0);
@@ -1434,64 +1226,55 @@ export async function renderAllPages(
 
 /** Successfully registered embedded FontFace family names. */
 const loadedFontFaces = new Set<string>();
-/** Family names that failed to load (avoid retrying on every frame). */
-const failedFontFaces = new Set<string>();
+
+/**
+ * Bytes registered per family name. Writers reuse subset names (LibreOffice
+ * calls the first font BAAAAA+… in every file), so opening another document
+ * must replace the previous document's letters.
+ */
+const registeredFonts = new Map<string, { source: Uint8Array; face: FontFace | null }>();
+
+const sameBytes = (a: Uint8Array, b: Uint8Array) =>
+  a === b || (a.length === b.length && a.every((v, i) => v === b[i]));
 
 async function registerEmbeddedFonts(fonts: Map<string, FontData>): Promise<void> {
-  const promises: Promise<void>[] = [];
-  const registered = new Set<string>();
-
-  for (const [, fontData] of fonts.entries()) {
+  const jobs: Promise<void>[] = [];
+  const seen = new Set<string>();
+  for (const fontData of fonts.values()) {
     if (!fontData.fontBytes || !fontData.baseFont) continue;
     if (!isTrueTypeFontData(fontData.fontBytes)) continue;
     // Symbol/ZapfDingbats: canvas uses system symbol fonts + remapped Unicode
     if (isDingbatOrSymbolFamily(fontData.baseFont)) continue;
 
-    const names = new Set<string>();
-    names.add(fontData.baseFont);
-    const stripped = stripFontSubsetPrefix(fontData.baseFont);
-    if (stripped) names.add(stripped);
-    const cssName = cssFontFamilyName(fontData.baseFont);
-    if (cssName) names.add(cssName);
-
+    const names = new Set([
+      fontData.baseFont, stripFontSubsetPrefix(fontData.baseFont), cssFontFamilyName(fontData.baseFont),
+    ]);
     for (const familyName of names) {
-      if (
-        registered.has(familyName) ||
-        loadedFontFaces.has(familyName) ||
-        failedFontFaces.has(familyName)
-      ) {
-        continue;
-      }
-
-      registered.add(familyName);
-
+      if (!familyName || seen.has(familyName)) continue;
+      seen.add(familyName);
+      const known = registeredFonts.get(familyName);
+      if (known && sameBytes(known.source, fontData.fontBytes)) continue;
+      if (known?.face) document.fonts.delete(known.face);
+      loadedFontFaces.delete(familyName);
+      const entry: { source: Uint8Array; face: FontFace | null } = { source: fontData.fontBytes, face: null };
+      registeredFonts.set(familyName, entry);
       // Always register embedded bytes. document.fonts.check() is a false
-      // positive for names like "Times New Roman" / "Calibri" and would skip
-      // loading the PDF's bold subset, then mark the face "ready" at weight
-      // normal — certificate labels render regular.
-      try {
-        const fontFace = new FontFace(familyName, fontData.fontBytes.buffer.slice(
-          fontData.fontBytes.byteOffset,
-          fontData.fontBytes.byteOffset + fontData.fontBytes.byteLength,
-        ) as ArrayBuffer);
-        const p = fontFace.load().then((loadedFace) => {
-          document.fonts.add(loadedFace);
+      // positive for names like "Times New Roman" / "Calibri".
+      jobs.push((async () => {
+        try {
+          const face = new FontFace(familyName, webFontBytes(fontData)!.slice().buffer as ArrayBuffer);
+          await face.load();
+          if (registeredFonts.get(familyName) !== entry) return; // replaced meanwhile
+          entry.face = face;
+          document.fonts.add(face);
           loadedFontFaces.add(familyName);
-        }).catch((e) => {
-          failedFontFaces.add(familyName);
+        } catch (e) {
           console.debug?.(`[Renderer] Embedded font face not loaded for "${familyName}", using system fallback:`, e);
-        });
-        promises.push(p);
-      } catch (e) {
-        failedFontFaces.add(familyName);
-        console.debug?.(`[Renderer] Failed to construct font face for "${familyName}":`, e);
-      }
+        }
+      })());
     }
   }
-
-  if (promises.length > 0) {
-    await Promise.all(promises);
-  }
+  await Promise.all(jobs);
 }
 
 // ─── Canvas Pool ────────────────────────────────────────────────────────────
@@ -1624,7 +1407,7 @@ async function drawFormXObject(
         if (renderPaths) drawPath(targetCtx, item);
         break;
       case 'text':
-        if (renderText) drawTextRun(targetCtx, item, formFonts);
+        if (renderText && !item.invisible) drawTextRun(targetCtx, item, formFonts);
         break;
       case 'image':
         if (renderImages) await drawImage(targetCtx, item, formPageMock, objects);

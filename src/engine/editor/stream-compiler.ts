@@ -194,8 +194,13 @@ export function serializeIndirectObject(
 function formatNumber(value: number): string {
   if (Number.isInteger(value)) return value.toString();
 
-  // Use up to 5 decimal places, stripping trailing zeros
-  let str = value.toFixed(5);
+  // Numbers read from the file go back exactly as they were: rounding a page
+  // scale like .23999999 is enough to shift hairlines across the whole page.
+  const exact = String(value);
+  if (!exact.includes('e') && exact.length - exact.indexOf('.') <= 11) return exact;
+
+  // Computed values: up to 7 decimal places, stripping trailing zeros
+  let str = value.toFixed(7);
   // Remove trailing zeros after decimal point
   if (str.includes('.')) {
     str = str.replace(/0+$/, '');

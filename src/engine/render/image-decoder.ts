@@ -1,331 +1,316 @@
 /**
  * PDF Image Decoder
  *
- * Decodes PDF image XObjects into ImageData for canvas rendering.
- * Handles:
- *   - DeviceRGB, DeviceGray, DeviceCMYK color spaces
- *   - Indexed (palette) images
- *   - Image masks and stencil masks
- *   - Soft masks (SMask)
- *   - DCTDecode (JPEG) — delegates to browser
- *   - Various bits-per-component (1, 2, 4, 8, 16)
+ * Turns image XObjects into RGBA pixels: every filter (JPEG, JPEG 2000, CCITT
+ * fax, JBIG2 and plain samples), every depth (1–16 bits), any colour space,
+ * and transparency from /SMask, /Mask (stencil or colour key) and stencil images.
  */
 
-import {
-  PDFArray,
-  PDFDict,
-  PDFName,
-  PDFNumber,
-  PDFObject,
-  PDFStream,
-} from '../types';
+import { PDFArray, PDFDict, PDFName, PDFObject, PDFStream } from '../types';
 import { resolveRef } from '../parser/parser';
-import { parseColorSpace, type ColorSpace, type RGBColor } from './color-space';
-
-// ─── Image decoding ─────────────────────────────────────────────────────────
+import { parseColorSpace, type ColorSpace } from './color-space';
+import { decodeCcitt, decodeJbig2, decodeJpegSamples, decodeJpx, type RawImage } from './image-codecs';
 
 export interface DecodedImage {
   /** RGBA pixel data */
   data: Uint8ClampedArray;
   width: number;
   height: number;
+  /** A stencil (/ImageMask): paint the opaque pixels in the current fill colour. */
+  stencil?: boolean;
 }
 
-/**
- * Decode a PDF Image XObject into RGBA pixel data.
- */
+type Objects = Map<string, PDFObject>;
+
+/** Decoded pictures are reused while a page is redrawn (zooming, editing). */
+const recent = new Map<PDFStream, { raw: Uint8Array; image: DecodedImage }>();
+const RECENT_PIXELS = 24_000_000;
+
+/** Decode a PDF Image XObject into RGBA pixel data. Don't change the returned pixels. */
 export async function decodeImage(
-  imageStream: PDFStream,
-  objects: Map<string, PDFObject>,
+  imageStream: PDFStream, objects: Objects, { alpha = true }: { alpha?: boolean } = {},
 ): Promise<DecodedImage | null> {
-  const dict = imageStream.dict;
+  if (!alpha) return decode(imageStream, objects, false);
+  const known = recent.get(imageStream);
+  if (known && known.raw === imageStream.rawBytes) {
+    recent.delete(imageStream);
+    recent.set(imageStream, known);
+    return known.image;
+  }
+  const image = await decode(imageStream, objects);
+  if (image) {
+    recent.set(imageStream, { raw: imageStream.rawBytes, image });
+    let pixels = 0;
+    for (const { image: i } of recent.values()) pixels += i.width * i.height;
+    for (const [key, { image: i }] of recent) {
+      if (pixels <= RECENT_PIXELS || key === imageStream) break;
+      recent.delete(key);
+      pixels -= i.width * i.height;
+    }
+  }
+  return image;
+}
+
+async function decode(stream: PDFStream, objects: Objects, masks = true): Promise<DecodedImage | null> {
+  const { dict } = stream;
   const width = dict.getNumber('Width') ?? dict.getNumber('W') ?? 0;
   const height = dict.getNumber('Height') ?? dict.getNumber('H') ?? 0;
-
   if (width <= 0 || height <= 0) return null;
 
-  const bpc = dict.getNumber('BitsPerComponent') ?? dict.getNumber('BPC') ?? 8;
-  const isImageMask = dict.getBool('ImageMask') ?? dict.getBool('IM') ?? false;
+  if (dict.getBool('ImageMask') ?? dict.getBool('IM') ?? false) return decodeStencil(stream, width, height, objects);
 
-  // Check if it's a JPEG (DCTDecode) — let the browser decode it
-  const filters = imageStream.getFilters();
-  if (filters.includes('DCTDecode') || filters.includes('DCT')) {
-    // Use getBytes() because if there was FlateDecode+DCTDecode,
-    // our parser already applied Flate — getBytes() gives us the JPEG data
-    return decodeJPEG(imageStream.getBytes(), width, height);
-  }
-
-  // Get decoded stream bytes
-  const imageBytes = imageStream.getBytes();
-
-  if (isImageMask) {
-    return decodeImageMask(imageBytes, width, height, bpc);
-  }
-
-  // Parse color space
   const csObj = dict.get('ColorSpace') ?? dict.get('CS');
-  let colorSpace: ColorSpace;
-  if (csObj) {
-    colorSpace = parseColorSpace(csObj, objects);
-  } else {
-    colorSpace = { name: 'DeviceRGB', numComponents: 3, toRGB: (c) => [c[0], c[1], c[2]] };
+  const softMask = resolveRef(dict.get('SMask') ?? null!, objects);
+  const mask = resolveRef(dict.get('Mask') ?? null!, objects);
+  const keyed = !(softMask instanceof PDFStream) && mask instanceof PDFArray;
+
+  let image: DecodedImage | null = null;
+  if (/^DCT/.test(lastFilter(stream)) && !keyed && !decodeArray(dict)
+    && [1, 3].includes(jpegComponents(stream.getBytes())) && plainColor(csObj, objects)) {
+    image = await decodeJpegInBrowser(stream.getBytes());
   }
+  image ??= await decodeSamples(stream, width, height, csObj, keyed ? (mask as PDFArray).asNumbers() : null, objects);
+  if (!image) return null;
 
-  // Parse Decode array (maps raw values to color component range)
-  const decodeArr = dict.getArray('Decode') ?? dict.getArray('D');
-  const decode = decodeArr ? decodeArr.asNumbers() : getDefaultDecode(colorSpace.numComponents, bpc);
+  if (!masks) return image;
+  if (softMask instanceof PDFStream) {
+    const alpha = await decode(softMask, objects);
+    if (alpha) return withAlpha(image, alpha, 0, matteOf(softMask, csObj, objects));
+  } else if (mask instanceof PDFStream) {
+    const w = mask.dict.getNumber('Width') ?? 0;
+    const h = mask.dict.getNumber('Height') ?? 0;
+    const alpha = w > 0 && h > 0 ? await decodeStencil(mask, w, h, objects) : null;
+    if (alpha) return withAlpha(image, alpha, 3, null);
+  }
+  return image;
+}
 
-  // Handle soft mask
-  let smaskData: Uint8Array | null = null;
-  const smaskRef = dict.get('SMask');
-  if (smaskRef) {
-    const smask = resolveRef(smaskRef, objects);
-    if (smask instanceof PDFStream) {
-      smaskData = smask.getBytes();
+const lastFilter = (stream: PDFStream) => stream.getFilters().at(-1) ?? '';
+
+function decodeArray(dict: PDFDict): number[] | null {
+  const arr = dict.getArray('Decode') ?? dict.getArray('D');
+  return arr && arr.length >= 2 ? arr.asNumbers() : null;
+}
+
+/** Colour spaces whose JPEGs the browser shows correctly. */
+function plainColor(cs: PDFObject | undefined, objects: Objects): boolean {
+  if (!cs) return true;
+  const { name, numComponents } = parseColorSpace(cs, objects);
+  return (numComponents === 3 && name !== 'Lab') || name === 'DeviceGray' || name === 'CalGray' || /^ICC/.test(name);
+}
+
+function depthOf(dict: PDFDict): number {
+  return dict.getNumber('BitsPerComponent') ?? dict.getNumber('BPC') ?? 8;
+}
+
+/** Undo the image filter. `bits` is the depth of the returned samples. */
+async function readSamples(
+  stream: PDFStream, width: number, height: number, cs: ColorSpace | null, objects: Objects,
+): Promise<RawImage & { bits: number }> {
+  const bytes = stream.getBytes();
+  const params = resolveRef(
+    (() => { const p = resolveRef(stream.dict.get('DecodeParms') ?? null!, objects); return p instanceof PDFArray ? p.get(p.length - 1) ?? null! : p; })(),
+    objects,
+  );
+  const dict = params instanceof PDFDict ? params : null;
+  switch (lastFilter(stream)) {
+    case 'DCTDecode': case 'DCT': {
+      const jpeg = await decodeJpegSamples(bytes, dict?.getNumber('ColorTransform') ?? -1);
+      return { ...jpeg, bits: 8 };
+    }
+    case 'JPXDecode':
+      return { ...(await decodeJpx(bytes, cs?.name === 'Indexed')), bits: 8 };
+    case 'CCITTFaxDecode': case 'CCF':
+      return { data: await decodeCcitt(bytes, width, height, dict), width, height, components: 1, bits: 1 };
+    case 'JBIG2Decode': {
+      const globals = resolveRef(dict?.get('JBIG2Globals') ?? null!, objects);
+      return { data: await decodeJbig2(bytes, width, height, globals instanceof PDFStream ? globals.getBytes() : null), width, height, components: 1, bits: 1 };
+    }
+    default:
+      return { data: bytes, width, height, components: cs?.numComponents ?? 1, bits: depthOf(stream.dict) };
+  }
+}
+
+/** Samples of every row, most significant bit first; rows start on whole bytes. 16-bit values keep the high byte. */
+function unpack({ data, width, height, components, bits }: RawImage & { bits: number }): Uint8Array | Uint8ClampedArray {
+  if (bits === 8) return data;
+  const perRow = width * components;
+  const out = new Uint8Array(perRow * height);
+  if (bits === 16) {
+    for (let i = 0; i < out.length; i++) out[i] = data[i * 2] ?? 0;
+    return out;
+  }
+  const stride = Math.ceil((perRow * bits) / 8);
+  const top = (1 << bits) - 1;
+  for (let y = 0, o = 0; y < height; y++) {
+    const row = y * stride;
+    for (let x = 0, bit = 0; x < perRow; x++, bit += bits) {
+      out[o++] = ((data[row + (bit >> 3)] ?? 0) >> (8 - bits - (bit & 7))) & top;
     }
   }
-
-  // Decode pixels
-  const rgba = new Uint8ClampedArray(width * height * 4);
-  const numComponents = colorSpace.numComponents;
-
-  if (bpc === 8 && numComponents === 3 && colorSpace.name === 'DeviceRGB') {
-    // Fast path: 8-bit RGB
-    decodeRGB8(imageBytes, rgba, width, height, decode, smaskData);
-  } else if (bpc === 8 && numComponents === 1 && colorSpace.name === 'DeviceGray') {
-    // Fast path: 8-bit Grayscale
-    decodeGray8(imageBytes, rgba, width, height, decode, smaskData);
-  } else if (bpc === 8 && numComponents === 4 && colorSpace.name === 'DeviceCMYK') {
-    // Fast path: 8-bit CMYK
-    decodeCMYK8(imageBytes, rgba, width, height, decode, smaskData);
-  } else {
-    // Generic path: handles all BPC/color space combinations
-    decodeGeneric(imageBytes, rgba, width, height, bpc, numComponents, colorSpace, decode, smaskData);
-  }
-
-  return { data: rgba, width, height };
+  return out;
 }
 
-// ─── Fast path decoders ─────────────────────────────────────────────────────
-
-function decodeRGB8(
-  src: Uint8Array, dst: Uint8ClampedArray,
-  w: number, h: number, decode: number[],
-  smask: Uint8Array | null,
-): void {
-  const [dMin0, dMax0, dMin1, dMax1, dMin2, dMax2] = decode;
-  const needsDecode = dMin0 !== 0 || dMax0 !== 1 || dMin1 !== 0 || dMax1 !== 1 || dMin2 !== 0 || dMax2 !== 1;
-
-  for (let i = 0, j = 0, k = 0; i < w * h; i++, j += 3, k += 4) {
-    let r = src[j] ?? 0;
-    let g = src[j + 1] ?? 0;
-    let b = src[j + 2] ?? 0;
-
-    if (needsDecode) {
-      r = Math.round((dMin0 + (r / 255) * (dMax0 - dMin0)) * 255);
-      g = Math.round((dMin1 + (g / 255) * (dMax1 - dMin1)) * 255);
-      b = Math.round((dMin2 + (b / 255) * (dMax2 - dMin2)) * 255);
-    }
-
-    dst[k] = r;
-    dst[k + 1] = g;
-    dst[k + 2] = b;
-    dst[k + 3] = smask ? (smask[i] ?? 255) : 255;
-  }
+const DEVICE_BY_COMPONENTS: Record<number, ColorSpace> = {};
+function deviceSpace(components: number): ColorSpace {
+  return DEVICE_BY_COMPONENTS[components] ??= parseColorSpace(
+    new PDFName(components >= 4 ? 'DeviceCMYK' : components >= 3 ? 'DeviceRGB' : 'DeviceGray'), new Map());
 }
 
-function decodeGray8(
-  src: Uint8Array, dst: Uint8ClampedArray,
-  w: number, h: number, decode: number[],
-  smask: Uint8Array | null,
-): void {
-  const [dMin, dMax] = decode;
-
-  for (let i = 0, k = 0; i < w * h; i++, k += 4) {
-    let gray = src[i] ?? 0;
-    if (dMin !== 0 || dMax !== 1) {
-      gray = Math.round((dMin + (gray / 255) * (dMax - dMin)) * 255);
-    }
-    dst[k] = gray;
-    dst[k + 1] = gray;
-    dst[k + 2] = gray;
-    dst[k + 3] = smask ? (smask[i] ?? 255) : 255;
-  }
-}
-
-function decodeCMYK8(
-  src: Uint8Array, dst: Uint8ClampedArray,
-  w: number, h: number, decode: number[],
-  smask: Uint8Array | null,
-): void {
-  for (let i = 0, j = 0, k = 0; i < w * h; i++, j += 4, k += 4) {
-    let c = (src[j] ?? 0) / 255;
-    let m = (src[j + 1] ?? 0) / 255;
-    let y = (src[j + 2] ?? 0) / 255;
-    let kk = (src[j + 3] ?? 0) / 255;
-
-    // Apply decode array
-    c = decode[0] + c * (decode[1] - decode[0]);
-    m = decode[2] + m * (decode[3] - decode[2]);
-    y = decode[4] + y * (decode[5] - decode[4]);
-    kk = decode[6] + kk * (decode[7] - decode[6]);
-
-    // CMYK → RGB
-    const r = (1 - c) * (1 - kk);
-    const g = (1 - m) * (1 - kk);
-    const b = (1 - y) * (1 - kk);
-
-    dst[k] = Math.round(r * 255);
-    dst[k + 1] = Math.round(g * 255);
-    dst[k + 2] = Math.round(b * 255);
-    dst[k + 3] = smask ? (smask[i] ?? 255) : 255;
-  }
-}
-
-// ─── Generic decoder ────────────────────────────────────────────────────────
-
-function decodeGeneric(
-  src: Uint8Array, dst: Uint8ClampedArray,
-  w: number, h: number, bpc: number,
-  numComponents: number, colorSpace: ColorSpace,
-  decode: number[], smask: Uint8Array | null,
-): void {
-  const maxVal = (1 << bpc) - 1;
-  const reader = new BitReader(src);
-
-  for (let i = 0, k = 0; i < w * h; i++, k += 4) {
-    const components: number[] = [];
-
-    for (let c = 0; c < numComponents; c++) {
-      const raw = reader.readBits(bpc);
-      // Apply decode: interpolate raw value to [decode[2c], decode[2c+1]]
-      const dMin = decode[c * 2] ?? 0;
-      const dMax = decode[c * 2 + 1] ?? 1;
-      const normalized = dMin + (raw / maxVal) * (dMax - dMin);
-      components.push(normalized);
-    }
-
-    const rgb = colorSpace.toRGB(components);
-    dst[k] = Math.round(rgb[0] * 255);
-    dst[k + 1] = Math.round(rgb[1] * 255);
-    dst[k + 2] = Math.round(rgb[2] * 255);
-    dst[k + 3] = smask ? (smask[i] ?? 255) : 255;
-  }
-}
-
-// ─── Image mask ─────────────────────────────────────────────────────────────
-
-function decodeImageMask(
-  src: Uint8Array, w: number, h: number, bpc: number,
-): DecodedImage {
-  const rgba = new Uint8ClampedArray(w * h * 4);
-  const reader = new BitReader(src);
-
-  for (let i = 0, k = 0; i < w * h; i++, k += 4) {
-    const bit = reader.readBits(bpc);
-    // In an image mask: 1 = transparent (unmasked), 0 = opaque (masked/painted)
-    const alpha = bit === 0 ? 255 : 0;
-    dst_setPixel(rgba, k, 0, 0, 0, alpha);
-  }
-
-  return { data: rgba, width: w, height: h };
-}
-
-function dst_setPixel(dst: Uint8ClampedArray, k: number, r: number, g: number, b: number, a: number) {
-  dst[k] = r;
-  dst[k + 1] = g;
-  dst[k + 2] = b;
-  dst[k + 3] = a;
-}
-
-// ─── JPEG decoder (delegates to browser) ────────────────────────────────────
-
-async function decodeJPEG(
-  rawBytes: Uint8Array,
-  width: number,
-  height: number,
+async function decodeSamples(
+  stream: PDFStream, width: number, height: number, csObj: PDFObject | undefined, key: number[] | null, objects: Objects,
 ): Promise<DecodedImage | null> {
-  // In a browser environment, use createImageBitmap
-  if (typeof createImageBitmap !== 'undefined') {
-    try {
-      const blob = new Blob([rawBytes as unknown as BlobPart], { type: 'image/jpeg' });
-      const bitmap = await createImageBitmap(blob);
+  let cs = csObj ? parseColorSpace(csObj, objects) : null;
+  if (!cs && !/^(DCT|JPX)/.test(lastFilter(stream))) cs = deviceSpace(3);
+  let raw: RawImage & { bits: number };
+  try {
+    raw = await readSamples(stream, width, height, cs, objects);
+  } catch (e) {
+    console.warn('[Image] Could not decode an image:', e);
+    return null;
+  }
+  // JPEG 2000 can carry its own colours, with transparency as a further channel.
+  const ownAlpha = lastFilter(stream) === 'JPXDecode' && !cs && (raw.components === 2 || raw.components === 4);
+  if (!cs || cs.numComponents > raw.components) cs = deviceSpace(ownAlpha ? raw.components - 1 : raw.components);
 
-      // Save dimensions BEFORE closing the bitmap
-      const bw = bitmap.width;
-      const bh = bitmap.height;
+  const samples = unpack(raw);
+  const bits = Math.min(raw.bits, 8);
+  const top = (1 << bits) - 1;
+  const step = raw.components;
+  const n = cs.numComponents;
+  const decodeTo = decodeArray(stream.dict) ?? (cs.name === 'Indexed' ? [0, top] : null);
+  const at = (c: number, v: number) => (decodeTo ? decodeTo[c * 2] + (v / top) * (decodeTo[c * 2 + 1] - decodeTo[c * 2]) : v / top);
 
-      if (bw <= 0 || bh <= 0) {
-        bitmap.close();
-        return null;
+  const total = raw.width * raw.height;
+  const rgba = new Uint8ClampedArray(total * 4);
+  if (n === 1) {
+    const table = new Uint8ClampedArray((top + 1) * 3);
+    for (let v = 0; v <= top; v++) table.set(cs.toRGB([at(0, v)]).map((c) => c * 255), v * 3);
+    for (let i = 0, k = 0; i < total; i++, k += 4) {
+      const t = (samples[i * step] ?? 0) * 3;
+      rgba[k] = table[t]; rgba[k + 1] = table[t + 1]; rgba[k + 2] = table[t + 2]; rgba[k + 3] = 255;
+    }
+  } else if (n === 3 && cs.name === 'DeviceRGB' && bits === 8 && !decodeTo) {
+    for (let i = 0, j = 0, k = 0; i < total; i++, j += step, k += 4) {
+      rgba[k] = samples[j]; rgba[k + 1] = samples[j + 1]; rgba[k + 2] = samples[j + 2]; rgba[k + 3] = 255;
+    }
+  } else {
+    const color: number[] = new Array(n);
+    let last = -1;
+    for (let i = 0, j = 0, k = 0; i < total; i++, j += step, k += 4) {
+      // Neighbouring pixels are often the same colour.
+      let same = last >= 0;
+      for (let c = 0; same && c < n; c++) same = samples[j + c] === samples[last + c];
+      if (same) {
+        rgba[k] = rgba[k - 4]; rgba[k + 1] = rgba[k - 3]; rgba[k + 2] = rgba[k - 2];
+      } else {
+        for (let c = 0; c < n; c++) color[c] = at(c, samples[j + c] ?? 0);
+        const [r, g, b] = cs.toRGB(color);
+        rgba[k] = r * 255; rgba[k + 1] = g * 255; rgba[k + 2] = b * 255;
       }
-
-      // Draw to an offscreen canvas to get pixel data
-      const canvas = new OffscreenCanvas(bw, bh);
-      const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        bitmap.close();
-        return null;
-      }
-
-      ctx.drawImage(bitmap, 0, 0);
-      const imageData = ctx.getImageData(0, 0, bw, bh);
-      bitmap.close();
-
-      return {
-        data: imageData.data,
-        width: bw,
-        height: bh,
-      };
-    } catch {
-      return null;
+      rgba[k + 3] = 255;
+      last = j;
     }
   }
+  if (ownAlpha) for (let i = 0; i < total; i++) rgba[i * 4 + 3] = samples[i * step + step - 1];
 
-  // In Node.js / SSR environments, return null (not renderable)
-  return null;
-}
-
-// ─── Bit reader utility ─────────────────────────────────────────────────────
-
-class BitReader {
-  private data: Uint8Array;
-  private bytePos: number;
-  private bitPos: number;
-
-  constructor(data: Uint8Array) {
-    this.data = data;
-    this.bytePos = 0;
-    this.bitPos = 0;
-  }
-
-  readBits(count: number): number {
-    let value = 0;
-
-    for (let i = 0; i < count; i++) {
-      if (this.bytePos >= this.data.length) return value;
-
-      // Read MSB first
-      const bit = (this.data[this.bytePos] >> (7 - this.bitPos)) & 1;
-      value = (value << 1) | bit;
-
-      this.bitPos++;
-      if (this.bitPos >= 8) {
-        this.bitPos = 0;
-        this.bytePos++;
+  if (key && key.length >= n * 2) {
+    const shift = raw.bits === 16 ? 8 : 0;
+    for (let i = 0; i < total; i++) {
+      let hidden = true;
+      for (let c = 0; hidden && c < n; c++) {
+        const v = samples[i * step + c];
+        hidden = v >= key[c * 2] >> shift && v <= key[c * 2 + 1] >> shift;
       }
+      if (hidden) rgba[i * 4 + 3] = 0;
     }
-
-    return value;
   }
+  return { data: rgba, width: raw.width, height: raw.height };
 }
 
-// ─── Helpers ────────────────────────────────────────────────────────────────
-
-function getDefaultDecode(numComponents: number, bpc: number): number[] {
-  const decode: number[] = [];
-  for (let i = 0; i < numComponents; i++) {
-    decode.push(0, 1); // Default: [0 1] per component
+/** Stencils: a 0 sample paints (unless /Decode is [1 0]). */
+async function decodeStencil(stream: PDFStream, width: number, height: number, objects: Objects): Promise<DecodedImage | null> {
+  let samples: Uint8Array | Uint8ClampedArray;
+  try {
+    const raw = await readSamples(stream, width, height, null, objects);
+    samples = unpack({ ...raw, bits: raw.bits === 8 && !/^(DCT|JPX)/.test(lastFilter(stream)) ? 1 : raw.bits });
+  } catch (e) {
+    console.warn('[Image] Could not decode a stencil image:', e);
+    return null;
   }
-  return decode;
+  const paints = (decodeArray(stream.dict)?.[0] ?? 0) >= 1 ? 1 : 0;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  for (let i = 0; i < width * height; i++) if ((samples[i] ? 1 : 0) === paints) rgba[i * 4 + 3] = 255;
+  return { data: rgba, width, height, stencil: true };
+}
+
+function matteOf(softMask: PDFStream, cs: PDFObject | undefined, objects: Objects): number[] | null {
+  const matte = softMask.dict.getArray('Matte')?.asNumbers();
+  if (!matte) return null;
+  return (cs ? parseColorSpace(cs, objects) : deviceSpace(matte.length)).toRGB(matte).map((v) => v * 255);
+}
+
+/** Combine colour with a mask of any size; `channel` is where `mask` keeps its opacity. */
+function withAlpha(image: DecodedImage, mask: DecodedImage, channel: number, matte: number[] | null): DecodedImage {
+  const width = Math.max(image.width, mask.width);
+  const height = Math.max(image.height, mask.height);
+  const out = image.width === width && image.height === height ? new Uint8ClampedArray(image.data) : new Uint8ClampedArray(width * height * 4);
+  const smooth = mask.width < width || mask.height < height;
+  const alphaAt = (x: number, y: number) => mask.data[(Math.min(mask.height - 1, y) * mask.width + Math.min(mask.width - 1, x)) * 4 + channel];
+  for (let y = 0, k = 0; y < height; y++) {
+    const sy = Math.floor((y * image.height) / height) * image.width;
+    const my = Math.max(0, ((y + 0.5) * mask.height) / height - 0.5);
+    const y0 = Math.floor(my);
+    for (let x = 0; x < width; x++, k += 4) {
+      if (out.length !== image.data.length) {
+        const s = (sy + Math.floor((x * image.width) / width)) * 4;
+        out[k] = image.data[s]; out[k + 1] = image.data[s + 1]; out[k + 2] = image.data[s + 2];
+      }
+      let a: number;
+      if (smooth) {
+        const mx = Math.max(0, ((x + 0.5) * mask.width) / width - 0.5);
+        const x0 = Math.floor(mx);
+        const fx = mx - x0;
+        const fy = my - y0;
+        a = (alphaAt(x0, y0) * (1 - fx) + alphaAt(x0 + 1, y0) * fx) * (1 - fy) + (alphaAt(x0, y0 + 1) * (1 - fx) + alphaAt(x0 + 1, y0 + 1) * fx) * fy;
+      } else {
+        a = mask.data[(y * mask.width + x) * 4 + channel];
+      }
+      if (matte && a > 0) for (let c = 0; c < 3; c++) out[k + c] = matte[c] + ((out[k + c] - matte[c]) * 255) / a;
+      out[k + 3] = a;
+    }
+  }
+  return { data: out, width, height };
+}
+
+/** Number of colour components in a JPEG, or 0 if it can't be read. */
+export function jpegComponents(b: Uint8Array): number {
+  if (b[0] !== 0xff || b[1] !== 0xd8) return 0;
+  for (let i = 2; i + 9 < b.length;) {
+    if (b[i] !== 0xff) { i++; continue; }
+    const marker = b[i + 1];
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) return b[i + 9];
+    if (marker === 0xff || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) { i += marker === 0xff ? 1 : 2; continue; }
+    i += 2 + ((b[i + 2] << 8) | b[i + 3]);
+  }
+  return 0;
+}
+
+/** The browser's own decoder is the fastest; null when there is none (tests) or it refuses the file. */
+async function decodeJpegInBrowser(bytes: Uint8Array): Promise<DecodedImage | null> {
+  if (typeof createImageBitmap === 'undefined' || typeof OffscreenCanvas === 'undefined') return null;
+  try {
+    // PDF ignores the JPEG's own rotation tag and colour profile.
+    const bitmap = await createImageBitmap(new Blob([bytes as unknown as BlobPart], { type: 'image/jpeg' }), {
+      imageOrientation: 'none', colorSpaceConversion: 'none', premultiplyAlpha: 'none',
+    });
+    const { width, height } = bitmap;
+    const ctx = new OffscreenCanvas(width, height).getContext('2d');
+    if (!ctx || width <= 0 || height <= 0) { bitmap.close(); return null; }
+    ctx.drawImage(bitmap, 0, 0);
+    bitmap.close();
+    return { data: ctx.getImageData(0, 0, width, height).data, width, height };
+  } catch {
+    return null;
+  }
 }

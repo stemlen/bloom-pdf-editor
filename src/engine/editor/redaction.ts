@@ -10,13 +10,12 @@ import {
   PDFRef,
   type PDFDocumentData,
   type PDFObject,
+  type PDFPageInfo,
   type PDFRectangle,
 } from '../types';
 import { getPageContentBytes, resolveRef } from '../parser/parser';
-import { parseContentStream } from '../content/operator-lexer';
-import { interpretPage } from '../content/interpreter';
-import { compileInstructions } from './text-editor';
-import { updatePageContent, concatBytes } from './stream-compiler';
+import { updatePageContent, concatBytes, isolateGraphicsState } from './stream-compiler';
+import { redactContent } from './redact-content';
 import {
   createAnnotationDict,
   addAnnotationToPage,
@@ -113,6 +112,14 @@ export function markRedaction(
   return ref;
 }
 
+/** Every area marked and not applied yet. */
+export function listRedactionMarks(doc: PDFDocumentData): { pageIndex: number; ref: PDFRef; rect: Rect }[] {
+  return doc.pages.flatMap((page, pageIndex) => collectRedactRefs(page.dict, doc.objects).map(({ ref, dict }) => {
+    const [x0, y0, x1, y1] = (resolveRef(dict.get('Rect') ?? null!, doc.objects) as PDFArray).asNumbers();
+    return { pageIndex, ref, rect: { x: Math.min(x0, x1), y: Math.min(y0, y1), width: Math.abs(x1 - x0), height: Math.abs(y1 - y0) } };
+  }));
+}
+
 /**
  * Apply all Redact annotations on a page.
  */
@@ -153,71 +160,39 @@ export async function applyRedactions(
     }
   }
 
-  const contentBytes = getPageContentBytes(page, doc.objects);
-  const interpreted = interpretPage(contentBytes, page, doc.objects);
-  const instructions = parseContentStream(contentBytes);
+  let next = getNextObjNum(doc);
+  const mcids = new Set<number>();
+  const result = await redactContent(getPageContentBytes(page, doc.objects), page.resources, {
+    page,
+    objects: doc.objects,
+    rects: redactRects,
+    mcids,
+    alloc: (obj) => {
+      const ref = new PDFRef(next++, 0);
+      doc.objects.set(ref.toKey(), obj);
+      return ref;
+    },
+  });
+  page.resources = result.resources;
+  page.dict.set('Resources', result.resources);
 
-  const removeIndices = new Set<number>();
-  let removedRuns = 0;
-  for (const item of interpreted.displayList) {
-    if (item.type !== 'text') continue;
-    const run = item;
-    const runRect: Rect = {
-      x: run.x,
-      y: run.y - run.fontSize * 0.2,
-      width: Math.max(run.width, 1),
-      height: Math.max(run.fontSize * 1.2, 1),
-    };
-    if (redactRects.some(rr => rectsOverlap(runRect, rr))) {
-      removedRuns++;
-      for (const idx of run.sourceInstructionIndices ?? []) {
-        removeIndices.add(idx);
-      }
-      // Also remove surrounding BT/ET text block when possible
-      const indices = run.sourceInstructionIndices ?? [];
-      if (indices.length > 0) {
-        const mid = indices[0];
-        for (let i = mid; i >= 0; i--) {
-          if (instructions[i]?.operator === 'BT') { removeIndices.add(i); break; }
-          removeIndices.add(i);
-        }
-        for (let i = mid; i < instructions.length; i++) {
-          removeIndices.add(i);
-          if (instructions[i]?.operator === 'ET') break;
-        }
-      }
-    }
-  }
-
-  const sorted = Array.from(removeIndices).sort((a, b) => b - a);
-  let removedOperatorCount = 0;
-  for (const idx of sorted) {
-    if (idx >= 0 && idx < instructions.length) {
-      instructions.splice(idx, 1);
-      removedOperatorCount++;
-    }
-  }
-
-  let bytes = compileInstructions(instructions);
-
-  const fillParts: string[] = ['\nq', '0 0 0 rg'];
-  for (const r of redactRects) {
-    fillParts.push(`${r.x} ${r.y} ${r.width} ${r.height} re f`);
-  }
-  fillParts.push('Q\n');
-  bytes = concatBytes(bytes, new TextEncoder().encode(fillParts.join('\n')));
-
-  await updatePageContent(page.contentRefs, bytes, doc.objects);
+  const boxes = redactRects.map(r => `${r.x} ${r.y} ${r.width} ${r.height} re f`);
+  await updatePageContent(page.contentRefs, concatBytes(
+    isolateGraphicsState(result.bytes),
+    new TextEncoder().encode(`\nq\n0 0 0 rg\n${boxes.join('\n')}\nQ\n`),
+  ), doc.objects);
 
   for (const { ref } of redactRefs) {
     removeAnnotationFromPage(page.dict, ref, doc.objects);
     doc.objects.delete(ref.toKey());
   }
+  removeCoveredAnnotations(doc, page, redactRects);
+  if (mcids.size > 0) removeSpokenText(doc, page.ref, mcids);
 
   return {
     redactedCount: redactRefs.length,
-    removedOperatorCount,
-    removedRuns,
+    removedOperatorCount: result.removed,
+    removedRuns: result.textOps,
     appliedRects: redactRects.length,
   };
 }
@@ -244,4 +219,65 @@ function collectRedactRefs(
     }
   }
   return result;
+}
+
+/** Form fields, comments and links under a redaction go too: they can hold the same words. */
+function removeCoveredAnnotations(doc: PDFDocumentData, page: PDFPageInfo, rects: Rect[]): void {
+  const annots = resolveRef(page.dict.get('Annots') ?? null!, doc.objects);
+  if (!(annots instanceof PDFArray)) return;
+  const kept = annots.items.filter((item) => {
+    const dict = resolveRef(item, doc.objects);
+    const r = dict instanceof PDFDict ? resolveRef(dict.get('Rect') ?? null!, doc.objects) : null;
+    if (!(dict instanceof PDFDict) || !(r instanceof PDFArray) || r.length < 4) return true;
+    const [x0, y0, x1, y1] = r.asNumbers();
+    const [left, right, bottom, top] = [Math.min(x0, x1), Math.max(x0, x1), Math.min(y0, y1), Math.max(y0, y1)];
+    const area = Math.max((right - left) * (top - bottom), 0.01);
+    const covered = rects.some((q) => {
+      const w = Math.min(right, q.x + q.width) - Math.max(left, q.x);
+      const h = Math.min(top, q.y + q.height) - Math.max(bottom, q.y);
+      return w > 0 && h > 0 && w * h > area * 0.1;
+    });
+    if (!covered) return true;
+    if (dict.getName('Subtype') === 'Widget' && item instanceof PDFRef) detachField(doc, item, dict);
+    if (item instanceof PDFRef) doc.objects.delete(item.toKey());
+    return false;
+  });
+  if (kept.length !== annots.length) page.dict.set('Annots', new PDFArray(kept));
+}
+
+/** Take a form field out of the form: from its parent, or from the form's own list. */
+function detachField(doc: PDFDocumentData, ref: PDFRef, dict: PDFDict): void {
+  const parentRef = dict.get('Parent');
+  const parent = resolveRef(parentRef ?? null!, doc.objects);
+  const without = (list: PDFArray) => new PDFArray(list.items.filter((x) => !(x instanceof PDFRef && x.equals(ref))));
+  if (parent instanceof PDFDict) {
+    const kids = resolveRef(parent.get('Kids') ?? null!, doc.objects);
+    if (kids instanceof PDFArray) {
+      const rest = without(kids);
+      parent.set('Kids', rest);
+      parent.delete('V');
+      parent.delete('DV');
+      if (rest.length === 0 && parentRef instanceof PDFRef) detachField(doc, parentRef, parent);
+    }
+    return;
+  }
+  const form = resolveRef(doc.catalog.get('AcroForm') ?? null!, doc.objects);
+  const fields = form instanceof PDFDict ? resolveRef(form.get('Fields') ?? null!, doc.objects) : null;
+  if (form instanceof PDFDict && fields instanceof PDFArray) form.set('Fields', without(fields));
+}
+
+/** The document outline for screen readers can repeat text that was redacted. */
+function removeSpokenText(doc: PDFDocumentData, pageRef: PDFRef, mcids: Set<number>): void {
+  for (const obj of doc.objects.values()) {
+    if (!(obj instanceof PDFDict) || !obj.has('S') || !obj.has('K')) continue;
+    if (!['ActualText', 'Alt', 'E'].some((k) => obj.has(k))) continue;
+    const onPage = obj.get('Pg');
+    if (onPage instanceof PDFRef && !onPage.equals(pageRef)) continue;
+    const kids = resolveRef(obj.get('K')!, doc.objects);
+    const ids = (kids instanceof PDFArray ? kids.items : [kids]).map((k) => {
+      const kid = resolveRef(k, doc.objects);
+      return kid instanceof PDFNumber ? kid.value : kid instanceof PDFDict ? kid.getNumber('MCID') : null;
+    });
+    if (ids.some((id) => id != null && mcids.has(id))) for (const k of ['ActualText', 'Alt', 'E']) obj.delete(k);
+  }
 }

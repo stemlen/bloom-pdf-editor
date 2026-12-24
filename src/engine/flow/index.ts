@@ -63,13 +63,6 @@ export {
   computeLineHeight,
   findParagraphForLine,
 } from './layout';
-export {
-  computeFlowDrawPositions,
-  buildLineDrawMap,
-  buildFlowDrawIndex,
-  shouldPackLine,
-  lineHasAnomalousIntraWordGaps,
-} from './flow-draw';
 export { shapeText, measureText, layoutShapedGlyphs } from './shaping';
 export {
   applyStyleToSelection,
@@ -105,7 +98,6 @@ export {
   quadPointsToRect,
 } from './selection-quads';
 export type { LayoutPlan, LineTextEdit, RunShift } from './layout';
-export type { FlowGlyphDraw } from './flow-draw';
 export type { ShapedGlyph } from './shaping';
 
 export type {

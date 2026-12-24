@@ -124,13 +124,13 @@ export function CertificateImportDialog({
           </div>
 
           <div className="p-4 space-y-4 overflow-y-auto flex-1">
-            <p className="text-[11px] text-muted-foreground">
+            <p className="text-[12.5px] text-muted-foreground">
               Import a PEM, DER, or password-protected P12/PFX file. Private keys stay in memory for this
               session only.
             </p>
 
             <div className="space-y-2">
-              <label className="text-[10px] font-bold tracking-widest text-muted-foreground uppercase">
+              <label className="text-[13px] font-semibold text-muted-foreground">
                 Import file
               </label>
               <input
@@ -148,7 +148,7 @@ export function CertificateImportDialog({
                 type="button"
                 disabled={busy}
                 onClick={() => fileRef.current?.click()}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-primary hover:bg-bloom-600 disabled:opacity-50 text-white text-xs font-semibold"
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-primary hover:bg-bloom-600 disabled:opacity-50 text-white text-[13px] font-semibold"
               >
                 <Upload size={14} /> Browse
               </button>
@@ -167,12 +167,12 @@ export function CertificateImportDialog({
                     placeholder={`Password for ${pendingFile.name}`}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    className="flex-1 min-w-0 rounded-md bg-muted border border-border px-2 py-1.5 text-xs text-foreground outline-none focus:border-border-strong"
+                    className="flex-1 min-w-0 rounded-md bg-muted border border-border px-2 py-1.5 text-[13px] text-foreground outline-none focus:border-border-strong"
                   />
                   <button
                     type="submit"
                     disabled={busy || !password}
-                    className="px-3 py-1.5 rounded-md bg-primary hover:bg-bloom-600 disabled:opacity-50 text-white text-xs font-semibold"
+                    className="px-3 py-1.5 rounded-md bg-primary hover:bg-bloom-600 disabled:opacity-50 text-white text-[13px] font-semibold"
                   >
                     Unlock
                   </button>
@@ -181,7 +181,7 @@ export function CertificateImportDialog({
             </div>
 
             <div className="space-y-2">
-              <label className="text-[10px] font-bold tracking-widest text-muted-foreground uppercase">
+              <label className="text-[13px] font-semibold text-muted-foreground">
                 Or paste PEM
               </label>
               <textarea
@@ -190,30 +190,30 @@ export function CertificateImportDialog({
                 onChange={(e) => setPemPaste(e.target.value)}
                 placeholder="-----BEGIN CERTIFICATE-----&#10;…&#10;-----BEGIN PRIVATE KEY-----&#10;…"
                 rows={5}
-                className="w-full rounded-md bg-muted border border-border px-2 py-1.5 text-[11px] font-mono text-foreground outline-none focus:border-border-strong resize-y"
+                className="w-full rounded-md bg-muted border border-border px-2 py-1.5 text-[12.5px] font-mono text-foreground outline-none focus:border-border-strong resize-y"
               />
               <button
                 type="button"
                 disabled={busy}
                 onClick={() => void importPem()}
-                className="w-full py-1.5 rounded-md bg-muted border border-border hover:bg-border disabled:opacity-50 text-foreground text-xs font-semibold"
+                className="w-full py-1.5 rounded-md bg-muted border border-border hover:bg-border disabled:opacity-50 text-foreground text-[13px] font-semibold"
               >
                 Import PEM
               </button>
             </div>
 
             {error && (
-              <div className="rounded-md border border-red-500/40 bg-red-500/10 px-3 py-2 text-[11px] text-red-600 dark:text-red-300">
+              <div className="rounded-md border border-red-500/40 bg-red-500/10 px-3 py-2 text-[12.5px] text-red-600 dark:text-red-300">
                 {error}
               </div>
             )}
 
             <div className="space-y-2">
-              <div className="text-[10px] font-bold tracking-widest text-muted-foreground uppercase">
+              <div className="text-[13px] font-semibold text-muted-foreground">
                 Available identities
               </div>
               {identities.length === 0 && (
-                <p className="text-[11px] text-muted-foreground">No certificates imported yet.</p>
+                <p className="text-[12.5px] text-muted-foreground">No certificates imported yet.</p>
               )}
               {identities.map((id) => {
                 const active = selectedId === id.id;
@@ -236,8 +236,8 @@ export function CertificateImportDialog({
                           {active && <Check size={12} className="text-emerald-600 dark:text-emerald-400 shrink-0" />}
                           {id.label}
                         </div>
-                        <div className="text-[10px] text-muted-foreground mt-0.5 truncate">{summary}</div>
-                        <div className="text-[10px] text-app-faint mt-1">
+                        <div className="text-[12.5px] text-muted-foreground mt-0.5 truncate">{summary}</div>
+                        <div className="text-[12.5px] text-muted-foreground mt-1">
                           {joinParts(
                             id.source.toUpperCase(),
                             id.hasPrivateKey ? 'Ready to sign' : 'Certificate only — import its private key to sign',
@@ -264,7 +264,7 @@ export function CertificateImportDialog({
           </div>
 
           <div className="px-4 py-3 border-t border-border flex justify-end">
-            <Dialog.Close className="px-4 py-1.5 rounded-md bg-muted hover:bg-border text-foreground text-xs font-semibold">
+            <Dialog.Close className="px-4 py-1.5 rounded-md bg-muted hover:bg-border text-foreground text-[13px] font-semibold">
               Done
             </Dialog.Close>
           </div>

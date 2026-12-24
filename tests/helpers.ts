@@ -120,6 +120,15 @@ export async function pageImages(bytes: Uint8Array, pageIndex = 0) {
 
 /** Converts a point in PDF user space (origin bottom-left, 100% zoom) to page coordinates. */
 export async function pdfPoint(page: Page, x: number, y: number, pageHeight = 841.89) {
+  // Scroll the way a person would when the spot is off screen or under the page/zoom pill.
+  await page.getByTestId("page-canvas").evaluate((el, fromTop) => {
+    let view = el.parentElement;
+    while (view && getComputedStyle(view).overflowY !== "auto") view = view.parentElement;
+    if (!view) return;
+    const at = el.getBoundingClientRect().top + el.clientHeight * fromTop;
+    const v = view.getBoundingClientRect();
+    if (at < v.top + 40 || at > v.bottom - 90) view.scrollTop += at - (v.top + v.height / 2);
+  }, 1 - y / pageHeight);
   const box = (await page.getByTestId("page-canvas").boundingBox())!;
   const scale = box.height / pageHeight;
   return { x: box.x + x * scale, y: box.y + (pageHeight - y) * scale };
@@ -170,4 +179,11 @@ export async function pageContent(bytes: Uint8Array, pageIndex = 0) {
   return streams
     .map((s) => (s instanceof PDFRawStream ? Buffer.from(decodePDFRawStream(s).decode()).toString("latin1") : ""))
     .join("\n");
+}
+
+/** Whether a page is shown wider than tall, however the turn is stored. */
+export async function isLandscape(bytes: Uint8Array, pageIndex: number) {
+  const page = (await pdfDoc(bytes)).getPage(pageIndex);
+  const wide = page.getWidth() > page.getHeight();
+  return page.getRotation().angle % 180 === 0 ? wide : !wide;
 }

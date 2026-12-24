@@ -175,6 +175,8 @@ export interface TextRun {
   blendMode: string;
   softMask: PDFDict | null;
   clipPaths: ClipPathNode[];
+  /** Text render mode 3/7: not painted (the hidden text layer of an OCRed scan). */
+  invisible?: boolean;
 }
 
 export interface GlyphPosition {
@@ -205,6 +207,15 @@ export interface GlyphPosition {
    * the glyph's logical position onto its pre-base vowel sign.
    */
   originalE?: number;
+  /** Index of the text-showing instruction that drew this glyph. */
+  op?: number;
+  /** Page-wide drawing order of the glyph; identifies it across re-interpretations. */
+  seq?: number;
+  /**
+   * A word gap the PDF made by moving the pen instead of drawing a space (LaTeX
+   * and many typesetters do). It has no code in the content stream.
+   */
+  virtual?: boolean;
 }
 
 /** Open /ActualText span: the replacement text goes to the first glyph shown inside it. */
@@ -243,7 +254,13 @@ export interface PathItem {
   fillColor: [number, number, number] | null;
   strokeAlpha: number;
   fillAlpha: number;
+  /** In page units, like the path. */
   lineWidth: number;
+  lineCap?: number;
+  lineJoin?: number;
+  miterLimit?: number;
+  dash?: number[];
+  dashPhase?: number;
   paintType: 'stroke' | 'fill' | 'both' | 'none';
   x: number;
   y: number;
@@ -252,6 +269,8 @@ export interface PathItem {
   blendMode: string;
   softMask: PDFDict | null;
   clipPaths: ClipPathNode[];
+  /** Index of the painting instruction in the content stream. */
+  sourceInstructionIndex?: number;
 }
 
 export interface ImageItem {
@@ -269,6 +288,9 @@ export interface ImageItem {
   clipPaths: ClipPathNode[];
   /** Index of the Do instruction in the content stream (for precise edit/delete). */
   sourceInstructionIndex?: number;
+  /** Paint for stencil images, and the opacity set by /ca. */
+  fillColor?: [number, number, number];
+  fillAlpha?: number;
 }
 
 export interface FormItem {
@@ -280,6 +302,8 @@ export interface FormItem {
   blendMode: string;
   softMask: PDFDict | null;
   clipPaths: ClipPathNode[];
+  /** Index of the Do instruction in the content stream. */
+  sourceInstructionIndex?: number;
 }
 
 export interface ShadingItem {
@@ -493,6 +517,7 @@ export function interpretPage(
   const fonts = new Map<string, FontInfo>();
 
   // State machine
+  glyphSeq = 0;
   let gs = defaultGraphicsState();
   const gsStack: GraphicsState[] = [];
 
@@ -732,6 +757,7 @@ export function interpretPage(
           let currentGlyphs: GlyphPosition[] = [];
           let currentText = '';
           let firstRun: TextRun | null = null;
+          let pendingGapEm = 0;
 
           const flushChunk = () => {
             if (firstRun && currentGlyphs.length > 0) {
@@ -758,6 +784,7 @@ export function interpretPage(
             currentGlyphs = [];
             currentText = '';
             firstRun = null;
+            pendingGapEm = 0;
           };
 
           for (let j = 0; j < arr.length; j++) {
@@ -770,6 +797,8 @@ export function interpretPage(
               const isColumnJump = Math.abs(item.value) > 400 || Math.abs(displacement) > Math.max(gs.textFontSize * 1.25, 10);
               if (isColumnJump && currentGlyphs.length > 0) {
                 flushChunk();
+              } else if (item.value < 0) {
+                pendingGapEm += -item.value / 1000;
               }
 
               textMatrix = {
@@ -780,6 +809,13 @@ export function interpretPage(
             } else {
               const result = showTextString(item, gs, textMatrix, fonts, objects, page, i, activeActualText());
               if (result) {
+                const prev = currentGlyphs[currentGlyphs.length - 1];
+                const first = result.run.glyphs[0];
+                if (prev && pendingGapEm > VIRTUAL_SPACE_EM && needsVirtualSpace(prev, first)) {
+                  currentGlyphs.push(virtualSpaceAfter(prev, first.tRm.e - (prev.tRm.e + prev.width)));
+                  currentText += ' ';
+                }
+                pendingGapEm = 0;
                 if (!firstRun) firstRun = result.run;
                 currentGlyphs.push(...result.run.glyphs);
                 currentText += result.run.text;
@@ -893,14 +929,14 @@ export function interpretPage(
       }
 
       // ── Path painting ───────────────────────────────────────────────
-      case 'S': emitPath('stroke'); break;
-      case 's': { currentPath.push({ type: 'Z', points: [] }); emitPath('stroke'); break; }
-      case 'f': case 'F': emitPath('fill'); break;
-      case 'f*': emitPath('fill'); break;
-      case 'B': emitPath('both'); break;
-      case 'B*': emitPath('both'); break;
-      case 'b': { currentPath.push({ type: 'Z', points: [] }); emitPath('both'); break; }
-      case 'b*': { currentPath.push({ type: 'Z', points: [] }); emitPath('both'); break; }
+      case 'S': emitPath('stroke', i); break;
+      case 's': { currentPath.push({ type: 'Z', points: [] }); emitPath('stroke', i); break; }
+      case 'f': case 'F': emitPath('fill', i); break;
+      case 'f*': emitPath('fill', i); break;
+      case 'B': emitPath('both', i); break;
+      case 'B*': emitPath('both', i); break;
+      case 'b': { currentPath.push({ type: 'Z', points: [] }); emitPath('both', i); break; }
+      case 'b*': { currentPath.push({ type: 'Z', points: [] }); emitPath('both', i); break; }
       case 'W': {
         // Per PDF spec §8.5.4: W modifies the clipping path by intersecting
         // the current path with it. Only add non-degenerate clip paths.
@@ -943,11 +979,14 @@ export function interpretPage(
                 softMask: gs.softMask,
                 clipPaths: [...gs.clipPaths],
                 sourceInstructionIndex: i,
+                fillColor: [...gs.fillColor] as [number, number, number],
+                fillAlpha: gs.fillAlpha,
               });
             } else if (subtype === 'Form') {
               displayList.push({
                 type: 'form',
                 name: xobjName,
+                sourceInstructionIndex: i,
                 ctm: { ...gs.ctm },
                 blendMode: gs.blendMode,
                 softMask: gs.softMask,
@@ -1005,10 +1044,13 @@ export function interpretPage(
     }
   }
 
-  function emitPath(paintType: 'stroke' | 'fill' | 'both' | 'none') {
+  function emitPath(paintType: 'stroke' | 'fill' | 'both' | 'none', at: number) {
     if (currentPath.length === 0) return;
 
     const bounds = computePathBounds(currentPath);
+    // Widths are written in the drawing's own units; the path is already in the page's.
+    const { a, b, c, d } = gs.ctm;
+    const scale = Math.sqrt(Math.abs(a * d - b * c));
     displayList.push({
       type: 'path',
       segments: [...currentPath],
@@ -1016,11 +1058,16 @@ export function interpretPage(
       fillColor: paintType === 'stroke' ? null : [...gs.fillColor] as [number, number, number],
       strokeAlpha: gs.strokeAlpha,
       fillAlpha: gs.fillAlpha,
-      lineWidth: gs.lineWidth,
+      lineWidth: gs.lineWidth * scale,
+      lineCap: gs.lineCap,
+      lineJoin: gs.lineJoin,
+      miterLimit: gs.miterLimit,
+      ...(gs.dashPattern.length ? { dash: gs.dashPattern.map((v) => v * scale), dashPhase: gs.dashPhase * scale } : {}),
       paintType,
       blendMode: gs.blendMode,
       softMask: gs.softMask,
       clipPaths: [...gs.clipPaths],
+      sourceInstructionIndex: at,
       ...bounds,
     });
     currentPath = [];
@@ -1091,6 +1138,13 @@ function mergeAdjacentTextRuns(displayList: DisplayItem[], rawTextRuns: TextRun[
     // Must share the same font (merging bold+regular and drawing as one face
     // breaks measureText scaling and recreates gaps before punctuation).
     if (runA.fontName !== runB.fontName) {
+      i++;
+      continue;
+    }
+
+    // Must be painted alike: a merged run has one colour, so a black word after
+    // a blue link would turn blue.
+    if (!samePaint(runA, runB)) {
       i++;
       continue;
     }
@@ -1186,6 +1240,39 @@ function isDegenerateClipPath(segments: PathSegment[]): boolean {
 interface ShowTextResult {
   run: TextRun;
   newTextMatrix: Matrix;
+}
+
+let glyphSeq = 0;
+
+/** Pen moves wider than this (in ems) inside one TJ are word gaps, not kerning. */
+const VIRTUAL_SPACE_EM = 0.17;
+
+/** True for a gap between two visible, unshaped, horizontally set glyphs. */
+export function needsVirtualSpace(prev: GlyphPosition, next: GlyphPosition): boolean {
+  if (prev.actualText || next.actualText || !prev.unicode || !next.unicode) return false;
+  if (Math.abs(prev.tRm.b) > 1e-3 * Math.abs(prev.tRm.a) || prev.tRm.a <= 0) return false;
+  if (/\s$/.test(prev.unicode) || /^\s/.test(next.unicode)) return false;
+  // Shaped scripts position marks with pen moves; their word gaps are real glyphs.
+  return !/[\u0590-\u0dff]/.test(prev.unicode + next.unicode);
+}
+
+/** A stand-in space for a word gap that has no space glyph. */
+export function virtualSpaceAfter(prev: GlyphPosition, gap: number): GlyphPosition {
+  const em = Math.hypot(prev.tRm.a, prev.tRm.b) || prev.fontSize || 1;
+  const x = prev.tRm.e + prev.width;
+  return {
+    ...prev,
+    charCode: 32,
+    unicode: ' ',
+    x,
+    width: gap,
+    textSpaceWidth: gap / em,
+    tRm: { ...prev.tRm, e: x },
+    actualText: undefined,
+    originalE: undefined,
+    seq: undefined,
+    virtual: true,
+  };
 }
 
 function showTextString(
@@ -1337,8 +1424,8 @@ function showTextString(
     if (glyphWidth1000 === undefined && isComposite) {
       glyphWidth1000 = font?.widths.get(charCode);
     }
-    if (glyphWidth1000 === undefined && unicode && font?.widths) {
-      // If widths were populated from TTF cmap, they are keyed by Unicode, not charCode/CID
+    // Composite fonts list widths by glyph number: a character code would find another glyph's.
+    if (glyphWidth1000 === undefined && !isComposite && unicode && font?.widths) {
       const unicodeCodePoint = unicode.charCodeAt(0);
       glyphWidth1000 = font.widths.get(unicodeCodePoint);
     }
@@ -1364,6 +1451,8 @@ function showTextString(
       fontSize: Math.abs(tRm.d || tRm.a),
       textSpaceWidth: glyphWidth1000 / 1000,
       tRm,
+      op: sourceInstructionIndex,
+      seq: glyphSeq++,
       ...(actualText ? { actualText: true } : {}),
     });
 
@@ -1371,8 +1460,8 @@ function showTextString(
 
     // Advance text position
     let advance = (glyphWidth1000 / 1000) * fontSize + gs.charSpacing;
-    // PDF spec: word spacing applies to character code 32 only
-    if (charCode === 32) advance += gs.wordSpacing;
+    // PDF spec: word spacing applies to the single-byte code 32 only
+    if (charCode === 32 && !isComposite) advance += gs.wordSpacing;
     advance *= hScale;
 
     totalWidth += advance;
@@ -1425,6 +1514,7 @@ function showTextString(
       blendMode: gs.blendMode,
       softMask: gs.softMask,
       clipPaths: [...gs.clipPaths],
+      ...(gs.textRenderMode === 3 || gs.textRenderMode === 7 ? { invisible: true } : {}),
     },
     newTextMatrix: textMatrix,
   };
@@ -1569,6 +1659,15 @@ function mergeEditableTextRuns(runs: TextRun[]): TextRun[] {
   }
 
   return merged;
+}
+
+/** Same colour, opacity, blending, mask and visibility. */
+function samePaint(a: TextRun, b: TextRun): boolean {
+  return a.fillColor.every((c, i) => Math.abs(c - b.fillColor[i]) < 0.002)
+    && a.fillAlpha === b.fillAlpha
+    && a.blendMode === b.blendMode
+    && a.softMask === b.softMask
+    && !a.invisible === !b.invisible;
 }
 
 function canMergeTextRuns(previous: TextRun, next: TextRun): boolean {

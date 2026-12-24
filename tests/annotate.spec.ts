@@ -6,8 +6,9 @@ test.beforeEach(async ({ page }) => {
 });
 
 async function drag(page: Page, from: [number, number], to: [number, number], steps = 12) {
+  await pdfPoint(page, ...from);
+  const b = await pdfPoint(page, ...to); // may scroll
   const a = await pdfPoint(page, ...from);
-  const b = await pdfPoint(page, ...to);
   await page.mouse.move(a.x, a.y);
   await page.mouse.down();
   await page.mouse.move(b.x, b.y, { steps });
@@ -23,7 +24,7 @@ test("draw freehand, line, arrow, rectangle and ellipse", async ({ page }) => {
     await page.getByTitle(shape, { exact: true }).click();
     await drag(page, [300, y], [450, y - 15]);
   }
-  await expect(page.getByRole("button", { name: "Clear", exact: true })).toBeVisible();
+  await expect(page.getByTestId("unsaved-badge")).toBeVisible();
   const { bytes } = await downloadPdf(page);
   expect(await annotCount(bytes, "Ink")).toBe(1);
   expect(await annotCount(bytes, "Line")).toBe(2);
@@ -51,7 +52,7 @@ test("erase a stroke and clear the page", async ({ page }) => {
   let { bytes } = await downloadPdf(page);
   expect(await annotCount(bytes, "Ink")).toBe(1);
 
-  await page.getByRole("button", { name: "Clear", exact: true }).click();
+  await page.getByRole("button", { name: "Clear all drawings on this page" }).click();
   ({ bytes } = await downloadPdf(page));
   expect(await annotCount(bytes)).toBe(0);
 });
@@ -86,19 +87,16 @@ test("shapes on a /Rotate 90 page land where they were drawn", async ({ page }) 
   const square = annots.lookup(annots.size() - 1, PDFDict);
   expect(square.get(PDFName.of("Subtype"))?.toString()).toBe("/Square");
   const [x0, y0, x1, y1] = square.lookup(PDFName.of("Rect"), PDFArray).asArray().map((n) => Number(n.toString()));
-  // …is, in the unrotated MediaBox, near the origin: x spans the displayed
-  // top edge (10–30 % of 419.5) and y the displayed left edge (10–40 % of 595).
-  expect(x0).toBeGreaterThan(419.5 * 0.05);
-  expect(x1).toBeLessThan(419.5 * 0.35);
-  expect(y0).toBeGreaterThan(595 * 0.05);
-  expect(y1).toBeLessThan(595 * 0.45);
+  // …is there in the file too: opening a turned page makes it an upright
+  // landscape page (595 × 419.5) that looks the same.
+  expect([x0, x1].map((v) => Math.round((v / 595) * 10))).toEqual([1, 4]);
+  expect([y0, y1].map((v) => Math.round((1 - v / 419.5) * 10))).toEqual([3, 1]);
 });
 
 test("tool shortcuts switch tools", async ({ page }) => {
   await openInEditor(page);
-  const status = page.locator("footer").last();
-  for (const [key, label] of [["d", "DRAW"], ["h", "HIGHLIGHT"], ["e", "ERASE"], ["w", "WATERMARK"], ["s", "SIGN"], ["v", "SELECT"], ["t", "EDIT TEXT"]]) {
+  for (const [key, id] of [["d", "draw"], ["h", "highlight"], ["e", "erase"], ["w", "watermark"], ["s", "sign"], ["v", "select"], ["t", "text"]]) {
     await page.keyboard.press(key);
-    await expect(status).toContainText(`TOOL: ${label}`);
+    await expect(page.locator(`button[data-tool="${id}"]`)).toHaveAttribute("aria-pressed", "true");
   }
 });

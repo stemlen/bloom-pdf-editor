@@ -16,24 +16,14 @@ export function LogoMark({ size = 32, className }: { size?: number; className?: 
   );
 }
 
-/**
- * The full BloomPDF logo (public/BloomPDF.png). The artwork has generous
- * transparent margins and a soft glow, so it's scaled up from its left edge
- * exactly as the original header and footer did.
- */
-export function Logo({ variant = "nav", className }: { variant?: "nav" | "footer"; className?: string }) {
+/** Logo and name. The name is real text, so it stays readable on dark backgrounds. */
+export function Logo({ className }: { className?: string }) {
   return (
-    <Image
-      src="/BloomPDF.png"
-      alt="BloomPDF"
-      width={variant === "nav" ? 320 : 400}
-      height={variant === "nav" ? 90 : 100}
-      priority={variant === "nav"}
-      className={cn(
-        "w-auto object-contain scale-150 origin-left select-none",
-        variant === "nav" ? "h-16 sm:h-20" : "h-28 sm:h-36",
-        className
-      )}
-    />
+    <span className={cn("inline-flex items-center gap-2 select-none", className)}>
+      <Image src="/logo.png" alt="BloomPDF" width={34} height={34} priority className="object-contain" />
+      <span aria-hidden className="text-[17px] font-semibold tracking-tight text-foreground">
+        Bloom <span className="text-primary">PDF</span>
+      </span>
+    </span>
   );
 }

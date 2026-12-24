@@ -23,14 +23,15 @@ function pageRuns(doc: Awaited<ReturnType<typeof parsePDF>>, pageIndex = 0) {
 }
 
 describe('glyph-outline rendering of complex-script CID TrueType fonts', () => {
-  it('selects the embedded Devanagari CIDFontType2 fonts and not simple/Latin fonts', async () => {
+  it('draws every embedded TrueType font from its own outlines, simple or composite', async () => {
     const hi2 = await load('hi-2-table-invoice.pdf');
     const fonts = [...loadPageFonts(hi2.pages[0].resources, hi2.objects).values()];
     expect(fonts.filter(f => f.ttfFont).every(f => usesGlyphOutlines(f))).toBe(true);
 
     const j2 = await load('j2-unicode-truetype-text.pdf');
     const simple = [...loadPageFonts(j2.pages[0].resources, j2.objects).values()];
-    expect(simple.some(f => usesGlyphOutlines(f))).toBe(false);
+    expect(simple.some(f => f.ttfFont)).toBe(true);
+    expect(simple.every(f => usesGlyphOutlines(f) === !!f.ttfFont?.tables.has('glyf'))).toBe(true);
   });
 
   it('draws every glyph of the invoice from the font program', async () => {

@@ -9,7 +9,7 @@
  *   5. Detect justification from inter-run gap distribution.
  */
 
-import type { TextRun, GlyphPosition } from '../content/interpreter';
+import { needsVirtualSpace, virtualSpaceAfter, type TextRun, type GlyphPosition } from '../content/interpreter';
 import type { StyledSegment, TextLine } from './types';
 import { computeBaseline, getRunBounds } from './metrics';
 import { detectTabSplitIndex, detectJustifiedBodyText, detectColumnSplitIndices } from './justification-detect';
@@ -46,8 +46,36 @@ function detectJustification(runs: TextRun[], fontSize: number, text: string, ta
   return detectJustifiedBodyText(runs, fontSize, text, tabSplitIndex);
 }
 
+/**
+ * Runs placed apart without a space glyph ("Hello" + "World" as two operators)
+ * get a virtual space, so the line reads — and edits — as separate words.
+ */
+function withWordGaps(sorted: TextRun[]): TextRun[] {
+  const gaps: number[] = [];
+  let letters = 0;
+  for (let i = 0; i + 1 < sorted.length; i++) {
+    const a = sorted[i].glyphs[sorted[i].glyphs.length - 1];
+    const b = sorted[i + 1].glyphs[0];
+    const em = a ? Math.hypot(a.tRm.a, a.tRm.b) : 0;
+    gaps.push(a && b && em > 0 && needsVirtualSpace(a, b) ? (b.tRm.e - (a.tRm.e + a.width)) / em : 0);
+    if (sorted[i].text.length === 1) letters++;
+  }
+  // Letters drawn one by one with even tracking are not one-letter words.
+  const positive = gaps.filter(g => g > 0.05).sort((x, y) => x - y);
+  const tracking = letters > sorted.length * 0.6 && positive.length > 0
+    ? positive[Math.floor(positive.length / 2)]
+    : 0;
+  const threshold = Math.max(0.17, tracking * 1.6);
+  return sorted.map((run, i) => {
+    if (i >= gaps.length || gaps[i] <= threshold) return run;
+    const last = run.glyphs[run.glyphs.length - 1];
+    const gap = sorted[i + 1].glyphs[0].tRm.e - (last.tRm.e + last.width);
+    return { ...run, text: `${run.text} `, glyphs: [...run.glyphs, virtualSpaceAfter(last, gap)] };
+  });
+}
+
 function finalizeLine(runs: TextRun[]): TextLine {
-  const sorted = [...runs].sort((a, b) => getRunBounds(a).left - getRunBounds(b).left);
+  const sorted = withWordGaps([...runs].sort((a, b) => getRunBounds(a).left - getRunBounds(b).left));
   const segments = buildSegments(sorted);
   const text = sorted.map(r => r.text).join('');
 

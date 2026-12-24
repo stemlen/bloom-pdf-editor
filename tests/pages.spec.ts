@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { downloadPdf, fx, openInEditor, pdfDoc, pdfText, trackErrors } from "./helpers";
+import { downloadPdf, fx, isLandscape, openInEditor, pdfDoc, pdfText, trackErrors } from "./helpers";
 
 test.beforeEach(async ({ page }) => {
   page.on("dialog", (d) => d.accept());
@@ -68,9 +68,8 @@ test("rotate, insert blank, delete and insert another PDF — all saved in the d
   const { bytes } = await downloadPdf(page);
   const doc = await pdfDoc(bytes);
   expect(doc.getPageCount()).toBe(4);
-  const pages = doc.getPages();
   // [form, Sales (rotated 90), Appendix, blank]
-  expect(pages[1].getRotation().angle).toBe(90);
+  expect(await isLandscape(bytes, 1)).toBe(true);
   const text = await pdfText(bytes);
   expect(text).toContain("Membership Application");
   expect(text).toContain("1,200.50"); // the rotated Sales page
@@ -107,7 +106,8 @@ test("merging encrypted PDFs: owner-protected pages keep their content, password
 
   // Opens without a password (owner restrictions only): its pages must not come out blank.
   let chooser = page.waitForEvent("filechooser");
-  await page.getByRole("button", { name: "Merge PDF" }).click();
+  await page.getByRole("button", { name: "Add pages" }).click();
+  await page.getByRole("menuitem", { name: "Merge PDF" }).click();
   await (await chooser).setFiles(fx("owner-protected.pdf"));
   await expect(thumbs).toHaveCount(8);
 

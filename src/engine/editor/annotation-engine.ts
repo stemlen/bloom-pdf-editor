@@ -18,6 +18,7 @@
  *      in any viewer without rebuilding appearances
  */
 
+import { resolveRef } from '../parser/parser';
 import {
   PDFArray,
   PDFBoolean,
@@ -676,7 +677,7 @@ export function removeAnnotationFromPage(
   annotRef: PDFRef,
   objects: Map<string, PDFObject>,
 ): void {
-  const annots = pageDict.get('Annots');
+  const annots = resolveRef(pageDict.get('Annots') ?? null!, objects);
   if (!annots) return;
 
   if (annots instanceof PDFArray) {

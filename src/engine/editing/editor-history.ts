@@ -5,6 +5,7 @@
  * the previous snapshot; redo re-applies a popped one.
  */
 
+import { resolveRef } from '../parser/parser';
 import {
   PDFArray,
   PDFBoolean,
@@ -41,6 +42,9 @@ export interface EditorHistoryEntry {
   contentBytes: Uint8Array;
   annotSnapshot: PageAnnotSnapshot;
   overlays: OverlaySnapshot;
+  /** The page's resources and the form's field list, which redaction replaces. */
+  resources?: PDFDict;
+  formFields?: PDFObject;
   /**
    * Entries that share a batch id form one user action spanning several
    * pages (e.g. Replace All); Undo and Redo treat them as a single step.
@@ -131,6 +135,14 @@ export function captureAnnotSnapshot(
 
     // Also clone appearance stream if stored as a separate indirect object
     if (obj instanceof PDFDict) {
+      // A form field's value can live on its parent rather than on the widget.
+      let parent = obj.get('Subtype') instanceof PDFName && (obj.get('Subtype') as PDFName).name === 'Widget' ? obj.get('Parent') : null;
+      while (parent instanceof PDFRef && !cloned.has(parent.toKey())) {
+        const field = objects.get(parent.toKey());
+        if (!(field instanceof PDFDict)) break;
+        cloned.set(parent.toKey(), clonePDFObject(field));
+        parent = field.get('Parent');
+      }
       const ap = obj.get('AP');
       if (ap instanceof PDFDict) {
         for (const [, v] of ap.entries()) {
@@ -266,6 +278,11 @@ export class EditorHistory {
     this.redoStack = [];
   }
 
+  /** Every stored snapshot, undo and redo. */
+  entries(): EditorHistoryEntry[] {
+    return [...this.undoStack, ...this.redoStack];
+  }
+
   canUndo(): boolean {
     return this.undoStack.length > 1;
   }
@@ -391,5 +408,22 @@ export function captureHistoryEntry(
     contentBytes: new Uint8Array(contentBytes),
     annotSnapshot: captureAnnotSnapshot(page.dict, doc.objects),
     overlays: makeOverlaySnapshot(overlays),
+    resources: page.resources,
+    formFields: formOf(doc)?.get('Fields'),
   };
+}
+
+function formOf(doc: PDFDocumentData): PDFDict | null {
+  const form = resolveRef(doc.catalog.get('AcroForm') ?? PDFNull.instance, doc.objects);
+  return form instanceof PDFDict ? form : null;
+}
+
+/** Put back the resources and form fields an entry was recorded with. */
+export function restoreHistoryResources(doc: PDFDocumentData, entry: EditorHistoryEntry): void {
+  const page = doc.pages[entry.pageIndex];
+  if (page && entry.resources && page.resources !== entry.resources) {
+    page.resources = entry.resources;
+    page.dict.set('Resources', entry.resources);
+  }
+  if (entry.formFields) formOf(doc)?.set('Fields', entry.formFields);
 }
