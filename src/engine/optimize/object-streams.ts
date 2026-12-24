@@ -27,10 +27,10 @@ import {
   type PDFDocumentData,
 } from '../types';
 import { serializeToString } from '../editor/stream-compiler';
-import { flateEncode } from '../parser/filters';
+import { deflate } from './compress/pixels';
 
 /** Max objects per ObjStm — balances compression ratio vs random access cost */
-const OBJECTS_PER_STREAM = 100;
+const OBJECTS_PER_STREAM = 200;
 
 export interface ObjectStreamPack {
   /** Objects that must remain standalone (streams, catalog, encrypt, etc.) */
@@ -166,7 +166,7 @@ export async function packIntoObjectStreams(
     const rawBytes = stringToBytes(combined);
 
     // Flate-compress
-    const compressed = await flateEncode(rawBytes);
+    const compressed = deflate(rawBytes);
 
     // Build ObjStm dictionary
     const dict = new PDFDict();
@@ -281,7 +281,7 @@ export async function buildXRefStream(
   }
 
   // Flate-compress
-  const compressed = await flateEncode(xrefData);
+  const compressed = deflate(xrefData);
 
   // Build xref stream dictionary
   const dict = new PDFDict();

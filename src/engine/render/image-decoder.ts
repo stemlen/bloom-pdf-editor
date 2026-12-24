@@ -85,6 +85,101 @@ async function decode(stream: PDFStream, objects: Objects, masks = true): Promis
   return image;
 }
 
+/** Pixels ready to be stored again; `keepsSpace` means the values are still in the image's own colour space. */
+export interface StorablePixels {
+  /** RGBA, always opaque. Single-channel images repeat their value in R, G and B. */
+  data: Uint8ClampedArray;
+  width: number;
+  height: number;
+  gray: boolean;
+  keepsSpace: boolean;
+}
+
+/**
+ * Decode an image for re-encoding. One- and three-channel images keep their raw
+ * values, so /ColorSpace and /Decode go on applying and colours cannot shift;
+ * CMYK, palettes and Lab become RGB. Null for spot-colour mixes, which have no
+ * reliable RGB equivalent. Masks are not applied.
+ */
+export async function decodeForStorage(stream: PDFStream, objects: Objects): Promise<StorablePixels | null> {
+  const { dict } = stream;
+  const width = dict.getNumber('Width') ?? 0;
+  const height = dict.getNumber('Height') ?? 0;
+  if (width <= 0 || height <= 0) return null;
+  const csObj = dict.get('ColorSpace');
+  const cs = csObj ? parseColorSpace(csObj, objects) : null;
+  const jpeg = /^DCT/.test(lastFilter(stream));
+  const components = cs?.numComponents ?? (jpeg ? jpegComponents(stream.getBytes()) : 0);
+  const base = resolveRef(csObj ?? null!, objects);
+  const under = cs?.name === 'Indexed' && base instanceof PDFArray && base.get(1) ? parseColorSpace(base.get(1)!, objects) : cs;
+  if (under?.name === 'DeviceN' || (cs?.name === 'Indexed' && under?.numComponents === 4)) return null;
+  if (components === 4) return inksForStorage(stream, width, height, cs, objects);
+  if ((components !== 1 && components !== 3) || cs?.name === 'Indexed' || cs?.name === 'Lab') {
+    const image = await decode(stream, objects, false);
+    return image && !image.stencil ? { ...image, gray: false, keepsSpace: false } : null;
+  }
+  const gray = components === 1;
+  if (jpeg && !dict.get('DecodeParms') && jpegComponents(stream.getBytes()) === components) {
+    const image = await decodeJpegInBrowser(stream.getBytes());
+    if (image) return { ...image, gray, keepsSpace: true };
+  }
+  const raw = await readSamples(stream, width, height, cs, objects);
+  if (raw.components < components) return null;
+  const samples = unpack(raw);
+  const spread = raw.bits < 8 ? 255 / ((1 << raw.bits) - 1) : 1;
+  const step = raw.components;
+  const data = new Uint8ClampedArray(raw.width * raw.height * 4);
+  for (let i = 0, k = 0; k < data.length; i += step, k += 4) {
+    data[k] = samples[i] * spread;
+    data[k + 1] = gray ? data[k] : samples[i + 1] * spread;
+    data[k + 2] = gray ? data[k] : samples[i + 2] * spread;
+    data[k + 3] = 255;
+  }
+  return { data, width: raw.width, height: raw.height, gray, keepsSpace: true };
+}
+
+/**
+ * CMYK pictures as RGB, the way Acrobat and browsers show them, because the
+ * result is stored for good. The formula is pdf.js's fit to Adobe's US Web
+ * Coated (SWOP) conversion (Apache-2.0, src/core/colorspace.js).
+ */
+async function inksForStorage(
+  stream: PDFStream, width: number, height: number, cs: ColorSpace | null, objects: Objects,
+): Promise<StorablePixels | null> {
+  const raw = await readSamples(stream, width, height, cs, objects);
+  if (raw.components !== 4) return null;
+  const samples = unpack(raw);
+  const top = (1 << Math.min(raw.bits, 8)) - 1;
+  const range = decodeArray(stream.dict) ?? [0, 1, 0, 1, 0, 1, 0, 1];
+  const ink = (i: number, n: number) => range[n * 2] + ((samples[i + n] ?? 0) / top) * (range[n * 2 + 1] - range[n * 2]);
+  const data = new Uint8ClampedArray(raw.width * raw.height * 4);
+  for (let i = 0; i < data.length; i += 4) {
+    const c = ink(i, 0), m = ink(i, 1), y = ink(i, 2), k = ink(i, 3);
+    data[i] = 255 + c * (-4.387332384609988 * c + 54.48615194189176 * m + 18.82290502165302 * y + 212.25662451639585 * k - 285.2331026137004)
+      + m * (1.7149763477362134 * m - 5.6096736904047315 * y - 17.873870861415444 * k - 5.497006427196366)
+      + y * (-2.5217340131683033 * y - 21.248923337353073 * k + 17.5119270841813) + k * (-21.86122147463605 * k - 189.48180835922747);
+    data[i + 1] = 255 + c * (8.841041422036149 * c + 60.118027045597366 * m + 6.871425592049007 * y + 31.159100130055922 * k - 79.2970844816548)
+      + m * (-15.310361306967817 * m + 17.575251261109482 * y + 131.35250912493976 * k - 190.9453302588951)
+      + y * (4.444339102852739 * y + 9.8632861493405 * k - 24.86741582555878) + k * (-20.737325471181034 * k - 187.80453709719578);
+    data[i + 2] = 255 + c * (0.8842522430003296 * c + 8.078677503112928 * m + 30.89978309703729 * y - 0.23883238689178934 * k - 14.183576799673286)
+      + m * (10.49593273432072 * m + 63.02378494754052 * y + 50.606957656360734 * k - 112.23884253719248)
+      + y * (0.03296041114873217 * y + 115.60384449646641 * k - 193.58209356861505) + k * (-22.33816807309886 * k - 180.12613974708367);
+    data[i + 3] = 255;
+  }
+  return { data, width: raw.width, height: raw.height, gray: false, keepsSpace: false };
+}
+
+/** One byte per pixel (0 or 1) of a one-bit image or stencil, as stored; null when it isn't one. */
+export async function decodeBits(
+  stream: PDFStream, objects: Objects,
+): Promise<{ data: Uint8Array | Uint8ClampedArray; width: number; height: number } | null> {
+  const width = stream.dict.getNumber('Width') ?? 0;
+  const height = stream.dict.getNumber('Height') ?? 0;
+  if (width <= 0 || height <= 0) return null;
+  const raw = await readSamples(stream, width, height, null, objects);
+  return { data: unpack({ ...raw, bits: 1, components: 1 }), width, height };
+}
+
 const lastFilter = (stream: PDFStream) => stream.getFilters().at(-1) ?? '';
 
 function decodeArray(dict: PDFDict): number[] | null {

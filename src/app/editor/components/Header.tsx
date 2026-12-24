@@ -6,7 +6,7 @@ import type { PDFDocumentData } from '@/engine';
 import { LogoMark } from '@/components/art/Logo';
 import { ThemeToggle } from '@/components/layout/ThemeToggle';
 import { confirmDialog } from './ConfirmDialog';
-import { DownloadMenu, type CompressedDownloadOptions } from './DownloadMenu';
+import { DownloadMenu } from './DownloadMenu';
 
 interface HeaderProps {
   fileName: string;
@@ -23,7 +23,7 @@ interface HeaderProps {
   onToggleSearch: () => void;
   onDownload: () => void;
   onDownloadWord: () => void;
-  onCompressedDownload: (opts: CompressedDownloadOptions) => void;
+  onCompress: () => void;
   onMoreFormats: () => void;
 }
 
@@ -32,7 +32,7 @@ const ICON_BUTTON = 'w-9 h-9 flex items-center justify-center rounded-lg shrink-
 
 export function Header({
   fileName, isDirty, isSaving, canUndo, canRedo, isSearchOpen, doc,
-  onClose, onUndo, onRedo, onToggleSearch, onDownload, onDownloadWord, onCompressedDownload, onMoreFormats,
+  onClose, onUndo, onRedo, onToggleSearch, onDownload, onDownloadWord, onCompress, onMoreFormats,
 }: HeaderProps) {
   /** Ask before leaving the editor while there are edits not yet downloaded. */
   const leave = async () => {
@@ -84,7 +84,7 @@ export function Header({
         doc={doc}
         onDownload={onDownload}
         onDownloadWord={onDownloadWord}
-        onCompressedDownload={onCompressedDownload}
+        onCompress={onCompress}
         onMoreFormats={onMoreFormats}
       />
     </header>

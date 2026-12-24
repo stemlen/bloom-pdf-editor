@@ -2,51 +2,34 @@
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowLeft, ChevronDown, ChevronRight, Download, FileArchive, FileText, FileType2, Images, Loader2, type LucideIcon } from 'lucide-react';
+import { ChevronDown, ChevronRight, Download, FileArchive, FileText, FileType2, Images, Loader2, type LucideIcon } from 'lucide-react';
 import type { PDFDocumentData } from '@/engine';
 import { estimateDocumentSize, formatFileSize } from '../export-formats';
 import { useIsMobile } from '../hooks/useIsMobile';
-
-export interface CompressedDownloadOptions {
-  /** JPEG quality 0–1. Used when targetBytes is not set. */
-  quality: number;
-  /** Target image DPI (downsamples denser images). */
-  dpi: number;
-  /** Optional max file size in bytes — binary-searches quality to fit. */
-  targetBytes?: number;
-}
 
 interface DownloadMenuProps {
   isSaving: boolean;
   doc: PDFDocumentData | null;
   onDownload: () => void;
   onDownloadWord: () => void;
-  onCompressedDownload: (opts: CompressedDownloadOptions) => void;
+  onCompress: () => void;
   onMoreFormats: () => void;
 }
 
-/** How small to make the file. Resolution and picture quality move together. */
-const SIZES = [
-  { label: 'A little smaller', desc: 'Pictures stay sharp in print', quality: 0.75, dpi: 300 },
-  { label: 'Much smaller', desc: 'Good for email and screens', quality: 0.5, dpi: 150 },
-  { label: 'As small as possible', desc: 'Pictures lose detail', quality: 0.2, dpi: 72 },
-];
-
-export function DownloadMenu({ isSaving, doc, onDownload, onDownloadWord, onCompressedDownload, onMoreFormats }: DownloadMenuProps) {
-  const [view, setView] = useState<'closed' | 'formats' | 'smaller'>('closed');
+export function DownloadMenu({ isSaving, doc, onDownload, onDownloadWord, onCompress, onMoreFormats }: DownloadMenuProps) {
+  const [isOpen, setIsOpen] = useState(false);
   const buttonRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const isMobile = useIsMobile();
-  const isOpen = view !== 'closed';
   const size = useMemo(() => (isOpen && doc ? estimateDocumentSize(doc).currentSizeBytes : 0), [isOpen, doc]);
 
   useEffect(() => {
     if (!isOpen) return;
     const onDown = (e: MouseEvent) => {
       const target = e.target as Node;
-      if (!buttonRef.current?.contains(target) && !menuRef.current?.contains(target)) setView('closed');
+      if (!buttonRef.current?.contains(target) && !menuRef.current?.contains(target)) setIsOpen(false);
     };
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setView('closed'); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setIsOpen(false); };
     document.addEventListener('mousedown', onDown);
     window.addEventListener('keydown', onKey);
     return () => {
@@ -55,7 +38,7 @@ export function DownloadMenu({ isSaving, doc, onDownload, onDownloadWord, onComp
     };
   }, [isOpen]);
 
-  const run = (action: () => void) => () => { setView('closed'); action(); };
+  const run = (action: () => void) => () => { setIsOpen(false); action(); };
 
   const menu = (
     <div
@@ -66,23 +49,10 @@ export function DownloadMenu({ isSaving, doc, onDownload, onDownloadWord, onComp
         ? 'fixed inset-x-0 bottom-0 rounded-t-2xl shadow-[0_-12px_40px_rgba(0,0,0,0.25)] pb-[calc(0.5rem+env(safe-area-inset-bottom))]'
         : 'absolute right-0 top-full mt-2 w-[330px] rounded-xl shadow-[0_16px_40px_-12px_rgba(0,0,0,0.3)] origin-top-right'}`}
     >
-      {view === 'formats' ? (
-        <>
-          <Row icon={FileText} label="PDF" desc={size ? `Full quality, about ${formatFileSize(size)}` : 'Full quality'} onClick={run(onDownload)} />
-          <Row icon={FileType2} label="Word document" desc="Editable .docx with the same layout" onClick={run(onDownloadWord)} />
-          <Row icon={FileArchive} label="Smaller PDF" desc="Shrink the pictures for email" more onClick={() => setView('smaller')} />
-          <Row icon={Images} label="More formats" desc="Excel, PowerPoint, images, text…" more onClick={run(onMoreFormats)} />
-        </>
-      ) : (
-        <>
-          <button type="button" onClick={() => setView('formats')} className="flex items-center gap-2 h-9 px-2 rounded-lg text-[13px] font-semibold hover:bg-muted transition-colors">
-            <ArrowLeft size={16} /> Smaller PDF
-          </button>
-          {SIZES.map((s) => (
-            <Row key={s.label} icon={FileArchive} label={s.label} desc={s.desc} onClick={run(() => onCompressedDownload({ quality: s.quality, dpi: s.dpi }))} />
-          ))}
-        </>
-      )}
+      <Row icon={FileText} label="PDF" desc={size ? `Full quality, about ${formatFileSize(size)}` : 'Full quality'} onClick={run(onDownload)} />
+      <Row icon={FileType2} label="Word document" desc="Editable .docx with the same layout" onClick={run(onDownloadWord)} />
+      <Row icon={FileArchive} label="Smaller PDF" desc="Choose how small, or an exact size" more onClick={run(onCompress)} />
+      <Row icon={Images} label="More formats" desc="Excel, PowerPoint, images, text…" more onClick={run(onMoreFormats)} />
     </div>
   );
 
@@ -102,7 +72,7 @@ export function DownloadMenu({ isSaving, doc, onDownload, onDownloadWord, onComp
         </button>
         <button
           type="button"
-          onClick={() => setView(isOpen ? 'closed' : 'formats')}
+          onClick={() => setIsOpen(!isOpen)}
           disabled={isSaving}
           title="Download options"
           aria-label="Download options"
