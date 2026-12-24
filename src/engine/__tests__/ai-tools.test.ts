@@ -160,6 +160,51 @@ describe.each(['sample.pdf', 'cff-fonts.pdf', 'framed-form.pdf', 'hindi-letter.p
   });
 });
 
+describe('paragraphs', () => {
+  const look = (l: { x: number; fontSize: number; runs: Array<{ fontName: string }> }) => [Math.round(l.x), Number(l.fontSize.toFixed(1)), l.runs[0].fontName];
+
+  it('reports and keeps sizes below 12 points', async () => {
+    const { run, lines } = await open('sample.pdf');
+    await run('read_pages', { from: 1, to: 1 });
+    const small = lines().filter(l => l.fontSize < 11.5);
+    expect(small.length).toBeGreaterThan(0);
+  });
+
+  it('keeps font, size and place, and says how many lines it takes', async () => {
+    const { run, lines } = await open('sample.pdf');
+    await run('read_pages', { from: 1, to: 1 });
+    const before = lines().slice(1, 4);
+    const r = await run('replace_lines', { page: 1, changes: [{ first_line: 2, last_line: 4, text: 'Bloom is a private PDF editor. Every edit runs inside the browser, so files never leave the device, and nobody else can read them.' }] });
+    expect(r.text).toContain('takes 2 lines now instead of 3, in the same size');
+    expect(look(lines()[1])).toEqual(look(before[0]));
+    expect(look(lines()[2])).toEqual(look(before[1]));
+    expect(lines()[2].baseline).toBeCloseTo(before[1].baseline, 1);
+  });
+
+  it('keeps a right-aligned line at the right edge, in its own size', async () => {
+    const { run, lines } = await open('hindi-letter.pdf');
+    await run('read_pages', { from: 1, to: 1 });
+    const [before] = lines();
+    const r = await run('replace_lines', { page: 1, changes: [{ first_line: 1, last_line: 1, text: 'दिनांक: १२/०२/२०२६' }] });
+    expect(r.text).toBe('Changed 1 of 1 place on page 1.');
+    expect(lines()[0].rightEdge).toBeCloseTo(before.rightEdge, 0);
+    expect(lines()[0].fontSize).toBeCloseTo(before.fontSize, 1);
+  });
+
+  it('does not pretend that a long text fits in one line', async () => {
+    const { run, lines } = await open('sample.pdf');
+    await run('read_pages', { from: 1, to: 1 });
+    const before = lines().map(l => l.text);
+    const all = before.slice(1, 4).join(' ');
+    const r = await run('replace_lines', { page: 1, changes: [{ first_line: 2, last_line: 4, text: all, max_lines: 1 }] });
+    expect(r.bad).toBe(true);
+    const letters = Number(/about (\d+) letters/.exec(r.text)![1]);
+    expect(lines().map(l => l.text)).toEqual(before);
+    const short = await run('replace_lines', { page: 1, changes: [{ first_line: 2, last_line: 4, text: all.slice(0, letters).replace(/\s+\S*$/, ''), max_lines: 1 }] });
+    expect(short.text).toContain('takes 1 line now');
+  });
+});
+
 describe('the request', () => {
   it('always starts the same, so it can be cached, and offers no pictures to a model without eyes', () => {
     expect(JSON.stringify(chatRequest('m', [], true))).toBe(JSON.stringify(chatRequest('m', [], true)));

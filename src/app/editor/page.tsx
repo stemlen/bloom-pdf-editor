@@ -429,7 +429,6 @@ export default function EditorPage() {
   /** CSS-pixel offset of the edit box from its natural position. */
   const [editOffsetCss, setEditOffsetCss] = useState({ x: 0, y: 0 });
   /** Manual size override in CSS px (null = auto-grow from content). */
-  const [editManualSize, setEditManualSize] = useState<{ w: number | null; h: number | null }>({ w: null, h: null });
   const [isSaving, setIsSaving] = useState(false);
   const [renderKey, setRenderKey] = useState(0);
 
@@ -1667,8 +1666,8 @@ export default function EditorPage() {
       const growW = coverWPdf * scale;
       const rx = leftPt.cssX + editOffsetCss.x;
       const ry = leftPt.cssY - ascent + editOffsetCss.y;
-      const rw = editManualSize.w ?? growW;
-      const rh = editManualSize.h ?? (ascent + descent);
+      const rw = growW;
+      const rh = ascent + descent;
 
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(rx - 0.5, ry - 0.5, rw + 1, rh + 1);
@@ -1929,7 +1928,7 @@ export default function EditorPage() {
         ctx.restore();
       }
     }
-  }, [selectedDrawing, editingLine, editText, caretPos, renderResult, doc, currentPage, scale, drawnPaths, activeTool, displayItems, selectedDisplayItem, editOffsetCss, editManualSize, editStyleOverrides, editSel, textFontSize, textUnderline, textColor, strokePaths, pageLinks, selectedLink, linksHighlighted, detectedTables, activeTableId]);
+  }, [selectedDrawing, editingLine, editText, caretPos, renderResult, doc, currentPage, scale, drawnPaths, activeTool, displayItems, selectedDisplayItem, editOffsetCss, editStyleOverrides, editSel, textFontSize, textUnderline, textColor, strokePaths, pageLinks, selectedLink, linksHighlighted, detectedTables, activeTableId]);
 
   // Re-draw overlay whenever edit state changes
   useEffect(() => { drawOverlay(); }, [drawOverlay]);
@@ -1990,7 +1989,6 @@ export default function EditorPage() {
     typingStyleRef.current = {};
     setEditStyleOverrides([]);
     setEditOffsetCss({ x: 0, y: 0 });
-    setEditManualSize({ w: null, h: null });
     setSelectedDisplayItem(null);
     setActiveTool('text');
     setSelectedLine(line);
@@ -2094,7 +2092,6 @@ export default function EditorPage() {
       typingStyleRef.current = {};
       setEditStyleOverrides([]);
       setEditOffsetCss({ x: 0, y: 0 });
-      setEditManualSize({ w: null, h: null });
       if (closeEdit) {
         setEditingLine(null);
         setSelectedLine(null);
@@ -2337,7 +2334,6 @@ export default function EditorPage() {
       typingStyleRef.current = {};
       setEditStyleOverrides([]);
       setEditOffsetCss({ x: 0, y: 0 });
-      setEditManualSize({ w: null, h: null });
       setIsDirty(true);
       if (closeEdit) {
         setEditingLine(null);
@@ -2373,6 +2369,32 @@ export default function EditorPage() {
       if (lineSaveRef.current === save) lineSaveRef.current = null;
     }
   }, []);
+
+  /** Give the paragraph being edited another width: its words wrap anew, in the same letters. */
+  const widenParagraph = useCallback(async (points: number) => {
+    const engine = engineRef.current;
+    const line = editingLineRef.current;
+    if (!engine || !doc || !line) return;
+    const page = doc.pages[currentPage];
+    await handleEditSubmit(true);
+    try {
+      const bytes = engine.getPageContentBytes(page, doc.objects);
+      const flow = engine.buildDocumentFlow(engine.interpretPage(bytes, page, doc.objects).textRuns);
+      const now = flow.lines.find((l: TextLine) => Math.abs(l.baseline - line.baseline) < 1.5 && Math.abs(l.x - line.x) < 3);
+      const result = now && engine.rebuildParagraph(bytes, page, doc.objects, engine.paragraphLines(bytes, page, doc.objects, now), { widen: points });
+      if (!result?.bytes) {
+        setError(result ? 'There is no free space below for the extra lines. Make it a little wider.' : 'The width of this text can\'t be changed.');
+        return;
+      }
+      await engine.updatePageContent(page.contentRefs, result.bytes, doc.objects);
+      pushEditorHistory('text-width');
+      setIsDirty(true);
+      setRenderKey(k => k + 1);
+    } catch (e) {
+      console.error('[Editor] Changing the width failed:', e);
+      setError(actionErrorMessage('Couldn\'t change the width', e));
+    }
+  }, [doc, currentPage, handleEditSubmit, pushEditorHistory]);
 
   /** Text typed into a form field becomes one undo step when the field is left. */
   const commitFormEdit = useCallback(() => {
@@ -2410,7 +2432,6 @@ export default function EditorPage() {
     typingStyleRef.current = {};
     setEditStyleOverrides([]);
     setEditOffsetCss({ x: 0, y: 0 });
-    setEditManualSize({ w: null, h: null });
     setEditingLine(null);
     setSelectedLine(null);
     setEditText('');
@@ -7440,10 +7461,9 @@ export default function EditorPage() {
                   onBlur={handleHiddenBlur}
                   offsetCssX={editOffsetCss.x}
                   offsetCssY={editOffsetCss.y}
-                  manualWidth={editManualSize.w}
-                  manualHeight={editManualSize.h}
                   onOffsetChange={(x, y) => setEditOffsetCss({ x, y })}
-                  onSizeChange={(w, h) => setEditManualSize({ w, h })}
+                  onWiden={(dx) => void widenParagraph(dx / scale)}
+                  maxWidth={renderResult.pageWidth * scale - left - editOffsetCss.x - 4 * scale}
                 />
               );
             })()}

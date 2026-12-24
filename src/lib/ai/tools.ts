@@ -157,7 +157,7 @@ export class AiTools {
     let done = 0;
     for (const g of groups) {
       const name = g.first_line === g.last_line ? `Line ${g.first_line}` : `Lines ${g.first_line} to ${g.last_line}`;
-      const note = await this.rewrite(p, g.lines, g.text.replace(/\r\n?/g, '\n').trim());
+      const note = await this.rewrite(p, g.lines, g.text.replace(/\r\n?/g, '\n').trim(), g.max_lines);
       if (note.done) done++;
       if (note.text) notes.push(`${name}: ${note.text}`);
     }
@@ -165,7 +165,7 @@ export class AiTools {
     return [`Changed ${done} of ${plural(groups.length, 'place')} on page ${page}.`, ...notes].join('\n');
   }
 
-  private async rewrite(p: number, seen: SeenLine[], text: string): Promise<{ done: boolean; text?: string }> {
+  private async rewrite(p: number, seen: SeenLine[], text: string, maxLines?: number): Promise<{ done: boolean; text?: string }> {
     const { engine, doc } = this.host();
     const page = doc().pages[p];
     const flow = this.flow(p);
@@ -185,14 +185,21 @@ export class AiTools {
       const room = this.roomRight(flow, line, p);
       const missing = await this.editLine(p, line, text, flow);
       if (!missing.length) {
-        const after = this.current(this.flow(p), { x: line.x, baseline: line.baseline, text });
+        // Centred and right-aligned lines start somewhere else now.
+        const after = this.flow(p).lines.find(l => Math.abs(l.baseline - line.baseline) < 1.5 && l.x < line.rightEdge && l.rightEdge > line.x && flat(l.text) === flat(text));
         // Nobody watches this edit being typed, so read back what the page says now.
-        if (after && flat(after.text) === flat(text) && after.rightEdge <= room) return { done: true };
+        if (after && after.rightEdge <= room) return { done: true };
       }
       // Too long for its place, or its font lacks the letters: set it again, smaller or in another font.
       await restore();
-      return this.block(p, seen, [line], text, room, restore);
+      // One line stays one line if slightly smaller letters are enough.
+      const one = await this.paragraph(p, [line], text, restore, maxLines ?? 1);
+      if (one?.done || maxLines) return one ?? { done: false, text: 'this text can\'t be set in a given number of lines.' };
+      return await this.paragraph(p, [line], text, restore) ?? this.block(p, seen, [line], text, room, restore);
     }
+    const set = await this.paragraph(p, lines, text, restore, maxLines);
+    if (set) return set;
+    if (maxLines) return { done: false, text: 'this text can\'t be set in a given number of lines.' };
     return this.block(p, seen, lines, text, Math.max(...lines.map(l => l.rightEdge)), restore);
   }
 
@@ -203,7 +210,7 @@ export class AiTools {
       && Math.abs(l.baseline - line.baseline) < line.fontSize * 0.8).map(l => l.x - line.fontSize * 0.5);
     const widest = Math.max(...flow.lines.map(l => l.rightEdge), box.x + box.width - Math.max(18, line.x - box.x));
     // A letter or so more than before is no reason to lay it out again.
-    return Math.min(...beside, Math.max(widest, line.rightEdge + line.fontSize * 1.5), box.x + Math.max(box.width - 6, line.rightEdge - box.x + 1));
+    return Math.min(...beside, Math.max(widest, line.rightEdge + Math.max(12, line.fontSize) * 1.5), box.x + Math.max(box.width - 6, line.rightEdge - box.x + 1));
   }
 
   /** Edit one line in place. Returns the characters that can't be shown; the page is then unchanged. */
@@ -236,6 +243,44 @@ export class AiTools {
       const line = this.current(flow, s);
       if (line) await this.editLine(p, line, '', flow);
     }
+  }
+
+  /** Lay a paragraph out again just as it was set: font, size, indent, alignment. Null if that can't be done here. */
+  private async paragraph(p: number, lines: TextLine[], text: string, restore: () => Promise<unknown>, maxLines?: number): Promise<{ done: boolean; text?: string } | null> {
+    const { engine, doc } = this.host();
+    const page = doc().pages[p];
+    const { objects } = doc();
+    const fonts = loadPageFonts(page.resources, objects);
+    await Promise.all([...new Set(lines.flatMap(l => l.runs.map(r => r.fontName)))].map((name) => {
+      const font = fonts.get(name);
+      return engine.loadFallbackFonts(font, engine.resolveRunStyleFlags(name, font), text);
+    }));
+    const others = this.flow(p).lines.filter(l => l.text.trim() && !lines.some(o => Math.abs(o.baseline - l.baseline) < 1.5 && Math.abs(o.x - l.x) < 3)).map(l => flat(l.text));
+    const result = engine.rebuildParagraph(engine.getPageContentBytes(page, objects), page, objects, lines, { text, maxLines, minScale: maxLines ? 0.85 : 0.7 });
+    if (!result) return null;
+    if (!result.bytes) {
+      return {
+        done: false,
+        text: `not changed: that text takes ${plural(result.lines, 'line')}, and there is room for ${maxLines ? plural(maxLines, 'line') : 'fewer'}. Shorten it to about ${result.letters} letters, spaces included.`,
+      };
+    }
+    if (result.missing.length) return null;
+    await engine.updatePageContent(page.contentRefs, result.bytes, objects);
+    // Nobody watches this being typed, so read back what the page says now.
+    const now = this.flow(p).lines.filter(l => l.text.trim()).map(l => flat(l.text));
+    const joined = flat(text).replace(/\s/g, '');
+    const all = now.join('').replace(/\s/g, '');
+    if (!all.includes(joined) || others.some(o => !now.includes(o))) {
+      await restore();
+      return null;
+    }
+    // Of the words, not of a larger number or bullet before them.
+    const last = lines[lines.length - 1].runs;
+    const size = last[last.length - 1].glyphs[0]?.fontSize || lines[0].fontSize;
+    return {
+      done: true,
+      text: `takes ${plural(result.lines, 'line')} now${lines.length !== result.lines ? ` instead of ${lines.length}` : ''}, ${result.scale < 0.99 ? `in smaller letters to fit (${(size * result.scale).toFixed(1)} instead of ${size.toFixed(1)} points)` : 'in the same size'}.`,
+    };
   }
 
   /** Lay a paragraph out again in the space it had, in the closest font. */
@@ -391,7 +436,7 @@ export class AiTools {
       );
       await engine.updatePageContent(page.contentRefs, bytes, doc().objects, true, page);
     }
-    return `Added the text to ${plural(list.length, 'page')}.${/\{pages?\}/.test(text) ? ` Page ${list[0]} says: ${words(list[0])}` : ''}`;
+    return `Added the text to ${plural(list.length, 'page')}.${/\{pages?\}/.test(text) ? ` Page ${list[0] + 1} says: ${words(list[0])}` : ''}`;
   }
 
   /** Page size the way it is shown. */
@@ -550,6 +595,8 @@ function unquoted(raw: unknown, paths: PropertyKey[][]): unknown {
 
 /** The line before ran to the edge, so this one goes on with its sentence. */
 function continues(before: TextLine, line: TextLine, all: TextLine[]): boolean {
+  // The next point of a list.
+  if (/^\s*([\u2022\u25aa\u25cf\u25cb\u25a0\u2013-]|\(?([0-9\u0966-\u096f]{1,3}|[a-zA-Z])[.)])\s/.test(line.text)) return false;
   const drop = before.baseline - line.baseline;
   if (Math.abs(before.fontSize - line.fontSize) > 0.6 || drop <= 0 || drop > line.fontSize * 2 || Math.abs(before.x - line.x) > line.fontSize * 3) return false;
   const edge = Math.max(...all.filter(l => Math.abs(l.x - line.x) < line.fontSize * 3 && Math.abs(l.fontSize - line.fontSize) < 0.6).map(l => l.rightEdge));

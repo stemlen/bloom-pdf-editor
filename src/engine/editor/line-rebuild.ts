@@ -75,6 +75,8 @@ interface Atom {
   hex: string | null;
   /** Advance in ems without letter-spacing. */
   w: number;
+  /** What the glyph itself moves the pen by, where that isn't `w` (a space set narrower or wider). */
+  adv?: number;
   /** Page points per em. */
   em: number;
   /** Resource name of the font to draw with. */
@@ -89,6 +91,8 @@ interface Atom {
   actual?: string;
   /** Horizontal compression applied to make a line fit (1 = none). */
   squeeze?: number;
+  /** Letter size compared with what the operator sets (1 = same); `em` includes it. */
+  scale?: number;
   /** Set on the glyphs of a shaped word while writing it out. */
   inSpan?: boolean;
   spanEnd?: boolean;
@@ -182,41 +186,11 @@ export function rebuildLineEdit(
   // Right-to-left text needs reordering, which this layout does not do.
   if (/[\u0590-\u08ff\ufb1d-\ufeff]/.test(newText + line.text)) return null;
 
-  const instructions = parseContentStream(contentBytes);
-  const interpreted = interpretPage(contentBytes, page, objects);
-  const pageGlyphs: PageGlyph[] = [];
-  const bySeq = new Map<number, PageGlyph>();
-  for (const run of interpreted.textRuns) {
-    for (const g of run.glyphs) {
-      if (g.virtual || g.seq === undefined || g.op === undefined) continue;
-      const pg = { g, run };
-      pageGlyphs.push(pg);
-      bySeq.set(g.seq, pg);
-    }
-  }
+  const { instructions, ctx } = readPage(contentBytes, page, objects);
 
   // ── The edited line, as laid out on the page now ──
-  const flowLines = buildDocumentFlow(interpreted.textRuns).lines.map(trimEdges);
-  const firstSeq = line.runs.flatMap(r => r.glyphs).find(g => g.seq !== undefined && !g.virtual);
-  if (!firstSeq) return null;
-  const known = bySeq.get(firstSeq.seq!);
-  if (!known || known.g.charCode !== firstSeq.charCode) return null;
-  const current = flowLines.find(l => l.runs.some(r => r.glyphs.some(g => g.seq === firstSeq.seq)));
-  if (!current || current.text !== line.text) return null;
-
-  const ctx: Ctx = {
-    page,
-    objects,
-    pageGlyphs,
-    bySeq,
-    lines: flowLines,
-    paths: interpreted.displayList.filter((d): d is PathItem => d.type === 'path'),
-    images: interpreted.displayList.filter((d): d is ImageItem => d.type === 'image'),
-    fonts: new Map(),
-    missing: [],
-    pageRight: page.mediaBox.x + page.mediaBox.width,
-    pageLeft: page.mediaBox.x,
-  };
+  const current = sameLine(line, ctx);
+  if (!current) return null;
 
   const simple = hasComplexScriptText(newText) || hasComplexScriptText(line.text) ? null : atomsOf(current, ctx);
   const oldAtoms = simple ?? clusterAtoms(current, ctx);
@@ -234,6 +208,227 @@ export function rebuildLineEdit(
   const bytes = emit(contentBytes, instructions, layout, ctx);
   if (!bytes) return null;
   return { bytes, missing: ctx.missing, wrapped: layout.wrapped };
+}
+
+/** The page as it is now: what every edit here starts from. */
+function readPage(contentBytes: Uint8Array, page: PDFPageInfo, objects: Map<string, PDFObject>): { instructions: CSInstruction[]; ctx: Ctx } {
+  const instructions = parseContentStream(contentBytes);
+  const interpreted = interpretPage(contentBytes, page, objects);
+  const pageGlyphs: PageGlyph[] = [];
+  const bySeq = new Map<number, PageGlyph>();
+  for (const run of interpreted.textRuns) {
+    for (const g of run.glyphs) {
+      if (g.virtual || g.seq === undefined || g.op === undefined) continue;
+      const pg = { g, run };
+      pageGlyphs.push(pg);
+      bySeq.set(g.seq, pg);
+    }
+  }
+  return {
+    instructions,
+    ctx: {
+      page,
+      objects,
+      pageGlyphs,
+      bySeq,
+      lines: buildDocumentFlow(interpreted.textRuns).lines.map(trimEdges),
+      paths: interpreted.displayList.filter((d): d is PathItem => d.type === 'path'),
+      images: interpreted.displayList.filter((d): d is ImageItem => d.type === 'image'),
+      fonts: new Map(),
+      missing: [],
+      pageRight: page.mediaBox.x + page.mediaBox.width,
+      pageLeft: page.mediaBox.x,
+    },
+  };
+}
+
+/** The line on the page now that `line` was read from, or null if it has changed since. */
+function sameLine(line: TextLine, ctx: Ctx): TextLine | null {
+  const first = line.runs.flatMap(r => r.glyphs).find(g => g.seq !== undefined && !g.virtual);
+  if (!first || ctx.bySeq.get(first.seq!)?.g.charCode !== first.charCode) return null;
+  const now = ctx.lines.find(l => l.runs.some(r => r.glyphs.some(g => g.seq === first.seq)));
+  return now?.text === line.text ? now : null;
+}
+
+// ─── Whole paragraphs ───────────────────────────────────────────────────────
+
+export interface ParagraphOptions {
+  /** New text; line breaks in it are kept. Without it the words stay as they are. */
+  text?: string;
+  /** Move the right edge by this many points. */
+  widen?: number;
+  /** The most lines it may take. */
+  maxLines?: number;
+  /** How small letters may get when there is no room otherwise (1 = never smaller). */
+  minScale?: number;
+}
+
+export type ParagraphResult =
+  | { bytes: Uint8Array; missing: number[]; lines: number; scale: number }
+  /** There is no room. `letters` is about how many would fit. */
+  | { bytes: null; lines: number; letters: number };
+
+/** All lines of the paragraph that `line` belongs to. */
+export function paragraphLines(contentBytes: Uint8Array, page: PDFPageInfo, objects: Map<string, PDFObject>, line: TextLine): TextLine[] {
+  const { ctx } = readPage(contentBytes, page, objects);
+  const now = sameLine(line, ctx);
+  return now ? columnOf(now, ctx, Math.max(1.2, now.fontSize * 0.12)) : [line];
+}
+
+/**
+ * Set a paragraph anew: same fonts, sizes, colours, indent, alignment and line
+ * spacing, with other words or another width. Null for text it can't handle.
+ */
+export function rebuildParagraph(
+  contentBytes: Uint8Array, page: PDFPageInfo, objects: Map<string, PDFObject>, given: TextLine[], options: ParagraphOptions,
+): ParagraphResult | null {
+  const { instructions, ctx } = readPage(contentBytes, page, objects);
+  const lines = given.map(l => sameLine(l, ctx)).filter((l): l is TextLine => !!l).sort((a, b) => b.baseline - a.baseline);
+  if (lines.length === 0 || lines.length < given.length || lines.some(l => l.runs.some(r => r.invisible))) return null;
+  // Side by side, they are cells or columns.
+  if (lines.some((l, i) => i > 0 && lines[i - 1].baseline - l.baseline < l.fontSize * 0.6)) return null;
+  const oldText = lines.map(l => l.text.trim()).join(' ');
+  const text = (options.text ?? oldText).trim();
+  if (!text || /[\u0590-\u08ff\ufb1d-\ufeff]/.test(text + oldText)) return null;
+
+  // ── What is there, as one long line with natural word gaps ──
+  const complex = hasComplexScriptText(text) || hasComplexScriptText(oldText);
+  const drawn: Atom[][] = [];
+  const old: Atom[] = [];
+  for (const l of lines) {
+    const own = (complex ? null : atomsOf(l, ctx)) ?? clusterAtoms(l, ctx);
+    if (!own || own.length === 0) return null;
+    drawn.push(own);
+    if (old.length > 0) old.push(spaceLike(old[old.length - 1], l, ctx));
+    old.push(...trimStart(trimEnd(own)));
+  }
+
+  const first = lines[0];
+  const near = Math.max(1.2, first.fontSize * 0.12);
+  const right = Math.max(...lines.map(l => l.rightEdge));
+  const onEdge = (l: TextLine) => Math.abs(l.rightEdge - right) < near;
+  const body = lines.slice(0, -1);
+  const justified = body.length > 0 && body.every(onEdge)
+    && (body.length > 1 || first.isJustified || ctx.lines.filter(l => !lines.includes(l) && onEdge(l)).length > 1);
+  const found = blockFor(first, ctx);
+  const align: Align = justified ? 'justify' : found.align === 'justify' ? 'left' : found.align;
+
+  const oneLine = { ...first, text: oldText, runs: lines.flatMap(l => l.runs) };
+  const plain = text.replace(/\s+/g, ' ');
+  const edited = plain === oldText.replace(/\s+/g, ' ') && options.text === undefined ? old.map(a => ({ ...a }))
+    : complex ? applyWords(old, plain, oneLine, ctx) : applyTyping(old, plain, oneLine, ctx);
+  if (!edited || edited.length === 0) return null;
+  let all = edited.map((a): Atom => (!isSpace(a) || (align !== 'justify' && a.src) ? a
+    : a.src ? { ...a, src: undefined, w: naturalSpace(a, ctx) } : a.w < 1.2 ? { ...a, w: Math.min(a.w, 0.3) } : a));
+
+  // ── A number or bullet stays where it is, and the lines hang beside it ──
+  let hang = lines[1]?.x ?? first.x;
+  let marker: Atom[] = [];
+  const startsAt = drawn[0].findIndex((a, i) => i > 0 && !isSpace(a) && isSpace(drawn[0][i - 1]));
+  if (isMarkerStart(first) && startsAt > 0 && first.text.trim().split(/\s+/)[0] === plain.split(' ')[0]) {
+    const textX = drawn[0][startsAt].x;
+    if (lines.length === 1 || Math.abs(textX - hang) < first.fontSize) {
+      const end = all.findIndex(isSpace);
+      if (end > 0) {
+        marker = all.slice(0, end);
+        all = trimStart(all.slice(end));
+        if (lines.length === 1) hang = textX;
+      }
+    }
+  }
+  const firstLeft = marker.length > 0 ? drawn[0][startsAt].x : first.x;
+
+  // Line breaks in the text, found again by counting words.
+  const parts: Atom[][] = [];
+  const counts = text.split(/\n/).map(t => t.trim().split(/\s+/).filter(Boolean).length);
+  if (marker.length > 0) counts[0]--;
+  let rest = all;
+  counts.forEach((count, i) => {
+    if (count <= 0) return;
+    let words = 0;
+    let to = 0;
+    while (to < rest.length && (words < count || !isSpace(rest[to]))) {
+      if (!isSpace(rest[to]) && (to + 1 === rest.length || isSpace(rest[to + 1]))) words++;
+      to++;
+    }
+    if (i === counts.length - 1) to = rest.length;
+    parts.push(trimEnd(rest.slice(0, to)));
+    rest = trimStart(rest.slice(to));
+  });
+
+  // ── Where it may go ──
+  const edge = ctx.pageRight - 4;
+  const ownRight = align === 'left' ? Math.max(right, found.right) : right;
+  const wide = options.widen === undefined ? ownRight : Math.max(hang + first.fontSize * 3, Math.min(edge, right + options.widen));
+  const pitch = lines.length > 1 ? (first.baseline - lines[lines.length - 1].baseline) / (lines.length - 1) : found.pitch;
+  const left = align === 'center' && options.widen === undefined ? found.left : Math.min(first.x, hang);
+  const block: Block = { lines, align, left, right: align === 'center' && options.widen === undefined ? found.right : wide, pitch, wrapLeft: hang };
+  const tracking = trackingOf(old);
+
+  const flow = (scale: number): Array<{ atoms: Atom[]; ends: boolean }> => {
+    const out: Array<{ atoms: Atom[]; ends: boolean }> = [];
+    for (const part of parts) {
+      let carry = scale === 1 ? part : part.map(a => ({ ...a, scale, em: a.em * scale }));
+      while (carry.length > 0) {
+        const from = align === 'center' || align === 'right' ? block.left : out.length === 0 ? firstLeft : hang;
+        const room = block.right - from;
+        // Justified lines are also set a little tight when that saves a word.
+        const words = spaceCount(carry.slice(0, breakPoint(carry, tracking, room) || carry.length));
+        const slack = align === 'justify' ? words * 0.03 * carry[0].em : 0;
+        if (measure(carry, tracking).width <= room + slack + 0.75) { out.push({ atoms: carry, ends: true }); break; }
+        const cut = breakPoint(carry, tracking, room + slack);
+        if (cut <= 0) {
+          // One word wider than the space: it has to be narrowed.
+          const word = carry.findIndex((a, i) => i > 0 && isSpace(a));
+          const to = word < 0 ? carry.length : word;
+          out.push({ atoms: squeezeAtoms(carry.slice(0, to), tracking, room), ends: to === carry.length });
+          carry = trimStart(carry.slice(to));
+          continue;
+        }
+        out.push({ atoms: carry.slice(0, cut), ends: false });
+        carry = trimStart(carry.slice(cut));
+      }
+    }
+    return out;
+  };
+  const baselineOf = (n: number, scale: number) => (scale === 1 && n < lines.length ? lines[n].baseline : first.baseline - pitch * scale * n);
+  const allowed = (count: number, scale: number) => {
+    if (count > (options.maxLines ?? Infinity)) return false;
+    const lowest = lines[lines.length - 1].baseline;
+    for (let n = 1; n < count; n++) {
+      if (baselineOf(n, scale) >= lowest - 0.5) continue;
+      if (!roomBelow({ ...block, pitch: pitch * scale }, lines.length, baselineOf(n - 1, scale), ctx)) return false;
+    }
+    return true;
+  };
+  let scale = 1;
+  let set = flow(1);
+  const naturalLines = set.length;
+  while (!allowed(set.length, scale) && scale - 0.02 >= (options.minScale ?? 1)) {
+    scale = Math.round((scale - 0.02) * 100) / 100;
+    set = flow(scale);
+  }
+  if (!allowed(set.length, scale)) {
+    let fit = options.maxLines ?? naturalLines;
+    while (fit > 1 && !allowed(fit, 1)) fit--;
+    const width = parts.reduce((n, p) => n + measure(p, tracking).width, 0);
+    return { bytes: null, lines: naturalLines, letters: Math.floor(plain.length * Math.min(1, (fit * (block.right - hang) * 0.95) / width)) };
+  }
+
+  const placed: Atom[] = [];
+  if (marker.length > 0) {
+    const m = measure(marker, 0);
+    marker.forEach((a, i) => placed.push({ ...a, x: first.x + m.x[i], y: first.baseline }));
+  }
+  set.forEach(({ atoms, ends }, n) => {
+    const from = n === 0 ? firstLeft : hang;
+    const full = !ends || measure(atoms, tracking).width > block.right - from;
+    place(atoms, placed, block, from, baselineOf(n, scale), tracking, align === 'justify' && full);
+  });
+  lines.forEach((l, i) => adjustDecorations(instructions, l, drawn[i], placed, ctx));
+  settleActualText(instructions, old, placed);
+  const bytes = emit(contentBytes, instructions, { placed, changed: lines, wrapped: true }, ctx);
+  return bytes && { bytes, missing: ctx.missing, lines: set.length, scale };
 }
 
 /** Line extents without the invisible spaces many PDFs leave at line ends. */
@@ -300,6 +495,7 @@ function atomFromGlyph(src: PageGlyph, ctx: Ctx): Atom {
     text: g.unicode,
     hex: g.charCode.toString(16).padStart(wide ? 4 : 2, '0'),
     w: g.textSpaceWidth,
+    adv: g.textSpaceWidth,
     em: glyphEm(g),
     font: run.fontName,
     op: g.op!,
@@ -457,7 +653,7 @@ function shapeWord(text: string, style: Atom, ctx: Ctx): Atom | null {
     op: style.op,
   }));
   return {
-    ...style, text, actual: text, font: shaped.name, hex: parts[0].hex, parts,
+    ...style, adv: undefined, text, actual: text, font: shaped.name, hex: parts[0].hex, parts,
     w: shaped.glyphs.reduce((sum, g) => sum + g.advance, 0),
   };
 }
@@ -468,11 +664,11 @@ function typedAtoms(text: string, style: Atom, line: TextLine, ctx: Ctx): Atom[]
   const font = fontOf(ctx, style.font);
   const spaceW = lineSpace(line);
   return Array.from(text).map((ch): Atom => {
-    const base: Atom = { ...style, text: ch, src: undefined, hex: null, w: 0 };
+    const base: Atom = { ...style, text: ch, src: undefined, hex: null, w: 0, adv: undefined };
     if (ch === '\t' || ch === ' ' || ch === '\u00a0') {
       const enc = encodeOne(' ', font, ctx, style.font);
       return enc
-        ? { ...base, text: ' ', hex: enc.hex, w: spaceW ?? enc.w }
+        ? { ...base, text: ' ', hex: enc.hex, w: spaceW ?? enc.w, adv: enc.w }
         : { ...base, text: ' ', hex: null, w: spaceW ?? 0.25 };
     }
     const own = encodeOne(ch, font, ctx, style.font);
@@ -591,7 +787,7 @@ function measure(atoms: Atom[], tracking: number): { x: number[]; width: number 
     const follows = a.src && b?.src && b.src.g.seq === lastSeq(a)! + 1
       && Math.abs(a.src.g.tRm.f - b.src.g.tRm.f) < a.em * 0.5;
     if (follows) {
-      const gap = b.src!.g.tRm.e - a.src!.g.tRm.e;
+      const gap = (b.src!.g.tRm.e - a.src!.g.tRm.e) * (a.scale ?? 1);
       if (gap >= 0 && gap < a.em * (a.w + 1.2)) {
         pen += gap * k;
         continue;
@@ -690,7 +886,7 @@ const spaceCount = (a: Atom[]) => trimEnd(a).filter(isSpace).length;
 
 function spaceLike(near: Atom, line: TextLine, ctx: Ctx): Atom {
   const enc = encodeOne(' ', fontOf(ctx, near.font), ctx, near.font);
-  return { ...near, text: ' ', src: undefined, hex: enc?.hex ?? null, w: enc?.w ?? Math.min(lineSpace(line) ?? 0.25, 0.3) };
+  return { ...near, text: ' ', src: undefined, hex: enc?.hex ?? null, adv: enc?.w, w: enc?.w ?? Math.min(lineSpace(line) ?? 0.25, 0.3) };
 }
 
 /** A space's own width, or the gap it stands for when that is a tab stop. */
@@ -751,7 +947,7 @@ function place(
   const end = trimEnd(atoms).length;
   atoms.forEach((a, i) => {
     // Superscripts and other raised glyphs keep their offset from the baseline.
-    const rise = a.src ? a.src.g.tRm.f - nearestBaseline(a.src, block) : 0;
+    const rise = a.src ? (a.src.g.tRm.f - nearestBaseline(a.src, block)) * (a.scale ?? 1) : 0;
     out.push({ ...a, x: x0 + m.x[i] + shift, y: baseline + rise });
     if (isSpace(a) && i < end) shift += perSpace;
   });
@@ -883,8 +1079,10 @@ function columnOf(line: TextLine, ctx: Ctx, near: number): TextLine[] {
       if (words(upper) < 3 || upper.width < fs * 9) break;
       if (isMarkerStart(lower)) break;
       // A line in another face (a bold title under a list item) starts something new.
-      const faces = new Set(upper.runs.filter(r => r.text.trim()).map(r => r.fontName));
-      if (!lower.runs.some(r => r.text.trim() && faces.has(r.fontName))) break;
+      // Some programs give one face a new name on every line, so compare the faces themselves.
+      const face = (name: string) => fontOf(ctx, name)?.baseFont.replace(/^[A-Z]{6}\+/, '') || name;
+      const faces = new Set(upper.runs.filter(r => r.text.trim()).map(r => face(r.fontName)));
+      if (!lower.runs.some(r => r.text.trim() && faces.has(face(r.fontName)))) break;
       const sameLeft = Math.abs(upper.x - lower.x) < near;
       const sameRight = Math.abs(upper.rightEdge - lower.rightEdge) < near;
       const sameCentre = Math.abs(centerOf(upper) - centerOf(lower)) < near;
@@ -1209,10 +1407,11 @@ function emit(bytes: Uint8Array, ins: CSInstruction[], layout: Layout, ctx: Ctx)
 /** One entry per drawn glyph; a shaped word keeps its text on the first one. */
 function flatten(a: Atom): Atom[] {
   if (!a.parts) return [a];
-  const k = a.squeeze ?? 1;
+  const size = a.scale ?? 1;
+  const k = (a.squeeze ?? 1) * size;
   return a.parts.map((p, i) => ({
-    ...a, parts: undefined, hex: p.hex, w: p.w, font: p.font, op: p.op,
-    x: a.x + p.dx * k, y: a.y + p.dy, actual: a.actual && i === 0 ? a.actual : undefined,
+    ...a, parts: undefined, hex: p.hex, w: p.w, adv: p.w, font: p.font, op: p.op,
+    x: a.x + p.dx * k, y: a.y + p.dy * size, actual: a.actual && i === 0 ? a.actual : undefined,
     spanEnd: a.actual !== undefined && i === a.parts!.length - 1, inSpan: a.actual !== undefined,
   }));
 }
@@ -1236,6 +1435,7 @@ function emitOp(instr: CSInstruction, st: TextState, atoms: Atom[], ctx: Ctx): s
   if (st.tc) out += '0 Tc ';
   if (st.tw) out += '0 Tw ';
   let font = st.font;
+  let size = 1;
   let tz = st.tz;
 
   for (let i = 0; i < atoms.length;) {
@@ -1243,7 +1443,8 @@ function emitOp(instr: CSInstruction, st: TextState, atoms: Atom[], ctx: Ctx): s
     const type3 = !!fontOf(ctx, a.font)?.charProcs?.size;
     // Text sized by its own operator keeps that size when it wraps elsewhere.
     const squeeze = a.squeeze ?? 1;
-    const unit = em * squeeze;
+    const scale = a.scale ?? 1;
+    const unit = em * squeeze * scale;
     let j = i;
     let body = '';
     let hex = '';
@@ -1251,7 +1452,7 @@ function emitOp(instr: CSInstruction, st: TextState, atoms: Atom[], ctx: Ctx): s
     const flushHex = () => { if (hex) { body += `<${hex}>`; hex = ''; } };
     for (; j < atoms.length; j++) {
       const b = atoms[j];
-      if (j > i && (type3 || b.actual || !!b.inSpan !== !!a.inSpan || b.font !== a.font || (b.squeeze ?? 1) !== squeeze || Math.abs(b.y - a.y) > 0.005
+      if (j > i && (type3 || b.actual || !!b.inSpan !== !!a.inSpan || b.font !== a.font || (b.scale ?? 1) !== scale || (b.squeeze ?? 1) !== squeeze || Math.abs(b.y - a.y) > 0.005
         || b.x < pen - em * 2 || b.x > pen + em * 40)) break;
       const adjust = Math.round(-((b.x - pen) / unit) * 1000 * 100) / 100;
       if (j > i && Math.abs(adjust) >= 0.02) {
@@ -1260,7 +1461,7 @@ function emitOp(instr: CSInstruction, st: TextState, atoms: Atom[], ctx: Ctx): s
         pen += (-adjust / 1000) * unit;
       }
       hex += b.hex;
-      pen += b.w * unit;
+      pen += (b.adv ?? b.w) * unit;
     }
     flushHex();
     // Text matrix that puts the origin at the page point (x, y).
@@ -1268,9 +1469,10 @@ function emitOp(instr: CSInstruction, st: TextState, atoms: Atom[], ctx: Ctx): s
     const py = a.y - st.ts * lin[3] - st.ctm[5];
     const e = (px * st.ctm[3] - py * st.ctm[2]) / det;
     const f = (py * st.ctm[0] - px * st.ctm[1]) / det;
-    if (a.font !== font) {
-      out += `${nm(a.font)} ${n6(st.size)} Tf `;
+    if (a.font !== font || scale !== size) {
+      out += `${nm(a.font)} ${n6(st.size * scale)} Tf `;
       font = a.font;
+      size = scale;
     }
     if (st.tz * squeeze !== tz) {
       tz = st.tz * squeeze;
@@ -1281,7 +1483,7 @@ function emitOp(instr: CSInstruction, st: TextState, atoms: Atom[], ctx: Ctx): s
     if (atoms[j - 1].spanEnd) out += 'EMC\n';
     i = j;
   }
-  if (font !== st.font) out += `${nm(st.font)} ${n6(st.size)} Tf `;
+  if (font !== st.font || size !== 1) out += `${nm(st.font)} ${n6(st.size)} Tf `;
   if (tz !== st.tz) out += `${n6(st.tz)} Tz `;
   if (st.tc) out += `${n6(st.tc)} Tc `;
   if (st.tw) out += `${n6(st.tw)} Tw `;

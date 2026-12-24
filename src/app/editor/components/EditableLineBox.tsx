@@ -43,17 +43,16 @@ export interface EditableLineBoxProps {
   onBlur: () => void;
   /** Called when the box is moved (delta in CSS pixels from session start). */
   onOffsetChange: (cssDx: number, cssDy: number) => void;
-  /** Called when the user manually resizes (CSS px). */
-  onSizeChange: (width: number, height: number) => void;
+  /** The right edge was dragged this far (CSS px): the paragraph gets a new width. */
+  onWiden: (dx: number) => void;
+  /** How wide the box can be drawn (CSS px): up to the edge of the page. */
+  maxWidth: number;
   /** Current drag offset from original position (CSS px). */
   offsetCssX: number;
   offsetCssY: number;
-  /** Manual size override (CSS px); null = auto from content. */
-  manualWidth: number | null;
-  manualHeight: number | null;
 }
 
-type DragMode = 'move' | 'resize-e' | 'resize-s' | 'resize-se' | null;
+type DragMode = 'move' | 'resize-e' | null;
 
 /**
  * Sejda/Acrobat-style line editor:
@@ -68,8 +67,8 @@ export function EditableLineBox(props: EditableLineBoxProps) {
     fontSizeCss, fontFamily, fontWeight, fontStyle, underline, color,
     segments, text, caretStart, caretEnd,
     textRef, onTextInput, onKeyDown, onSelect, onBlur,
-    onOffsetChange, onSizeChange,
-    offsetCssX, offsetCssY, manualWidth, manualHeight,
+    onOffsetChange, onWiden, maxWidth,
+    offsetCssX, offsetCssY,
   } = props;
 
   const [autoWidth, setAutoWidth] = useState(naturalWidth);
@@ -262,9 +261,10 @@ export function EditableLineBox(props: EditableLineBoxProps) {
     }
   }, [caretStart, caretEnd, text, textRef]);
 
-  // Manual resize sets a floor; content can still grow past it while typing.
-  const width = Math.max(autoWidth, manualWidth ?? naturalWidth);
-  const height = Math.max(naturalHeight, manualHeight ?? 0);
+  /** Width while the right edge is being dragged. */
+  const [dragWidth, setDragWidth] = useState<number | null>(null);
+  const width = dragWidth ?? autoWidth;
+  const height = naturalHeight;
 
   const onPointerMove = useCallback((e: PointerEvent) => {
     const mode = dragMode.current;
@@ -275,20 +275,20 @@ export function EditableLineBox(props: EditableLineBoxProps) {
     if (mode === 'move') {
       onOffsetChange(dragStart.current.ox + dx, dragStart.current.oy + dy);
     } else if (mode === 'resize-e') {
-      onSizeChange(Math.max(40, dragStart.current.w + dx), height);
-    } else if (mode === 'resize-s') {
-      onSizeChange(width, Math.max(fontSizeCss, dragStart.current.h + dy));
-    } else if (mode === 'resize-se') {
-      onSizeChange(
-        Math.max(40, dragStart.current.w + dx),
-        Math.max(fontSizeCss, dragStart.current.h + dy),
-      );
+      setDragWidth(Math.max(40, Math.min(maxWidth, dragStart.current.w + dx)));
     }
-  }, [onOffsetChange, onSizeChange, width, height, fontSizeCss]);
+  }, [onOffsetChange, maxWidth]);
 
+  const dragWidthRef = useRef<number | null>(null);
+  useEffect(() => { dragWidthRef.current = dragWidth; }, [dragWidth]);
   const endDrag = useCallback(() => {
+    const to = dragWidthRef.current;
+    if (dragMode.current === 'resize-e' && to !== null) {
+      setDragWidth(null);
+      if (Math.abs(to - dragStart.current.w) > 3) onWiden(to - dragStart.current.w);
+    }
     dragMode.current = null;
-  }, []);
+  }, [onWiden]);
 
   const attachDragListeners = useWindowPointerDrag(onPointerMove, endDrag);
 
@@ -547,22 +547,15 @@ export function EditableLineBox(props: EditableLineBoxProps) {
         onFocus={focusInput}
       />
 
-      {/* Resize handles */}
+      {/* Drag the right edge: the paragraph wraps to the new width */}
       <div
-        className="absolute top-0 -right-1.5 w-3 h-full cursor-ew-resize z-30"
+        data-testid="widen-text"
+        className="absolute top-0 -right-2 w-4 h-full cursor-ew-resize z-30 flex items-center justify-center touch-none"
         onPointerDown={(e) => startDrag('resize-e', e)}
-        title="Resize width"
-      />
-      <div
-        className="absolute -bottom-1.5 left-0 h-3 w-full cursor-ns-resize z-30"
-        onPointerDown={(e) => startDrag('resize-s', e)}
-        title="Resize height"
-      />
-      <div
-        className="absolute -right-1.5 -bottom-1.5 w-2.5 h-2.5 bg-card border-[1.5px] border-primary rounded-full cursor-se-resize z-40"
-        onPointerDown={(e) => startDrag('resize-se', e)}
-        title="Resize"
-      />
+        title="Drag to make this paragraph wider or narrower"
+      >
+        <span className="block w-2 h-[70%] min-h-2.5 max-h-5 rounded-full bg-card border-[1.5px] border-primary" />
+      </div>
     </div>
   );
 }
