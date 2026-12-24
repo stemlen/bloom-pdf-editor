@@ -37,7 +37,7 @@ export class MarkdownExporter {
           break;
         case 'list':
           b.items.forEach((item, i) => {
-            lines.push(b.ordered ? `${i + 1}. ${item}` : `- ${item}`);
+            lines.push(b.ordered ? `${b.start + i}. ${item}` : `- ${item}`);
           });
           lines.push('');
           break;
@@ -52,7 +52,7 @@ export class MarkdownExporter {
           break;
         }
         case 'image':
-          lines.push(`![${b.alt}]()`, '');
+          lines.push(`*[${b.alt}]*`, '');
           break;
         case 'link':
           lines.push(`[${b.text}](${b.uri})`, '');
@@ -60,8 +60,10 @@ export class MarkdownExporter {
       }
     }
 
-    // Footnotes from structure
-    const notes = udm.structure?.footnotes ?? [];
+    // Footnotes from structure, unless the text above already has them.
+    const squash = (s: string) => s.replace(/[\s|]+/g, '');
+    const shown = squash(lines.join(''));
+    const notes = (udm.structure?.footnotes ?? []).filter((n) => n.body.trim() && !shown.includes(squash(n.body)));
     if (notes.length) {
       lines.push('---', '');
       for (const n of notes) {

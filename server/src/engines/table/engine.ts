@@ -5,6 +5,7 @@ import type { SemanticDocument } from '../semantic/types.js';
 import type { TypographyAnalysis } from '../typography/types.js';
 import { createDefaultTableStrategies } from './algorithms/defaults.js';
 import type { TableEngineInput, TableStrategies } from './algorithms/types.js';
+import { dropEmptySlots } from './compact.js';
 import { integrateTables } from './integrate.js';
 import type {
   LogicalColumn,
@@ -125,10 +126,13 @@ export class TableDetectionEngine {
     const tableId = createId('table');
     for (const c of cells) c.parentId = tableId;
 
+    // Top row first, like the cells.
+    const ys = [...grid.ys].sort((a, b) => b - a);
+    const bandHeights = ys.slice(1).map((y, i) => ys[i]! - y);
     const rows: LogicalRow[] = [];
     for (let r = 0; r < rowCount; r++) {
       const rowCells = cells.filter((c) => c.rowIndex === r);
-      const height = rowCells[0]?.bbox.height ?? 0;
+      const height = bandHeights[r] ?? 0;
       const row: LogicalRow = {
         id: createId('trow'),
         parentId: tableId,
@@ -178,6 +182,9 @@ export class TableDetectionEngine {
         header: 0.5,
       },
     };
+
+    if (grid.kind !== 'borderless') table = dropEmptySlots(table);
+    if (table.columns.length < 2 || table.rows.length < 2) return null;
 
     table = this.strategies.headers.annotate(table, input);
     table = this.strategies.columns.analyze(table);

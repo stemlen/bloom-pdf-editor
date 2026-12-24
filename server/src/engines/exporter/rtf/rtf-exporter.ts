@@ -32,7 +32,7 @@ export class RtfExporter {
           break;
         case 'list':
           b.items.forEach((item, i) => {
-            const bullet = b.ordered ? `${i + 1}.` : '\\bullet';
+            const bullet = b.ordered ? `${b.start + i}.` : '\\bullet';
             parts.push(`\\pard\\li360 ${bullet} ${escRtf(item)}\\par`);
           });
           break;

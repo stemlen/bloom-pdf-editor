@@ -269,7 +269,9 @@ function mergeAdjacentLists(
       node.type === 'list' &&
       prev?.type === 'list' &&
       prev.listStyle === node.listStyle &&
-      prev.pageIndex === node.pageIndex
+      prev.pageIndex === node.pageIndex &&
+      // "1." again is a new list.
+      !(node.listStyle === 'numbered' && node.items[0]?.marker === '1')
     ) {
       for (const item of node.items) {
         item.parentId = prev.id;

@@ -19,7 +19,7 @@ export class TxtExporter {
           break;
         case 'list':
           b.items.forEach((item, i) => {
-            lines.push(b.ordered ? `${i + 1}. ${item}` : `• ${item}`);
+            lines.push(b.ordered ? `${b.start + i}. ${item}` : `• ${item}`);
           });
           lines.push('');
           break;

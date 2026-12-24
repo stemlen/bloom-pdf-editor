@@ -2,6 +2,8 @@ import type { BoundingBox } from '../common/geometry.js';
 import type { RawVector } from '../parser/raw-model.js';
 import type { SemanticNode } from '../semantic/types.js';
 import type { IGridBuilder, TableEngineInput } from './algorithms/types.js';
+import { columnSeparators, textRows } from './lattice.js';
+import { pageWords } from './words.js';
 import type { GridLine, TableCandidate, TableGrid } from './types.js';
 
 /**
@@ -96,7 +98,10 @@ function tryBorderlessGrid(
   if (colCenters.length < 2 || rowCenters.length < 2) return null;
 
   // Build separators midway between centers, plus outer edges
-  const xs = boundariesFromCenters(colCenters, candidate.bbox.x, candidate.bbox.x + candidate.bbox.width);
+  const separators = columnSeparators(textRows(pageWords(input, candidate.pageIndex), candidate.bbox));
+  const xs = separators
+    ? [candidate.bbox.x, ...separators, candidate.bbox.x + candidate.bbox.width]
+    : boundariesFromCenters(colCenters, candidate.bbox.x, candidate.bbox.x + candidate.bbox.width);
   const ys = boundariesFromCenters(rowCenters, candidate.bbox.y, candidate.bbox.y + candidate.bbox.height);
 
   if (xs.length < 3 || ys.length < 3) return null;
@@ -131,10 +136,25 @@ function pageSpaceCommands(v: RawVector): RawVector['pathCommands'] {
   const inBox = (x: number, y: number) =>
     x >= box.x - 2 && x <= box.x + box.width + 2 && y >= box.y - 2 && y <= box.y + box.height + 2;
   const pts = v.pathCommands.flatMap((cmd) =>
-    'x' in cmd && 'y' in cmd ? [[cmd.x as number, cmd.y as number] as const] : [],
+    cmd.op === 're'
+      ? [[cmd.x, cmd.y] as const, [cmd.x + cmd.w, cmd.y + cmd.h] as const]
+      : 'x' in cmd && 'y' in cmd
+        ? [[cmd.x as number, cmd.y as number] as const]
+        : [],
   );
   if (pts.every(([x, y]) => inBox(x, y))) return v.pathCommands;
-  // Rotated or skewed paths are not ruling lines; only axis-aligned CTMs map cleanly.
+  // Skewed paths are not ruling lines; only quarter turns keep them straight.
+  if (Math.abs(a) < 1e-6 && Math.abs(d) < 1e-6) {
+    return v.pathCommands.map((cmd) => {
+      if (cmd.op === 're') {
+        return { ...cmd, x: c * cmd.y + e, y: b * cmd.x + f, w: c * cmd.h, h: b * cmd.w };
+      }
+      if ('x' in cmd && 'y' in cmd) {
+        return { ...cmd, x: c * (cmd.y as number) + e, y: b * (cmd.x as number) + f };
+      }
+      return cmd;
+    }) as RawVector['pathCommands'];
+  }
   if (b !== 0 || c !== 0) return [];
   return v.pathCommands.map((cmd) => {
     if (cmd.op === 're') {

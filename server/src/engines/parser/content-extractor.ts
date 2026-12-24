@@ -65,9 +65,9 @@ class InlineDict {
   constructor(readonly entries: Map<string, unknown>) {}
 }
 
-function defaultState(): GraphicsState {
+function defaultState(ctm: Matrix2D): GraphicsState {
   return {
-    ctm: IDENTITY_MATRIX,
+    ctm,
     fillColor: { space: 'DeviceGray', values: [0] },
     strokeColor: { space: 'DeviceGray', values: [0] },
     lineWidth: 1,
@@ -98,8 +98,10 @@ export async function extractPageRaw(
   graph: ObjectGraph,
 ): Promise<RawPage> {
   const [x0, y0, x1, y1] = page.mediaBox;
-  const width = Math.abs(x1 - x0);
-  const height = Math.abs(y1 - y0);
+  const upright = uprightMatrix(page);
+  const turned = page.rotate % 180 !== 0;
+  const width = Math.abs(turned ? y1 - y0 : x1 - x0);
+  const height = Math.abs(turned ? x1 - x0 : y1 - y0);
   const pageId = createId('page');
 
   const characters: RawCharacter[] = [];
@@ -110,15 +112,13 @@ export async function extractPageRaw(
   const spatial = new PageSpatialIndex();
 
   const stack: GraphicsState[] = [];
-  let gs = defaultState();
+  let gs = defaultState(upright);
   let z = 0;
   const path: PathCommand[] = [];
 
-  const fontMap = await loadPageFonts(page.resources, objects, fonts);
-  const xObjectMap = collectXObjects(page.resources, objects);
+  let fontMap = await loadPageFonts(page.resources, objects, fonts);
+  let xObjectMap = collectXObjects(page.resources, objects);
 
-  const lexer = new PdfLexer(content);
-  const operands: Array<number | string | PdfName | InlineDict | Array<number | string>> = [];
 
   const flushPath = (paint: RawVector['paint']) => {
     if (path.length === 0) return;
@@ -157,7 +157,7 @@ export async function extractPageRaw(
   };
 
   const markedContent: MarkedContent[] = [];
-  const properties = collectProperties(page.resources, objects);
+  let properties = collectProperties(page.resources, objects);
   /** Outermost open ActualText sequence: it replaces everything painted inside it. */
   const actualTextSpan = () => markedContent.find((m) => m.actualText !== null);
 
@@ -353,279 +353,315 @@ export async function extractPageRaw(
     spatial.insert({ id: runId, type: 'textRun', bbox: runBBox, zIndex: run.zIndex });
   };
 
-  while (true) {
-    const tok = lexer.nextToken();
-    if (tok.kind === 'eof') break;
+  /** Run a content stream: the page's own, or that of a form drawn on it. */
+  const interpret = async (stream: Uint8Array, depth: number): Promise<void> => {
+    const lexer = new PdfLexer(stream);
+    const operands: Array<number | string | PdfName | InlineDict | Array<number | string>> = [];
+    while (true) {
+      const tok = lexer.nextToken();
+      if (tok.kind === 'eof') break;
 
-    if (tok.kind === 'number') {
-      operands.push(tok.value);
-      continue;
-    }
-    if (tok.kind === 'string') {
-      operands.push(tok.value);
-      continue;
-    }
-    if (tok.kind === 'name') {
-      operands.push(new PdfName(tok.value));
-      continue;
-    }
-    if (tok.kind === 'dictStart') {
-      operands.push(readInlineDict(lexer));
-      continue;
-    }
-    if (tok.kind === 'arrayStart') {
-      const arr: Array<number | string> = [];
-      while (true) {
-        const t = lexer.nextToken();
-        if (t.kind === 'arrayEnd' || t.kind === 'eof') break;
-        if (t.kind === 'number') arr.push(t.value);
-        else if (t.kind === 'string') arr.push(t.value);
+      if (tok.kind === 'number') {
+        operands.push(tok.value);
+        continue;
       }
-      operands.push(arr);
-      continue;
-    }
-    if (tok.kind !== 'word') {
+      if (tok.kind === 'string') {
+        operands.push(tok.value);
+        continue;
+      }
+      if (tok.kind === 'name') {
+        operands.push(new PdfName(tok.value));
+        continue;
+      }
+      if (tok.kind === 'dictStart') {
+        operands.push(readInlineDict(lexer));
+        continue;
+      }
+      if (tok.kind === 'arrayStart') {
+        const arr: Array<number | string> = [];
+        while (true) {
+          const t = lexer.nextToken();
+          if (t.kind === 'arrayEnd' || t.kind === 'eof') break;
+          if (t.kind === 'number') arr.push(t.value);
+          else if (t.kind === 'string') arr.push(t.value);
+        }
+        operands.push(arr);
+        continue;
+      }
+      if (tok.kind !== 'word') {
+        operands.length = 0;
+        continue;
+      }
+
+      const op = tok.value;
+      switch (op) {
+        case 'ID':
+          lexer.skipInlineImage();
+          break;
+        case 'q':
+          stack.push(structuredClone(gs));
+          break;
+        case 'Q':
+          gs = stack.pop() ?? defaultState(upright);
+          break;
+        case 'cm': {
+          const [a, b, c, d, e, f] = nums(operands, 6);
+          // PDF 8.4.4: CTM' = M × CTM (the new matrix applies first).
+          gs.ctm = multiplyMatrix([a, b, c, d, e, f], gs.ctm);
+          break;
+        }
+        case 'w':
+          gs.lineWidth = num(operands, 0);
+          break;
+        case 'J':
+          gs.lineCap = num(operands, 0);
+          break;
+        case 'j':
+          gs.lineJoin = num(operands, 0);
+          break;
+        case 'd': {
+          const dash = operands.find((o) => Array.isArray(o)) as number[] | undefined;
+          gs.dash = dash ?? [];
+          break;
+        }
+        case 'rg':
+        case 'RG': {
+          const [r, g, b] = nums(operands, 3);
+          const color: ColorValue = { space: 'DeviceRGB', values: [r, g, b] };
+          if (op === 'rg') gs.fillColor = color;
+          else gs.strokeColor = color;
+          break;
+        }
+        case 'g':
+        case 'G': {
+          const [v] = nums(operands, 1);
+          const color: ColorValue = { space: 'DeviceGray', values: [v] };
+          if (op === 'g') gs.fillColor = color;
+          else gs.strokeColor = color;
+          break;
+        }
+        case 'k':
+        case 'K': {
+          const [c, m, y, k] = nums(operands, 4);
+          const color: ColorValue = { space: 'DeviceCMYK', values: [c, m, y, k] };
+          if (op === 'k') gs.fillColor = color;
+          else gs.strokeColor = color;
+          break;
+        }
+        case 'm': {
+          const [x, y] = nums(operands, 2);
+          path.push({ op: 'm', x, y });
+          break;
+        }
+        case 'l': {
+          const [x, y] = nums(operands, 2);
+          path.push({ op: 'l', x, y });
+          break;
+        }
+        case 'c': {
+          const [x1, y1, x2, y2, x3, y3] = nums(operands, 6);
+          path.push({ op: 'c', x1, y1, x2, y2, x3, y3 });
+          break;
+        }
+        case 'v': {
+          const [x2, y2, x3, y3] = nums(operands, 4);
+          path.push({ op: 'v', x2, y2, x3, y3 });
+          break;
+        }
+        case 'y': {
+          const [x1, y1, x3, y3] = nums(operands, 4);
+          path.push({ op: 'y', x1, y1, x3, y3 });
+          break;
+        }
+        case 'h':
+          path.push({ op: 'h' });
+          break;
+        case 're': {
+          const [x, y, w, h] = nums(operands, 4);
+          path.push({ op: 're', x, y, w, h });
+          break;
+        }
+        case 'S':
+          flushPath('stroke');
+          break;
+        case 's':
+          path.push({ op: 'h' });
+          flushPath('stroke');
+          break;
+        case 'f':
+        case 'F':
+        case 'f*':
+          flushPath('fill');
+          break;
+        case 'B':
+        case 'B*':
+          flushPath('fillStroke');
+          break;
+        case 'n':
+          path.length = 0;
+          break;
+        case 'W':
+        case 'W*':
+          flushPath('clip');
+          break;
+        case 'BT':
+          gs.textMatrix = IDENTITY_MATRIX;
+          gs.textLineMatrix = IDENTITY_MATRIX;
+          break;
+        case 'ET':
+          break;
+        case 'Td': {
+          const [tx, ty] = nums(operands, 2);
+          // PDF 9.4.2: Tlm' = [1 0 0 1 tx ty] × Tlm (offsets are in text space).
+          gs.textLineMatrix = multiplyMatrix([1, 0, 0, 1, tx, ty], gs.textLineMatrix);
+          gs.textMatrix = gs.textLineMatrix;
+          break;
+        }
+        case 'TD': {
+          const [tx, ty] = nums(operands, 2);
+          gs.leading = -ty;
+          gs.textLineMatrix = multiplyMatrix([1, 0, 0, 1, tx, ty], gs.textLineMatrix);
+          gs.textMatrix = gs.textLineMatrix;
+          break;
+        }
+        case 'Tm': {
+          const [a, b, c, d, e, f] = nums(operands, 6);
+          gs.textMatrix = [a, b, c, d, e, f];
+          gs.textLineMatrix = gs.textMatrix;
+          break;
+        }
+        case 'Tf': {
+          const name = operands.find((o) => o instanceof PdfName) as PdfName | undefined;
+          const size = [...operands].reverse().find((o) => typeof o === 'number') as number | undefined;
+          if (name) {
+            gs.fontResource = name.value;
+            const loaded = fontMap.get(name.value);
+            gs.fontName = loaded?.baseFont ?? name.value;
+          }
+          if (size != null) gs.fontSize = size;
+          break;
+        }
+        case 'Tc':
+          gs.charSpacing = num(operands, 0);
+          break;
+        case 'Tw':
+          gs.wordSpacing = num(operands, 0);
+          break;
+        case 'TL':
+          gs.leading = num(operands, 0);
+          break;
+        case 'T*':
+          nextLine();
+          break;
+        case 'Tr':
+          gs.renderingMode = num(operands, 0);
+          break;
+        case 'Tj':
+        case "'":
+        case '"': {
+          if (op === '"') {
+            const [aw, ac] = nums(operands, 2);
+            gs.wordSpacing = aw;
+            gs.charSpacing = ac;
+          }
+          // ' and " move to the next line before showing the string.
+          if (op !== 'Tj') nextLine();
+          const s = operands.find((o) => typeof o === 'string') as string | undefined;
+          if (s) showText(s);
+          break;
+        }
+        case 'TJ': {
+          const arr = operands.find((o) => Array.isArray(o)) as Array<number | string> | undefined;
+          if (arr) {
+            for (const item of arr) {
+              if (typeof item === 'string') {
+                showText(item);
+              } else if (typeof item === 'number') {
+                const adjust = (-item / 1000) * gs.fontSize;
+                gs.textMatrix = multiplyMatrix([1, 0, 0, 1, adjust, 0], gs.textMatrix);
+              }
+            }
+          }
+          break;
+        }
+        case 'BMC':
+          markedContent.push({ actualText: null, boxes: [], state: null, tm: null });
+          break;
+        case 'BDC': {
+          const props = operands[operands.length - 1];
+          let actual: unknown = null;
+          if (props instanceof InlineDict) actual = props.entries.get('ActualText');
+          else if (props instanceof PdfName) {
+            const dict = properties.get(props.value);
+            actual = dict?.get('ActualText') ?? null;
+          }
+          markedContent.push({
+            actualText: typeof actual === 'string' ? decodePdfTextString(actual) : null,
+            boxes: [],
+            state: null,
+            tm: null,
+          });
+          break;
+        }
+        case 'EMC': {
+          const span = markedContent.pop();
+          // Nested sequences inside an ActualText one are covered by the outer text.
+          if (span && span.actualText !== null && !actualTextSpan()) emitActualText(span);
+          break;
+        }
+        case 'Do': {
+          const name = operands.find((o) => o instanceof PdfName) as PdfName | undefined;
+          if (name) {
+            const xo = xObjectMap.get(name.value);
+            if (xo instanceof PdfStream && xo.dict.getName('Subtype') === 'Form') {
+              if (depth < 12) await drawForm(xo, depth + 1);
+            } else if (xo) {
+              const img = await extractImage(name.value, xo, page, gs, pageId, z++, graph, objects);
+              if (img) {
+                images.push(img);
+                spatial.insert({
+                  id: img.id,
+                  type: 'image',
+                  bbox: img.bbox,
+                  zIndex: img.zIndex,
+                });
+              }
+            }
+          }
+          break;
+        }
+        default:
+          break;
+      }
       operands.length = 0;
-      continue;
     }
+  };
 
-    const op = tok.value;
-    switch (op) {
-      case 'q':
-        stack.push(structuredClone(gs));
-        break;
-      case 'Q':
-        gs = stack.pop() ?? defaultState();
-        break;
-      case 'cm': {
-        const [a, b, c, d, e, f] = nums(operands, 6);
-        // PDF 8.4.4: CTM' = M × CTM (the new matrix applies first).
-        gs.ctm = multiplyMatrix([a, b, c, d, e, f], gs.ctm);
-        break;
-      }
-      case 'w':
-        gs.lineWidth = num(operands, 0);
-        break;
-      case 'J':
-        gs.lineCap = num(operands, 0);
-        break;
-      case 'j':
-        gs.lineJoin = num(operands, 0);
-        break;
-      case 'd': {
-        const dash = operands.find((o) => Array.isArray(o)) as number[] | undefined;
-        gs.dash = dash ?? [];
-        break;
-      }
-      case 'rg':
-      case 'RG': {
-        const [r, g, b] = nums(operands, 3);
-        const color: ColorValue = { space: 'DeviceRGB', values: [r, g, b] };
-        if (op === 'rg') gs.fillColor = color;
-        else gs.strokeColor = color;
-        break;
-      }
-      case 'g':
-      case 'G': {
-        const [v] = nums(operands, 1);
-        const color: ColorValue = { space: 'DeviceGray', values: [v] };
-        if (op === 'g') gs.fillColor = color;
-        else gs.strokeColor = color;
-        break;
-      }
-      case 'k':
-      case 'K': {
-        const [c, m, y, k] = nums(operands, 4);
-        const color: ColorValue = { space: 'DeviceCMYK', values: [c, m, y, k] };
-        if (op === 'k') gs.fillColor = color;
-        else gs.strokeColor = color;
-        break;
-      }
-      case 'm': {
-        const [x, y] = nums(operands, 2);
-        path.push({ op: 'm', x, y });
-        break;
-      }
-      case 'l': {
-        const [x, y] = nums(operands, 2);
-        path.push({ op: 'l', x, y });
-        break;
-      }
-      case 'c': {
-        const [x1, y1, x2, y2, x3, y3] = nums(operands, 6);
-        path.push({ op: 'c', x1, y1, x2, y2, x3, y3 });
-        break;
-      }
-      case 'v': {
-        const [x2, y2, x3, y3] = nums(operands, 4);
-        path.push({ op: 'v', x2, y2, x3, y3 });
-        break;
-      }
-      case 'y': {
-        const [x1, y1, x3, y3] = nums(operands, 4);
-        path.push({ op: 'y', x1, y1, x3, y3 });
-        break;
-      }
-      case 'h':
-        path.push({ op: 'h' });
-        break;
-      case 're': {
-        const [x, y, w, h] = nums(operands, 4);
-        path.push({ op: 're', x, y, w, h });
-        break;
-      }
-      case 'S':
-        flushPath('stroke');
-        break;
-      case 's':
-        path.push({ op: 'h' });
-        flushPath('stroke');
-        break;
-      case 'f':
-      case 'F':
-      case 'f*':
-        flushPath('fill');
-        break;
-      case 'B':
-      case 'B*':
-        flushPath('fillStroke');
-        break;
-      case 'n':
-        path.length = 0;
-        break;
-      case 'W':
-      case 'W*':
-        flushPath('clip');
-        break;
-      case 'BT':
-        gs.textMatrix = IDENTITY_MATRIX;
-        gs.textLineMatrix = IDENTITY_MATRIX;
-        break;
-      case 'ET':
-        break;
-      case 'Td': {
-        const [tx, ty] = nums(operands, 2);
-        // PDF 9.4.2: Tlm' = [1 0 0 1 tx ty] × Tlm (offsets are in text space).
-        gs.textLineMatrix = multiplyMatrix([1, 0, 0, 1, tx, ty], gs.textLineMatrix);
-        gs.textMatrix = gs.textLineMatrix;
-        break;
-      }
-      case 'TD': {
-        const [tx, ty] = nums(operands, 2);
-        gs.leading = -ty;
-        gs.textLineMatrix = multiplyMatrix([1, 0, 0, 1, tx, ty], gs.textLineMatrix);
-        gs.textMatrix = gs.textLineMatrix;
-        break;
-      }
-      case 'Tm': {
-        const [a, b, c, d, e, f] = nums(operands, 6);
-        gs.textMatrix = [a, b, c, d, e, f];
-        gs.textLineMatrix = gs.textMatrix;
-        break;
-      }
-      case 'Tf': {
-        const name = operands.find((o) => o instanceof PdfName) as PdfName | undefined;
-        const size = [...operands].reverse().find((o) => typeof o === 'number') as number | undefined;
-        if (name) {
-          gs.fontResource = name.value;
-          const loaded = fontMap.get(name.value);
-          gs.fontName = loaded?.baseFont ?? name.value;
-        }
-        if (size != null) gs.fontSize = size;
-        break;
-      }
-      case 'Tc':
-        gs.charSpacing = num(operands, 0);
-        break;
-      case 'Tw':
-        gs.wordSpacing = num(operands, 0);
-        break;
-      case 'TL':
-        gs.leading = num(operands, 0);
-        break;
-      case 'T*':
-        nextLine();
-        break;
-      case 'Tr':
-        gs.renderingMode = num(operands, 0);
-        break;
-      case 'Tj':
-      case "'":
-      case '"': {
-        if (op === '"') {
-          const [aw, ac] = nums(operands, 2);
-          gs.wordSpacing = aw;
-          gs.charSpacing = ac;
-        }
-        // ' and " move to the next line before showing the string.
-        if (op !== 'Tj') nextLine();
-        const s = operands.find((o) => typeof o === 'string') as string | undefined;
-        if (s) showText(s);
-        break;
-      }
-      case 'TJ': {
-        const arr = operands.find((o) => Array.isArray(o)) as Array<number | string> | undefined;
-        if (arr) {
-          for (const item of arr) {
-            if (typeof item === 'string') {
-              showText(item);
-            } else if (typeof item === 'number') {
-              const adjust = (-item / 1000) * gs.fontSize;
-              gs.textMatrix = multiplyMatrix([1, 0, 0, 1, adjust, 0], gs.textMatrix);
-            }
-          }
-        }
-        break;
-      }
-      case 'BMC':
-        markedContent.push({ actualText: null, boxes: [], state: null, tm: null });
-        break;
-      case 'BDC': {
-        const props = operands[operands.length - 1];
-        let actual: unknown = null;
-        if (props instanceof InlineDict) actual = props.entries.get('ActualText');
-        else if (props instanceof PdfName) {
-          const dict = properties.get(props.value);
-          actual = dict?.get('ActualText') ?? null;
-        }
-        markedContent.push({
-          actualText: typeof actual === 'string' ? decodePdfTextString(actual) : null,
-          boxes: [],
-          state: null,
-          tm: null,
-        });
-        break;
-      }
-      case 'EMC': {
-        const span = markedContent.pop();
-        // Nested sequences inside an ActualText one are covered by the outer text.
-        if (span && span.actualText !== null && !actualTextSpan()) emitActualText(span);
-        break;
-      }
-      case 'Do': {
-        const name = operands.find((o) => o instanceof PdfName) as PdfName | undefined;
-        if (name) {
-          const xo = xObjectMap.get(name.value);
-          if (xo) {
-            const img = await extractImage(name.value, xo, page, gs, pageId, z++, graph, objects);
-            if (img) {
-              images.push(img);
-              spatial.insert({
-                id: img.id,
-                type: 'image',
-                bbox: img.bbox,
-                zIndex: img.zIndex,
-              });
-            }
-          }
-        }
-        break;
-      }
-      default:
-        break;
+  /** A form XObject: a piece of page with its own resources, placed by /Matrix. */
+  const drawForm = async (form: PdfStream, depth: number): Promise<void> => {
+    let bytes: Uint8Array;
+    try {
+      bytes = await decodeStream(form.rawBytes, form.dict);
+    } catch {
+      return;
     }
-    operands.length = 0;
-  }
+    const outer = { gs, fontMap, xObjectMap, properties, depth: stack.length };
+    const resourcesRef = form.dict.getRef('Resources');
+    const own = form.dict.getDict('Resources') ?? (resourcesRef ? resolve(objects, resourcesRef) : null);
+    if (own instanceof PdfDict) {
+      fontMap = await loadPageFonts(own, objects, fonts);
+      xObjectMap = collectXObjects(own, objects);
+      properties = collectProperties(own, objects);
+    }
+    gs = structuredClone(gs);
+    const m = form.dict.getArray('Matrix')?.asNumbers();
+    if (m?.length === 6) gs.ctm = multiplyMatrix(m as unknown as Matrix2D, gs.ctm);
+    await interpret(bytes, depth);
+    stack.length = Math.min(stack.length, outer.depth);
+    ({ gs, fontMap, xObjectMap, properties } = outer);
+  };
+
+  await interpret(content, 0);
 
   // A sequence left open at the end of the stream still covers its glyphs.
   const unclosed = actualTextSpan();
@@ -646,7 +682,7 @@ export async function extractPageRaw(
       ...annotations.map((a) => a.id),
     ],
     pageIndex: page.index,
-    bbox: { x: x0, y: y0, width, height },
+    bbox: { x: 0, y: 0, width, height },
     transform: IDENTITY_MATRIX,
     zIndex: 0,
   });
@@ -656,10 +692,11 @@ export async function extractPageRaw(
     index: page.index,
     width,
     height,
-    rotation: page.rotate,
+    // Everything is already placed as the page is shown.
+    rotation: 0,
     boxes: {
-      mediaBox: { x: x0, y: y0, width, height },
-      cropBox: boxFrom(page.cropBox),
+      mediaBox: { x: 0, y: 0, width, height },
+      cropBox: placed(upright, page.cropBox),
       bleedBox: null,
       trimBox: null,
       artBox: null,
@@ -838,12 +875,7 @@ function extractAnnotations(
 
     const subtype = dict.getName('Subtype') ?? 'Unknown';
     const rect = dict.getArray('Rect')?.asNumbers() ?? [0, 0, 0, 0];
-    const bbox = {
-      x: Math.min(rect[0] ?? 0, rect[2] ?? 0),
-      y: Math.min(rect[1] ?? 0, rect[3] ?? 0),
-      width: Math.abs((rect[2] ?? 0) - (rect[0] ?? 0)),
-      height: Math.abs((rect[3] ?? 0) - (rect[1] ?? 0)),
-    };
+    const bbox = placed(uprightMatrix(page), [rect[0] ?? 0, rect[1] ?? 0, rect[2] ?? 0, rect[3] ?? 0]);
 
     const contents = typeof dict.get('Contents') === 'string' ? (dict.get('Contents') as string) : null;
     let uri: string | null = null;
@@ -913,6 +945,28 @@ function num(operands: unknown[], _i: number): number {
   return numbers[numbers.length - 1] ?? 0;
 }
 
+/** From the file's coordinates to the page as shown: turned by /Rotate, corner at 0,0. */
+function uprightMatrix(page: PdfPageInfo): Matrix2D {
+  const [ax, ay, bx, by] = page.mediaBox;
+  const [x0, y0, x1, y1] = [Math.min(ax, bx), Math.min(ay, by), Math.max(ax, bx), Math.max(ay, by)];
+  switch (((page.rotate % 360) + 360) % 360) {
+    case 90:
+      return [0, -1, 1, 0, -y0, x1];
+    case 180:
+      return [-1, 0, 0, -1, x1, y1];
+    case 270:
+      return [0, 1, -1, 0, y1, -x0];
+    default:
+      return [1, 0, 0, 1, -x0, -y0];
+  }
+}
+
+function placed(m: Matrix2D, [x0, y0, x1, y1]: readonly number[]) {
+  const a = transform(m, x0!, y0!);
+  const b = transform(m, x1!, y1!);
+  return { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), width: Math.abs(b.x - a.x), height: Math.abs(b.y - a.y) };
+}
+
 function transform(m: Matrix2D, x: number, y: number): { x: number; y: number } {
   return {
     x: m[0] * x + m[2] * y + m[4],
@@ -958,16 +1012,3 @@ function boundsOf(points: Array<{ x: number; y: number }>): {
   return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
 }
 
-function boxFrom(r: [number, number, number, number]): {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-} {
-  return {
-    x: Math.min(r[0], r[2]),
-    y: Math.min(r[1], r[3]),
-    width: Math.abs(r[2] - r[0]),
-    height: Math.abs(r[3] - r[1]),
-  };
-}

@@ -158,6 +158,22 @@ export class PdfLexer {
     return this.bytes.subarray(start, end);
   }
 
+  /** After `ID`: step over an inline image's data and its closing `EI`. */
+  skipInlineImage(): void {
+    const start = this.pos + 1;
+    for (let i = start; i + 1 < this.bytes.length; i++) {
+      if (this.bytes[i] !== 69 /* E */ || this.bytes[i + 1] !== 73 /* I */) continue;
+      if (i > start && !WHITESPACE.has(this.bytes[i - 1]!)) continue;
+      // Picture data can hold these letters by chance; page content that follows is plain text.
+      const after = this.bytes.subarray(i + 2, i + 12);
+      if (after.length > 0 && !WHITESPACE.has(after[0]!)) continue;
+      if (after.some((b) => (b < 32 && !WHITESPACE.has(b)) || b === 0 || b > 126)) continue;
+      this.pos = i + 2;
+      return;
+    }
+    this.pos = this.bytes.length;
+  }
+
   private readName(): Token {
     this.pos++; // skip /
     let value = '';
@@ -244,6 +260,8 @@ export class PdfLexer {
 
   private readWord(): Token {
     const value = this.readRawWord();
+    // A stray `)`, `{` or `}` starts nothing: step over it.
+    if (value === '' && !this.eof()) this.pos++;
     if (value === 'null') return { kind: 'null' };
     if (value === 'true') return { kind: 'bool', value: true };
     if (value === 'false') return { kind: 'bool', value: false };

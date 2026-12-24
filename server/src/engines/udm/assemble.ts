@@ -20,6 +20,11 @@ export interface AssembleUdmInput {
   imageStore?: Map<string, { data: Uint8Array; mimeType: string; widthPx: number; heightPx: number }>;
 }
 
+/** Many programs store the working file's name ("report.cdr") or "untitled" as the title. */
+function isFileName(title: string): boolean {
+  return /^untitled\d*$/i.test(title.trim()) || /^\S(.*\S)?\.(pdf|docx?|xlsx?|pptx?|od[tsp]|rtf|txt|html?|cdr|ai|indd|qxp|qxd|pub|psd|tex|dvi|tmp)$/i.test(title.trim());
+}
+
 /** Assemble format-independent UDM for exporters (no PDF objects). */
 export function assembleUnifiedDocument(input: AssembleUdmInput): UnifiedDocumentModel {
   const meta = input.structure?.metadata ?? {};
@@ -29,7 +34,7 @@ export function assembleUnifiedDocument(input: AssembleUdmInput): UnifiedDocumen
     id: createId('udm'),
     version: '1.0',
     metadata: {
-      title: meta.title ?? idmMeta.title ?? input.semantic.title,
+      title: [meta.title, idmMeta.title, input.semantic.title].find((t) => t?.trim() && !isFileName(t)),
       author: meta.author ?? idmMeta.author,
       subject: meta.subject ?? idmMeta.subject,
       keywords: meta.keywords ?? idmMeta.keywords,
