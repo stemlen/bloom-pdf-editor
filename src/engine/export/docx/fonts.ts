@@ -65,7 +65,7 @@ function displayName(raw: string): string {
 export async function loadMetrics(fonts: Iterable<WordFont>): Promise<void> {
   const sample: Record<string, string> = { sans: 'Arial', serif: 'Times', mono: 'Courier', carlito: 'Calibri', caladea: 'Cambria' };
   const wanted = new Map<string, WordFont>();
-  for (const f of fonts) if (f.substituted && f.metrics) wanted.set(`${f.metrics}/${f.bold}/${f.italic}`, f);
+  for (const f of fonts) if (f.metrics) wanted.set(`${f.metrics}/${f.bold}/${f.italic}`, f);
   await Promise.all([...wanted.values()].map(f => loadFallbackFonts({ baseFont: sample[f.metrics!], flags: 0 }, f)));
 }
 

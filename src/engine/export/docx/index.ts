@@ -238,18 +238,17 @@ function topOf(block: Block | undefined): number {
 
 /** Exact line height for a paragraph and the space before it, given where the text above ends. */
 function fitLine(p: Para, cursor: number, bottom = Infinity): { line: number; before: number } {
-  if (p.pitch) {
-    const before = p.first - ASCENT * p.pitch - cursor;
-    return { line: p.pitch, before: Math.max(0, before) };
-  }
+  // In the steps Word stores, or a page of paragraphs drifts by all the rounding.
+  const step = (v: number) => tw(v) / 20;
+  const line = step(lineOf(p, cursor, bottom));
+  return { line, before: Math.max(0, step(p.first - ASCENT * line - cursor)) };
+}
+
+function lineOf(p: Para, cursor: number, bottom: number): number {
+  if (p.pitch) return p.pitch;
   let line = p.size * 1.2;
   if (p.first + (1 - ASCENT) * line > bottom) line = Math.max(p.size * 0.95, (bottom - p.first) / (1 - ASCENT));
-  let before = p.first - ASCENT * line - cursor;
-  if (before < 0) {
-    line = Math.max(p.size * 0.9, (p.first - cursor) / ASCENT);
-    before = Math.max(0, p.first - ASCENT * line - cursor);
-  }
-  return { line, before };
+  return p.first - ASCENT * line < cursor ? Math.max(p.size * 0.9, (p.first - cursor) / ASCENT) : line;
 }
 
 /** Append blocks from `cursor` down; returns where they end. */
@@ -347,9 +346,31 @@ function freeDrawings(m: Running & { sideTexts?: PageModel['sideTexts']; width?:
     const shape: Shape = { kind: 'shape', x, y, w, h, fill, fillAlpha, strokeWidth: 0, id };
     items.push({ id, d: shape });
   };
-  for (const f of m.fills) rect(f.x, f.y, f.w, f.h, f.color, f.alpha, f.id);
-  for (const h of m.hRules) rect(h.x0, h.y - h.w / 2, h.x1 - h.x0, h.w, h.color, 1, h.id);
-  for (const v of m.vRules) rect(v.x - v.w / 2, v.y0, v.w, v.y1 - v.y0, v.color, 1, v.id);
+  for (const f of m.fills) {
+    // A hair of paper between a fill and the frame drawn round it shows as a pale line.
+    const touch = (at: number, rules: Array<{ at: number; w: number; id: number; from: number; to: number }>, from: number, to: number) =>
+      rules.find(r => r.id > f.id && Math.abs(r.at - at) < r.w / 2 + 0.3 && r.from < from + 1 && r.to > to - 1)?.at ?? at;
+    const hs = m.hRules.map(h => ({ at: h.y, w: h.w, id: h.id, from: h.x0, to: h.x1 }));
+    const vs = m.vRules.map(v => ({ at: v.x, w: v.w, id: v.id, from: v.y0, to: v.y1 }));
+    const [x0, x1] = [touch(f.x, vs, f.y, f.y + f.h), touch(f.x + f.w, vs, f.y, f.y + f.h)];
+    const [y0, y1] = [touch(f.y, hs, f.x, f.x + f.w), touch(f.y + f.h, hs, f.x, f.x + f.w)];
+    rect(x0, y0, x1 - x0, y1 - y0, f.color, f.alpha, f.id);
+  }
+  // Four lines drawn as one box stay one box.
+  const boxed = new Set<unknown>();
+  for (const id of new Set(m.hRules.map(h => h.id))) {
+    const [hs, vs] = [m.hRules.filter(h => h.id === id), m.vRules.filter(v => v.id === id)];
+    if (hs.length !== 2 || vs.length !== 2) continue;
+    const [top, bottom] = hs.sort((a, b) => a.y - b.y);
+    const [left, right] = vs.sort((a, b) => a.x - b.x);
+    const same = (a: number, b: number) => Math.abs(a - b) < 0.5;
+    if (![top, bottom].every(h => same(h.x0, left.x) && same(h.x1, right.x)) || ![left, right].every(v => same(v.y0, top.y) && same(v.y1, bottom.y))) continue;
+    if ([bottom, left, right].some(r => r.color !== top.color || !same(r.w, top.w))) continue;
+    [top, bottom, left, right].forEach(r => boxed.add(r));
+    items.push({ id, d: { kind: 'shape', x: left.x, y: top.y, w: right.x - left.x, h: bottom.y - top.y, fillAlpha: 1, stroke: top.color, strokeWidth: top.w, id } });
+  }
+  for (const h of m.hRules) if (!boxed.has(h)) rect(h.x0, h.y - h.w / 2, h.x1 - h.x0, h.w, h.color, 1, h.id);
+  for (const v of m.vRules) if (!boxed.has(v)) rect(v.x - v.w / 2, v.y0, v.w, v.y1 - v.y0, v.color, 1, v.id);
   for (const d of [...m.shapes, ...m.pictures]) items.push({ id: d.id, d });
   items.sort((a, b) => a.id - b.id);
   const bounds = (d: Drawing) => [d.x, d.y, d.x + d.w, d.y + d.h];

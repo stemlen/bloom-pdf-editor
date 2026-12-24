@@ -1,13 +1,19 @@
 import JSZip from 'jszip';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { exportDocx } from '../export/docx';
 import { encodePng } from '../export/docx/media';
 import { prepareForExport } from '../export/docx/prepare';
 import { crc32 } from '../export/docx/zip';
+import { registerFallbackFace } from '../fonts/embedded-fallback';
+import { charCodeToGlyphId, getGlyphWidth, parseTTF } from '../fonts/truetype-parser';
 import { parsePDF } from '../parser/parser';
 import { jpegComponents } from '../render/image-decoder';
+
+// The app loads these from the site.
+const FONTS = path.join(process.cwd(), 'public/fonts');
+for (const f of readdirSync(FONTS).filter(n => /^(sans|serif|mono).*\.ttf$/.test(n))) registerFallbackFace(f.slice(0, -4), new Uint8Array(readFileSync(path.join(FONTS, f))));
 
 /** A PDF whose pages have the given content; fonts F1 (Helvetica), F2 (bold), F3 (Times). */
 function makePdf(contents: string[], page = '', extra: string[] = []): Uint8Array {
@@ -197,5 +203,70 @@ describe('Word export images', () => {
     expect(jpegComponents(jpeg(3))).toBe(3);
     expect(jpegComponents(jpeg(4))).toBe(4);
     expect(jpegComponents(new Uint8Array([1, 2, 3]))).toBe(0);
+  });
+
+  describe('small details of a form letter', () => {
+    /** Words spread over `width`, the way a justified line is set. */
+    const spread = (x: number, y: number, s: string, width: number, natural: number) =>
+      `BT /F1 10 Tf ${((width - natural) / (s.split(' ').length - 1)).toFixed(4)} Tw 1 0 0 1 ${x} ${y} Tm (${s.replace(/[()]/g, '\\$&')}) Tj 0 Tw ET\n`;
+    const font = parseTTF(new Uint8Array(readFileSync(path.join(FONTS, 'sans.ttf'))));
+    const wide = (s: string) => [...s].reduce((w, c) => w + getGlyphWidth(font, charCodeToGlyphId(font, c.codePointAt(0)!)), 0) / font.unitsPerEm * 10;
+    const full = (x: number, y: number, s: string) => spread(x, y, s, 540 - x, wide(s));
+
+    it('justifies two-line items like the longer ones and keeps roman numbers in the list', async () => {
+      const items = [
+        ['The first item of the made-up list goes on for long enough to need a second line on', 'the page.'],
+        ['Another item that is about as long as the first one was and therefore also needs a', 'second line.'],
+        ['A third item with nothing much to say, only that it has to reach the right hand', 'side once more.'],
+        ['The last of them, set just like the other three so that all four can be compared at', 'the end.'],
+      ];
+      const page = items.map(([a, b], i) => {
+        const y = 700 - i * 40;
+        const mark = `\\(${['i', 'ii', 'iii', 'iv'][i]}\\)`;
+        return text(60, y, `${mark} `, 'F1', 10) + full(80, y, a) + text(80, y - 13, b, 'F1', 10);
+      }).join('');
+      const { xml, read } = await convert(makePdf([page]));
+      const list = paragraphs(xml).filter(p => p.text.includes('the') || p.text.includes('side'));
+      expect(list).toHaveLength(4);
+      for (const p of list) {
+        expect(p.xml).toContain('<w:numPr>');
+        expect(p.xml).toContain('<w:jc w:val="both"/>');
+      }
+      expect(await read('word/numbering.xml')).toContain('w:numFmt w:val="lowerRoman"');
+    });
+
+    it("gives a list number its own look, not the last word's", async () => {
+      const page = text(60, 700, 'a.') + text(80, 700, 'Press the button. ') + text(180, 700, 'It matters', 'F2') + text(60, 680, 'b.') + text(80, 680, 'Then wait.');
+      const { xml } = await convert(makePdf([page]));
+      const first = paragraphs(xml).find(p => p.text.includes('matters'))!.xml;
+      expect(first).toContain('<w:numPr>');
+      expect(/<w:pPr>.*?<\/w:pPr>/.exec(first)![0]).not.toContain('<w:b/>');
+    });
+
+    it('centres two title lines in a cell and keeps them apart', async () => {
+      const cell = '0.5 w 50 600 500 80 re S 50 560 500 40 re S\n';
+      const [a, b] = ['A MADE-UP TITLE FOR A MADE-UP TEST', 'Notice 12'];
+      const page = cell + text(300 - wide(a) / 2, 650, a, 'F1', 10) + text(300 - wide(b) / 2, 636, b, 'F1', 10) + text(60, 575, 'Below', 'F1', 10);
+      const { xml } = await convert(makePdf([page]));
+      for (const t of [a, b]) expect(paragraphs(xml).find(p => p.text === t)?.xml).toContain('<w:jc w:val="center"/>');
+    });
+
+    it('ends the line of a box inside a cell at the box', async () => {
+      // The box (353..547) ends at the same height as the row beside it, 3 pt short of the cell.
+      const page = '0.5 w 50 600 300 40 re S 50 640 300 40 re S 50 557 500 40 re S 50 557 m 50 680 l S 550 557 m 550 680 l S 350 680 m 550 680 l S 353 600 194 77 re S\n'
+        + text(60, 655, 'Row one') + text(60, 615, 'Row two') + text(380, 640, 'Inside') + text(60, 575, 'Below');
+      const { xml } = await convert(makePdf([page]));
+      const thin = [...xml.matchAll(/<w:tr>.*?<\/w:tr>/g)].map(m => m[0]).find(r => /w:trHeight w:val="60"/.test(r))!;
+      expect(thin).toContain('<w:top w:val="nil"/>');
+      // The box itself keeps all four sides.
+      expect(xml).toContain(`<wp:extent cx="${194 * 12700}" cy="${77 * 12700}"/>`);
+      expect(xml).toContain('Inside');
+    });
+
+    it('writes a frame as one box with square corners', async () => {
+      const { xml } = await convert(makePdf([`0 0 0 rg 21 749 558 30 re f 0.6 w 20.5 20.5 559 759 re S 0 g ${text(60, 700, 'Text in a frame')}`]));
+      expect(xml.match(/<wps:wsp>/g)).toHaveLength(2);
+      expect(xml).toContain('<a:miter lim="800000"/>');
+    });
   });
 });

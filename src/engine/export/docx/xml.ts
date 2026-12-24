@@ -83,7 +83,7 @@ function runXml(item: Inline, ctx: PartContext): string {
   return item.text.split(PAGE_FIELD).map((text, i) => (i === 0 ? '' :
     `<w:r>${props}<w:fldChar w:fldCharType="begin"/></w:r><w:r>${props}<w:instrText xml:space="preserve"> PAGE </w:instrText></w:r>`
     + `<w:r>${props}<w:fldChar w:fldCharType="separate"/></w:r><w:r>${props}<w:t>1</w:t></w:r><w:r>${props}<w:fldChar w:fldCharType="end"/></w:r>`)
-    + (text ? `<w:r>${props}<w:t xml:space="preserve">${esc(text)}</w:t></w:r>` : '')).join('');
+    + (text ? `<w:r>${props}${text.split('\u2011').map(t => (t ? `<w:t xml:space="preserve">${esc(t)}</w:t>` : '')).join('<w:noBreakHyphen/>')}</w:r>` : '')).join('');
 }
 
 export interface ParaExtras {
@@ -116,7 +116,9 @@ export function paraXml(p: Para | null, extras: ParaExtras, ctx: PartContext, co
     if (p.align !== 'left') pr += `<w:jc w:val="${p.align}"/>`;
   }
   const mark = p?.inlines[p.inlines.length - 1];
-  const markProps = mark ? runProps({ ...mark.style, underline: false, link: undefined, rise: undefined }, ctx.defaults) : '<w:rPr><w:sz w:val="2"/><w:szCs w:val="2"/></w:rPr>';
+  // Word gives a list's number the look of the paragraph mark: use the number's own, not the last word's.
+  const markStyle = mark && (p?.list ? { ...p.list.style, font: mark.style.font } : mark.style);
+  const markProps = markStyle ? runProps({ ...markStyle, underline: false, strike: false, shade: undefined, link: undefined, rise: undefined }, ctx.defaults) : '<w:rPr><w:sz w:val="2"/><w:szCs w:val="2"/></w:rPr>';
   pr += markProps;
   if (extras.sectPr) pr += extras.sectPr;
   return `<w:p><w:pPr>${pr}</w:pPr>${extras.lead ?? ''}${content || (p ? inlinesXml(p.inlines, ctx) : '')}</w:p>`;
@@ -177,7 +179,7 @@ function shapeGraphic(s: Shape): string {
   const fill = s.gradient ? `<a:gradFill rotWithShape="1"><a:gsLst>${s.gradient.stops.map(g => `<a:gs pos="${Math.round(g.at * 100000)}"><a:srgbClr val="${g.color}"/></a:gs>`).join('')}</a:gsLst>${s.gradient.angle === null
     ? '<a:path path="circle"><a:fillToRect l="50000" t="50000" r="50000" b="50000"/></a:path>'
     : `<a:lin ang="${Math.round((((s.gradient.angle % 360) + 360) % 360) * 60000) % 21600000}" scaled="0"/>`}</a:gradFill>` : s.fill ? `<a:solidFill><a:srgbClr val="${s.fill}">${alpha}</a:srgbClr></a:solidFill>` : '<a:noFill/>';
-  const line = s.stroke ? `<a:ln w="${emu(s.strokeWidth)}"><a:solidFill><a:srgbClr val="${s.stroke}"/></a:solidFill></a:ln>` : '<a:ln><a:noFill/></a:ln>';
+  const line = s.stroke ? `<a:ln w="${emu(s.strokeWidth)}"><a:solidFill><a:srgbClr val="${s.stroke}"/></a:solidFill>${s.path ? '' : '<a:miter lim="800000"/>'}</a:ln>` : '<a:ln><a:noFill/></a:ln>';
   const geometry = s.path
     ? `<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="0" t="0" r="r" b="b"/><a:pathLst><a:path w="${cx}" h="${cy}">${pathXml(s.path, s.x, s.y)}</a:path></a:pathLst></a:custGeom>`
     : '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>';

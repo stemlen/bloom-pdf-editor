@@ -14,7 +14,7 @@ import { gradientShape } from './gradient';
 import { mediaFor } from './media';
 import {
   EM_GAP, type Char, type CharStyle, type FillRect, type HRule, type PageModel, type Picture, type Row, type Segment,
-  type Shape, type SideText, type VRule,
+  type Shape, type SideText, type VRule, roman,
 } from './model';
 
 type M = { a: number; b: number; c: number; d: number; e: number; f: number };
@@ -233,6 +233,7 @@ function styleOf(r: TextRun, font: WordFont): CharStyle {
     ...(r.isUnderline ? { underline: true } : {}),
     ...(r.invisible ? { hidden: true } : {}),
     ...(font.substituted && font.metrics ? { fit: font } : {}),
+    ...(font.metrics ? { face: font } : {}),
   };
 }
 
@@ -572,10 +573,15 @@ async function readImage(
 /** "1. Fill in" looks like a title until "2. Send it" turns up with its text at the same place. */
 function numberedItems(rows: Row[]): void {
   const found = rows.flatMap((row) => {
-    const m = /^(\(?)(\d{1,3}|[a-z])([.)]) +(?=\S)/i.exec(row.chars.map(c => (c.t.length === 1 ? c.t : 'x')).join(''));
+    const m = /^(\(?)(\d{1,3}|[a-z]|[ivx]{2,5})([.)]) +(?=\S)/i.exec(row.chars.map(c => (c.t.length === 1 ? c.t : 'x')).join(''));
     if (!m || row.chars[m[0].length].style.bold) return [];
     const digits = /\d/.test(m[2]);
-    return [{ row, kind: `${m[1]}${digits ? '1' : m[2] < 'a' ? 'A' : 'a'}${m[3]}`, value: digits ? Number(m[2]) : m[2].charCodeAt(0), x: row.chars[m[0].length].x0 }];
+    const x = row.chars[m[0].length].x0;
+    const kind = (k: string) => `${m[1]}${k}${m[3]}`;
+    // "i", "v" and "x" can be letters or roman numbers.
+    const asRoman = /^[ivx]+$/i.test(m[2]) ? [{ row, kind: kind(m[2] < 'a' ? 'I' : 'i'), value: roman(m[2]), x }] : [];
+    if (m[2].length > 1 && !digits) return asRoman;
+    return [{ row, kind: kind(digits ? '1' : m[2] < 'a' ? 'A' : 'a'), value: digits ? Number(m[2]) : m[2].charCodeAt(0), x }, ...asRoman];
   });
   for (const a of found) {
     if (found.some(b => b.kind === a.kind && Math.abs(b.value - a.value) === 1 && Math.abs(b.x - a.x) < 1.5)) a.row.chars[0].numbered = true;

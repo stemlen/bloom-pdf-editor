@@ -23,6 +23,8 @@ export interface CharStyle {
   hidden?: boolean;
   /** Set when another font stands in: used to measure its letters. */
   fit?: WordFont;
+  /** The font Word will use, when its letter widths are known. */
+  face?: WordFont;
 }
 
 export interface Char {
@@ -197,3 +199,12 @@ export interface Region {
 }
 
 export const EM_GAP = 1.5;
+
+const ROMAN: Array<[string, number]> = [['x', 10], ['ix', 9], ['v', 5], ['iv', 4], ['i', 1]];
+/** Value of a roman number up to 39; 0 when it isn't one. */
+export function roman(s: string): number {
+  let n = 0;
+  let rest = s.toLowerCase();
+  for (const [r, v] of ROMAN) while (rest.startsWith(r)) { n += v; rest = rest.slice(r.length); }
+  return rest ? 0 : n;
+}
