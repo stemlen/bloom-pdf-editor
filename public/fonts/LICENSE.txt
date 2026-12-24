@@ -2,6 +2,8 @@ Fonts in this folder are renamed subsets, licensed under the SIL Open Font Licen
 Bloom Sans/Serif/Mono: from Liberation Fonts, Copyright (c) 2012 Red Hat, Inc., with digitized data copyright (c) 2010 Google Corporation.
 Bloom Carl: from Carlito. Bloom Cala: from Caladea. Bloom Devanagari: from Noto Sans Devanagari.
 Rebuild with scripts/make-fallback-fonts.py.
+The handwriting in src/engine/pen is under the same licence: pen strokes of EMS Allure and EMS Tech by Sheldon B. Michaels,
+converted by Windell H. Oskay, after Allura (Rob Leuschke, TypeSETit) and Architects Daughter (Kimberly Geswein).
 
 Copyright 2013 The Carlito Project Authors (https://github.com/googlefonts/carlito), with Reserved Font Name "Carlito"
 Copyright 2012 The Caladea Project Authors (https://github.com/huertatipografica/Caladea)

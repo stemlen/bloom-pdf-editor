@@ -59,6 +59,8 @@ function stepText(name: string, input: unknown): string {
     case 'look_at_page': return `Looking at page ${i.page}`;
     case 'go_to_page': return `Going to page ${i.page}`;
     case 'change_object': return `${{ remove: 'Removing', move: 'Moving', resize: 'Resizing' }[i.action ?? ''] ?? 'Changing'} a ${i.kind ?? 'picture'} on page ${i.page}`;
+    case 'write_by_hand': return `Writing by hand on page ${i.page}`;
+    case 'draw_freehand':
     case 'draw_shape': return `Drawing on page ${i.page}`;
     case 'replace_lines': return `Rewriting text on page ${i.page}`;
     case 'find_and_replace': return 'Replacing text';
@@ -68,6 +70,7 @@ function stepText(name: string, input: unknown): string {
     case 'fill_form': return 'Filling in the form';
     case 'add_form_fields': return 'Making form fields';
     case 'add_watermark': return 'Adding a watermark';
+    case 'remove_watermark': return 'Removing the watermark';
     case 'change_pages': return 'Changing pages';
     default: return 'Working';
   }

@@ -29,6 +29,7 @@ import {
   PDFStream,
   type PDFPageInfo,
 } from '../types';
+import { getPageContentBytes } from '../parser/parser';
 import { detectWatermarks, type DetectedWatermark } from './watermark-detector';
 
 // ─── Removal result types ───────────────────────────────────────────────────
@@ -72,8 +73,11 @@ export interface BatchRemovalResult {
 export function removeWatermarks(
   doc: { pages: PDFPageInfo[]; objects: Map<string, PDFObject> },
   detections: DetectedWatermark[],
+  { keepResources = false }: { keepResources?: boolean } = {},
 ): BatchRemovalResult {
   const results: RemovalResult[] = [];
+  /** Pages can share their resources: what another page still uses has to stay. */
+  const stillUsed = (key: string) => doc.pages.some(p => bytesToString(getPageContentBytes(p, doc.objects)).includes(`/${key} `));
 
   // Group detections by page for efficient processing
   const byPage = new Map<number, DetectedWatermark[]>();
@@ -116,8 +120,8 @@ export function removeWatermarks(
     }
 
     // 3. Clean up orphaned resources
-    if (resourceDetections.length > 0 || contentDetections.length > 0) {
-      const cleanupResults = cleanupWatermarkResources(page, doc.objects, pageDetections, pageIndex);
+    if (!keepResources && (resourceDetections.length > 0 || contentDetections.length > 0)) {
+      const cleanupResults = cleanupWatermarkResources(page, doc.objects, pageDetections, pageIndex, stillUsed);
       results.push(...cleanupResults);
     }
   }
@@ -808,6 +812,7 @@ function cleanupWatermarkResources(
   objects: Map<string, PDFObject>,
   detections: DetectedWatermark[],
   pageIndex: number,
+  stillUsed: (key: string) => boolean = () => false,
 ): RemovalResult[] {
   const results: RemovalResult[] = [];
 
@@ -856,6 +861,7 @@ function cleanupWatermarkResources(
     const keysToRemove: string[] = [];
 
     for (const [key, value] of extGState.entries()) {
+      if (stillUsed(key)) continue;
       // Remove GS_wm_* entries (our watermark engine's naming)
       if (key.startsWith('GS_wm_')) {
         keysToRemove.push(key);
@@ -894,6 +900,7 @@ function cleanupWatermarkResources(
     const keysToRemove: string[] = [];
 
     for (const [key, value] of xobjects.entries()) {
+      if (stillUsed(key)) continue;
       // Remove ImWM_* entries (our watermark engine's naming)
       if (key.startsWith('ImWM_')) {
         keysToRemove.push(key);

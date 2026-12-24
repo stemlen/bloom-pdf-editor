@@ -1,5 +1,5 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
-import { annotCount, downloadPdf, fx, openInEditor, openWithPdfJs, pdfDoc, pickTool } from "./helpers";
+import { annotCount, downloadPdf, fx, openInEditor, openWithPdfJs, pdfDoc, pdfText, pickTool } from "./helpers";
 
 type Block = { type: "text"; text: string } | { type: "tool_use"; name: string; input: unknown };
 type Body = { messages: Array<{ role: string; content: unknown }> } & Record<string, unknown>;
@@ -349,6 +349,44 @@ test.describe("ask AI", () => {
     await finished(page);
     await expect(page.getByTestId("page-canvas")).toHaveAttribute("data-page", "1");
     expect(await annotCount((await downloadPdf(page)).bytes, "Circle")).toBe(1);
+  });
+
+  test("writes by hand, and the writing can be picked, moved and undone", async ({ page }) => {
+    await playAi(page, [
+      () => [use("write_by_hand", { page: 1, text: "Asha Example", near: "hello@bloompdf.app" })],
+      () => [say("I wrote the name.")],
+    ]);
+    await openInEditor(page);
+    await start(page);
+    await ask(page, "write my name with a pen");
+    await finished(page);
+    expect(await annotCount((await downloadPdf(page)).bytes, "Ink")).toBe(1);
+    await page.getByRole("button", { name: "Undo", exact: true }).click();
+    await expect.poll(async () => annotCount((await downloadPdf(page)).bytes, "Ink")).toBe(0);
+  });
+
+  test("takes a watermark off some pages in one step, and Undo brings it back as faint as before", async ({ page }) => {
+    await playAi(page, [
+      () => [use("add_watermark", { text: "happy" })],
+      () => [say("Added.")],
+      () => [use("remove_watermark", { pages: [1, 3] })],
+      () => [say("It is only on page 2 now.")],
+    ]);
+    await openInEditor(page);
+    await start(page);
+    // Page 1, whichever page is the current one.
+    const look = () => page.evaluate(() => (document.querySelector('[data-page="1"] canvas.pdf-canvas, [data-page-slot="0"] canvas.pdf-canvas') as HTMLCanvasElement | null)?.toDataURL());
+    const plain = await look();
+    await ask(page, "add a watermark");
+    await finished(page);
+    await expect.poll(look).not.toBe(plain);
+    const faint = await look();
+    await ask(page, "only on page 2");
+    await finished(page);
+    await expect.poll(look).toBe(plain);
+    expect((await pdfText((await downloadPdf(page)).bytes)).match(/happy/g)).toHaveLength(1);
+    await page.getByRole("button", { name: "Undo these changes" }).last().click();
+    await expect.poll(look).toBe(faint);
   });
 });
 

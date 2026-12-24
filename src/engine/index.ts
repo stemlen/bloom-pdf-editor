@@ -770,6 +770,7 @@ export type {
   Watermark,
 } from './watermark/watermark-engine';
 
+export { listOwnWatermarks, withoutOwnWatermarks } from './watermark/own-watermarks';
 export { detectWatermarks, detectWatermarksOnPage } from './watermark/watermark-detector';
 export type { DetectedWatermark, DetectionOptions } from './watermark/watermark-detector';
 

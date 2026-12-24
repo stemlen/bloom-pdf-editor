@@ -1,7 +1,9 @@
 /** Change drawings and marks that are already on a page: move, resize, recolour. */
+import { decodeTextString } from '../forms/detect-fields';
+import { encodeTextString } from '../forms/text-string';
 import { resolveRef } from '../parser/parser';
 import {
-  PDFArray, PDFDict, PDFName, PDFNumber, PDFRef,
+  PDFArray, PDFDict, PDFHexString, PDFName, PDFNumber, PDFRef, PDFString,
   type PDFDocumentData, type PDFObject, type PDFRectangle,
 } from '../types';
 import { addAnnotationToPage, createAnnotationDict, removeAnnotationFromPage, type Annotation, type LineAnnotation } from './annotation-engine';
@@ -21,6 +23,8 @@ export interface Markup {
   opacity: number;
   /** Start and end of a line. */
   line?: { x1: number; y1: number; x2: number; y2: number; arrow: boolean };
+  /** What it is, if its maker said so, such as the words of handwriting. */
+  subject?: string;
 }
 
 export interface MarkupChange {
@@ -72,6 +76,8 @@ export function readMarkup(ref: PDFRef, objects: Map<string, PDFObject>): Markup
     lineWidth: w instanceof PDFNumber ? w.value : 1,
     opacity: ca instanceof PDFNumber ? ca.value : 1,
   };
+  const subject = dict.get('Subj');
+  if (subject instanceof PDFString || subject instanceof PDFHexString) found.subject = decodeTextString(subject.toBytes());
   if (type === 'Line') {
     const l = numbers(dict.get('L'), objects);
     if (l.length < 4 || !l.every(Number.isFinite)) return null;
@@ -134,11 +140,13 @@ export function lineAnnotation(
 }
 
 /** Put a new drawing on a page. */
-export function addMarkup(doc: PDFDocumentData, pageIndex: number, annotation: Annotation): PDFRef {
+export function addMarkup(doc: PDFDocumentData, pageIndex: number, annotation: Annotation, subject?: string): PDFRef {
   let last = 0;
   for (const key of doc.objects.keys()) last = Math.max(last, parseInt(key, 10) || 0);
   const ref = new PDFRef(last + 1, 0);
-  addAnnotationToPage(doc.pages[pageIndex].dict, createAnnotationDict(annotation, last + 1).dict, ref, doc.objects);
+  const { dict } = createAnnotationDict(annotation, last + 1);
+  if (subject) dict.set('Subj', encodeTextString(subject));
+  addAnnotationToPage(doc.pages[pageIndex].dict, dict, ref, doc.objects);
   return ref;
 }
 
@@ -192,7 +200,7 @@ export function changeMarkup(doc: PDFDocumentData, pageIndex: number, ref: PDFRe
   const fresh = addMarkup(doc, pageIndex, next);
   // What people wrote on it, and who, stays with it.
   const made = objects.get(fresh.toKey());
-  if (made instanceof PDFDict) for (const key of ['T', 'Contents', 'NM', 'Popup']) { const v = dict.get(key); if (v) made.set(key, v); }
+  if (made instanceof PDFDict) for (const key of ['T', 'Contents', 'NM', 'Popup', 'Subj']) { const v = dict.get(key); if (v) made.set(key, v); }
   // It keeps its place among the others.
   const items = annotsOf(doc.pages[pageIndex].dict, objects);
   const at = items.findIndex(i => i instanceof PDFRef && i.equals(ref));
