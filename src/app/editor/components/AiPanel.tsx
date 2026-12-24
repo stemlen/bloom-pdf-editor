@@ -26,6 +26,7 @@ const primary = 'flex items-center justify-center gap-2 rounded-lg bg-primary te
 export function AiPanel({ ai, hasFields, totalPages, canUndo, onUndo, marks, onRemoveMarked, onGoToPage, onClose, isMobile }: AiPanelProps) {
   const { agreedToSite, own, free, refreshFree, entries, busy } = ai;
   const [draft, setDraft] = useState('');
+  const [width, setWidth] = useState(startWidth);
   const [editingKey, setEditingKey] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -60,9 +61,10 @@ export function AiPanel({ ai, hasFields, totalPages, canUndo, onUndo, marks, onR
         data-testid="ai-panel"
         className={isMobile
           ? 'fixed bottom-0 left-0 right-0 z-50 bg-card rounded-t-2xl border-t border-border flex flex-col mobile-sheet-up shadow-[0_-8px_40px_rgba(0,0,0,0.15)]'
-          : 'w-[340px] bg-card border-l border-border flex flex-col shrink-0 z-10 min-h-0 h-full'}
-        style={isMobile ? { height: '72dvh' } : undefined}
+          : 'relative bg-card border-l border-border flex flex-col shrink-0 z-10 min-h-0 h-full'}
+        style={isMobile ? { height: '72dvh' } : { width }}
       >
+        {!isMobile && <WidthHandle width={width} onChange={setWidth} />}
         {isMobile && <div className="sheet-handle" />}
         <div className="flex items-center gap-1 pl-4 pr-2 pt-3 pb-3 border-b border-border">
           <h2 className="flex-1 flex items-center gap-2 text-[15px] font-semibold"><Sparkles size={16} className="text-primary" /> Ask AI</h2>
@@ -157,6 +159,34 @@ export function AiPanel({ ai, hasFields, totalPages, canUndo, onUndo, marks, onR
         )}
       </section>
     </>
+  );
+}
+
+const WIDTH = 'bloom-ai-width';
+const inBounds = (w: number) => Math.round(Math.max(300, Math.min(w, 800, window.innerWidth * 0.6)));
+function startWidth() {
+  try { return inBounds(Number(localStorage.getItem(WIDTH)) || 340); } catch { return 340; }
+}
+
+/** The panel's left edge: drag it, or use the arrow keys. */
+function WidthHandle({ width, onChange }: { width: number; onChange: (w: number) => void }) {
+  const set = (w: number) => {
+    const next = inBounds(w);
+    onChange(next);
+    try { localStorage.setItem(WIDTH, String(next)); } catch { /* private window */ }
+  };
+  return (
+    <div
+      role="separator" aria-orientation="vertical" aria-label="Panel width" aria-valuenow={width} aria-valuemin={300} aria-valuemax={800} tabIndex={0}
+      title="Drag to make the panel wider"
+      className="absolute top-0 -left-1 w-2 h-full z-20 cursor-ew-resize touch-none hover:bg-primary/30 focus-visible:bg-primary/40 outline-none transition-colors"
+      onPointerDown={(e) => { e.preventDefault(); e.currentTarget.setPointerCapture(e.pointerId); }}
+      onPointerMove={(e) => { if (e.currentTarget.hasPointerCapture(e.pointerId)) set(e.currentTarget.parentElement!.getBoundingClientRect().right - e.clientX); }}
+      onKeyDown={(e) => {
+        const by = { ArrowLeft: 24, ArrowRight: -24 }[e.key];
+        if (by) { e.preventDefault(); set(width + by); }
+      }}
+    />
   );
 }
 

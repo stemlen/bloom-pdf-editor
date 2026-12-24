@@ -83,7 +83,7 @@ function finalizeLine(runs: TextRun[]): TextLine {
   let maxX = -Infinity;
   let minY = Infinity;
   let maxY = -Infinity;
-  let fontSize = 12;
+  let fontSize = 0;
   let baselineSum = 0;
 
   for (let i = 0; i < sorted.length; i++) {
@@ -104,7 +104,10 @@ function finalizeLine(runs: TextRun[]): TextLine {
   }
 
   const baseline = baselineSum / sorted.length;
-  const tabSplitIndex = detectTabSplitIndex(sorted, fontSize);
+  fontSize = fontSize || 12;
+  // The gap thresholds below were set for text of at least this size.
+  const gapSize = Math.max(12, fontSize);
+  const tabSplitIndex = detectTabSplitIndex(sorted, gapSize);
 
   return {
     id: nextLineId(),
@@ -119,7 +122,7 @@ function finalizeLine(runs: TextRun[]): TextLine {
     leftMargin: minX,
     rightEdge: maxX,
     fontSize,
-    isJustified: detectJustification(sorted, fontSize, text, tabSplitIndex),
+    isJustified: detectJustification(sorted, gapSize, text, tabSplitIndex),
     tabSplitIndex: -1, // Reset since we split on tabs now
   };
 }

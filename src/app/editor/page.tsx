@@ -31,7 +31,7 @@ import {
   getLineBounds, getOverlayFontFamily, getOverlayFontStyle, getDisplayFontFamily,
   extractImageItemDataUrl,
 } from './utils';
-import { PDFRef, getPageContentBytes, interpretPage, findTextMatches, textMatchBounds, buildDisplayListIndex, hitTestDisplayList, isSelectableDisplayItem, EditorHistory, captureHistoryEntry, restoreAnnotSnapshot, parseOverlaySnapshot, deleteObject, visualFontSize, resolveRunStyleFlags, transformObject, applyObjectTransform, distributeTextChangeToSegments, segmentAtIndex, createVisualSignature, hitTestSignature, moveSignature, resizeSignature, rotateSignature, setSignatureOpacity, setSignatureLocked, deleteSignature, updateSignature, getSignatureLibrary, DEFAULT_SIGNATURE_SIZE, detectSignatureFieldsOnPage, hitTestSignatureField, createSignatureFieldAtPoint, applySignatureFieldAppearanceAsync, getCertificateManager, signDocumentCryptographic, validateDocumentSignatures, enableLongTermValidation, getLtvStatus, listManagedSignatures, buildRevisionViewer, lockSignaturesAfterSigning, pushRecentSignatureId, orderLibraryByRecent, SIGNATURE_SHORTCUTS } from '@/engine';
+import { changeMarkup, listMarkups, onMarkupInk, readMarkup, PDFRef, getPageContentBytes, interpretPage, findTextMatches, textMatchBounds, buildDisplayListIndex, hitTestDisplayList, isSelectableDisplayItem, EditorHistory, captureHistoryEntry, restoreAnnotSnapshot, parseOverlaySnapshot, deleteObject, visualFontSize, resolveRunStyleFlags, transformObject, applyObjectTransform, distributeTextChangeToSegments, segmentAtIndex, createVisualSignature, hitTestSignature, moveSignature, resizeSignature, rotateSignature, setSignatureOpacity, setSignatureLocked, deleteSignature, updateSignature, getSignatureLibrary, DEFAULT_SIGNATURE_SIZE, detectSignatureFieldsOnPage, hitTestSignatureField, createSignatureFieldAtPoint, applySignatureFieldAppearanceAsync, getCertificateManager, signDocumentCryptographic, validateDocumentSignatures, enableLongTermValidation, getLtvStatus, listManagedSignatures, buildRevisionViewer, lockSignaturesAfterSigning, pushRecentSignatureId, orderLibraryByRecent, SIGNATURE_SHORTCUTS } from '@/engine';
 import { listRedactionMarks } from '@/engine/editor/redaction';
 import { restoreHistoryResources } from '@/engine/editing/editor-history';
 import { uprightPage } from '@/engine/writer/upright-page';
@@ -49,6 +49,9 @@ import { PropertiesSidebar } from './components/PropertiesSidebar';
 import { EditableLineBox, type OverlaySegmentStyle } from './components/EditableLineBox';
 import { LinkPopover, type LinkPopoverMode } from './components/LinkPopover';
 import { EmbeddedImageOverlay } from './components/EmbeddedImageOverlay';
+import { PageSlot } from './components/PageSlot';
+import { ShapeFrame, type ShapeFrameProps, type ShapePlace } from './components/ShapeFrame';
+import { usePageCanvases } from './hooks/usePageCanvases';
 import { SignatureOverlay } from './components/signatures/SignatureOverlay';
 import { SignatureCreateDialog, type SignatureCreateResult } from './components/signatures/SignatureCreateDialog';
 import { CertificateImportDialog } from './components/signatures/CertificateImportDialog';
@@ -356,6 +359,8 @@ const LINK_NEEDS_SELECTION = 'Select the text you want to link first, then choos
 /** Style a new text box starts with. */
 const DEFAULT_TEXT_STYLE = { fontFamily: 'Helvetica', fontSize: 12, color: '#000000' } as const;
 
+const refOf = (key: string) => { const [num, gen] = key.split('_').map(Number); return new PDFRef(num, gen); };
+
 /** Thumbnails are shown about 170 px wide; draw them a little larger so they stay sharp. */
 const thumbnailScale = (page: { mediaBox: { width: number; height: number }; rotate: number }) =>
   Math.min(1, 240 / (page.rotate % 180 === 0 ? page.mediaBox.width : page.mediaBox.height));
@@ -376,7 +381,9 @@ export default function EditorPage() {
   const [passwordError, setPasswordError] = useState<string | null>(null);
   const [isVerifyingPassword, setIsVerifyingPassword] = useState(false);
   const pendingEncryptedDocRef = useRef<PDFDocumentData | null>(null);
-  const [renderResult, setRenderResult] = useState<RenderResult | null>(null);
+  const [rendered, setRendered] = useState<{ page: number; result: RenderResult } | null>(null);
+  /** The page being worked on; null for the moment it takes to get another page ready. */
+  const renderResult = rendered?.page === currentPage ? rendered.result : null;
   const [thumbnails, setThumbnails] = useState<string[]>([]);
   const [thumbnailKey, setThumbnailKey] = useState(0);
   const [isGeneratingThumbnails, setIsGeneratingThumbnails] = useState(false);
@@ -429,7 +436,6 @@ export default function EditorPage() {
   /** CSS-pixel offset of the edit box from its natural position. */
   const [editOffsetCss, setEditOffsetCss] = useState({ x: 0, y: 0 });
   /** Manual size override in CSS px (null = auto-grow from content). */
-  const [editManualSize, setEditManualSize] = useState<{ w: number | null; h: number | null }>({ w: null, h: null });
   const [isSaving, setIsSaving] = useState(false);
   const [renderKey, setRenderKey] = useState(0);
 
@@ -448,11 +454,13 @@ export default function EditorPage() {
   /** Drawing picked with the Select tool: an unsaved stroke or a saved markup annotation (BE-307). */
   const [selectedDrawing, setSelectedDrawing] = useState<
     | { kind: 'overlay'; id: string }
-    | { kind: 'annot'; refKey: string; rect: { x: number; y: number; width: number; height: number } }
+    | { kind: 'annot'; refKey: string }
     | null
   >(null);
   const [drawMode, setDrawMode] = useState<DrawMode>('freehand');
   const currentDrawPath = useRef<{ x: number; y: number }[]>([]);
+  /** The next click only ends a drag. */
+  const justDrewRef = useRef(false);
   const shapeStartRef = useRef<{ x: number; y: number } | null>(null);
   const shapeEndRef = useRef<{ x: number; y: number } | null>(null);
   /** True after a freehand highlight/draw stroke so click doesn't also add a PDF annotation. */
@@ -793,14 +801,96 @@ export default function EditorPage() {
       pushEditorHistory('delete-drawing', { drawnPaths: next });
     } else {
       const page = doc.pages[currentPage];
-      const [num, gen] = selectedDrawing.refKey.split('_').map(Number);
-      engineRef.current.removeAnnotationFromPage(page.dict, new PDFRef(num, gen), doc.objects);
+      ensureHistoryBaseline(currentPage);
+      engineRef.current.removeAnnotationFromPage(page.dict, refOf(selectedDrawing.refKey), doc.objects);
       pushEditorHistory('delete-drawing');
       setRenderKey((k) => k + 1);
     }
     setSelectedDrawing(null);
     setIsDirty(true);
-  }, [selectedDrawing, doc, currentPage, pushEditorHistory]);
+  }, [selectedDrawing, doc, currentPage, pushEditorHistory, ensureHistoryBaseline]);
+
+  /** The selected drawing as its frame needs it. */
+  const drawingFrame = useMemo((): Pick<ShapeFrameProps, 'place' | 'type' | 'color' | 'thickness'> | null => {
+    if (!selectedDrawing || !doc || !renderResult) return null;
+    const between = (a: { x: number; y: number }, b: { x: number; y: number }) =>
+      ({ left: Math.min(a.x, b.x), top: Math.min(a.y, b.y), width: Math.abs(a.x - b.x), height: Math.abs(a.y - b.y) });
+    if (selectedDrawing.kind === 'overlay') {
+      const path = drawnPaths.find(p => p.id === selectedDrawing.id);
+      if (!path) return null;
+      const look = { color: path.color, thickness: path.size / scale };
+      const kind = path.kind ?? 'freehand';
+      if (kind === 'freehand' || !path.start || !path.end) {
+        const xs = path.points.map(p => p.x);
+        const ys = path.points.map(p => p.y);
+        return { ...look, type: 'stroke', place: between({ x: Math.min(...xs), y: Math.min(...ys) }, { x: Math.max(...xs), y: Math.max(...ys) }) };
+      }
+      if (kind === 'rectangle' || kind === 'ellipse') return { ...look, type: kind, place: between(path.start, path.end) };
+      return { ...look, type: 'line', place: { ...between(path.start, path.end), line: [path.start, path.end] } };
+    }
+    const mark = readMarkup(refOf(selectedDrawing.refKey), doc.objects);
+    if (!mark) return null;
+    const { mediaBox } = doc.pages[currentPage];
+    const css = (x: number, y: number) => {
+      const { cssX, cssY } = pdfToCanvas(x, y, scale, renderResult.pageHeight, mediaBox.x, mediaBox.y);
+      return { x: cssX, y: cssY };
+    };
+    const { box, line } = mark;
+    const place: ShapePlace = between(css(box.x, box.y), css(box.x + box.width, box.y + box.height));
+    if (line) place.line = [css(line.x1, line.y1), css(line.x2, line.y2)];
+    return {
+      place, color: `#${mark.color.map(c => Math.round(Math.min(1, Math.max(0, c)) * 255).toString(16).padStart(2, '0')).join('')}`, thickness: mark.lineWidth,
+      type: ({ Square: 'rectangle', Circle: 'ellipse', Line: 'line', Ink: 'stroke' } as const)[mark.type as 'Ink'] ?? 'text-mark',
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- renderKey: the document changes in place
+  }, [selectedDrawing, drawnPaths, doc, currentPage, scale, renderResult, renderKey]);
+
+  const changeSelectedDrawing = useCallback((change: { place?: ShapePlace; color?: string; thickness?: number }) => {
+    if (!selectedDrawing || !drawingFrame || !doc || !renderResult) return;
+    const { place, color, thickness } = change;
+    if (selectedDrawing.kind === 'overlay') {
+      const from = drawingFrame.place;
+      const map = (p: { x: number; y: number }) => (!place ? p : {
+        x: from.width > 0.5 ? place.left + (p.x - from.left) * (place.width / from.width) : place.left + p.x - from.left,
+        y: from.height > 0.5 ? place.top + (p.y - from.top) * (place.height / from.height) : place.top + p.y - from.top,
+      });
+      const next = drawnPathsRef.current.map((p): DrawnPath => (p.id !== selectedDrawing.id ? p : {
+        ...p, points: place?.line ?? p.points.map(map), start: place?.line?.[0] ?? (p.start && map(p.start)), end: place?.line?.[1] ?? (p.end && map(p.end)),
+        color: color ?? p.color, size: thickness ? thickness * scale : p.size,
+      }));
+      setDrawnPaths(next);
+      drawnPathsRef.current = next;
+      pushEditorHistory('change-drawing', { drawnPaths: next });
+      setIsDirty(true);
+      return;
+    }
+    const { mediaBox } = doc.pages[currentPage];
+    const pdf = (x: number, y: number) => canvasToPdf(x, y, scale, renderResult.pageWidth, renderResult.pageHeight, mediaBox.x, mediaBox.y);
+    ensureHistoryBaseline(currentPage);
+    const low = place && pdf(place.left, place.top + place.height);
+    const [a, b] = (place?.line ?? []).map(p => pdf(p.x, p.y));
+    const ref = changeMarkup(doc, currentPage, refOf(selectedDrawing.refKey), {
+      box: low && !a ? { x: low.pdfX, y: low.pdfY, width: place.width / scale, height: place.height / scale } : undefined,
+      line: a && b ? { x1: a.pdfX, y1: a.pdfY, x2: b.pdfX, y2: b.pdfY } : undefined,
+      color: color ? hexToRGB(color) as [number, number, number] : undefined, lineWidth: thickness,
+    });
+    if (!ref) return;
+    setSelectedDrawing({ kind: 'annot', refKey: ref.toKey() });
+    pushEditorHistory('change-drawing');
+    setIsDirty(true);
+    setRenderKey(k => k + 1);
+  }, [selectedDrawing, drawingFrame, doc, currentPage, scale, renderResult, pushEditorHistory, ensureHistoryBaseline]);
+
+  // Strokes not yet written into the page are kept in screen pixels, so they grow with the page.
+  const [pathScale, setPathScale] = useState(scale);
+  if (pathScale !== scale) {
+    setPathScale(scale);
+    if (drawnPaths.length) {
+      const k = scale / pathScale;
+      const at = (p: { x: number; y: number }) => ({ x: p.x * k, y: p.y * k });
+      setDrawnPaths(drawnPaths.map(p => ({ ...p, points: p.points.map(at), start: p.start && at(p.start), end: p.end && at(p.end), size: p.size * k })));
+    }
+  }
 
   const pushSignatureSnapshot = useCallback((next: VisualSignature[], label: string) => {
     setSignatures(next);
@@ -1432,7 +1522,79 @@ export default function EditorPage() {
     }
   }
 
-  // ── Render current page ──
+  const pageCanvases = usePageCanvases({
+    doc, engineRef, scale, currentPage, version: renderKey, ready: renderResult !== null,
+  });
+  const drawPage = pageCanvases.draw;
+
+  // ── All pages under one another ──
+  const stackRef = useRef<HTMLDivElement>(null);
+  /** The page the view itself has moved to, so that it isn't scrolled to again. */
+  const viewPageRef = useRef<number | null>(null);
+  /** Where the editor scrolled to on its own; that is no reason to change pages. */
+  const ownScrollRef = useRef(-1);
+  const readyPageRef = useRef(-1);
+  useEffect(() => { readyPageRef.current = rendered?.page === currentPage ? currentPage : -1; }, [rendered, currentPage]);
+  const pageLayout = useMemo(() => {
+    const gap = isMobile ? 12 : 24;
+    const sizes = (doc?.pages ?? []).map(({ mediaBox: { width, height }, rotate }) => {
+      const [w, h] = rotate % 180 ? [height, width] : [width, height];
+      return { width: Math.ceil(w * scale), height: Math.ceil(h * scale) };
+    });
+    const width = Math.max(0, ...sizes.map(p => p.width));
+    let top = 0;
+    const places: Array<{ left: number; top: number; width: number; height: number }> = [];
+    for (const p of sizes) {
+      places.push({ ...p, left: Math.floor((width - p.width) / 2), top });
+      top += p.height + gap;
+    }
+    return { places, width, height: Math.max(0, top - gap), scale };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- rendered: a turned page is written upright when it is first opened
+  }, [doc, scale, isMobile, rendered, totalPages]);
+  const pageLayoutRef = useRef(pageLayout);
+
+  const scrollToPage = useCallback((index: number) => {
+    const viewport = scrollViewportRef.current;
+    const place = pageLayoutRef.current.places[index];
+    if (!viewport || !place || !stackRef.current) return;
+    const stackTop = stackRef.current.getBoundingClientRect().top - viewport.getBoundingClientRect().top + viewport.scrollTop;
+    viewport.scrollTop = index === 0 ? 0 : stackTop + place.top - 16;
+    ownScrollRef.current = viewport.scrollTop;
+  }, []);
+
+  // Zooming keeps what is in the middle of the view (or under the pointer) in its place.
+  const zoomAtRef = useRef<{ x: number; y: number } | null>(null);
+  useLayoutEffect(() => {
+    const before = pageLayoutRef.current;
+    pageLayoutRef.current = pageLayout;
+    const viewport = scrollViewportRef.current;
+    const at = zoomAtRef.current;
+    zoomAtRef.current = null;
+    if (!viewport || !before.width || before.scale === pageLayout.scale || before.places.length !== pageLayout.places.length) return;
+    const y = at?.y ?? (viewport.scrollTop <= 1 ? 0 : viewport.clientHeight / 2);
+    const x = at?.x ?? viewport.clientWidth / 2;
+    const pad = stackRef.current?.offsetTop ?? 0;
+    const inOld = viewport.scrollTop + y - pad;
+    const i = Math.max(0, before.places.findLastIndex(p => p.top <= inOld));
+    const [from, to] = [before.places[i], pageLayout.places[i]];
+    const top = to.top + (inOld - from.top) * (to.height / from.height) + pad - y;
+    const side = (width: number) => Math.max(0, (viewport.clientWidth - width) / 2);
+    const part = (viewport.scrollLeft + x - side(before.width)) / before.width;
+    if (viewport.scrollTop > 1 || at) viewport.scrollTop = top;
+    viewport.scrollLeft = side(pageLayout.width) + part * pageLayout.width - x;
+    ownScrollRef.current = viewport.scrollTop;
+  }, [pageLayout]);
+
+  // Go to the current page, unless the view is what changed it.
+  useLayoutEffect(() => {
+    const byView = viewPageRef.current === currentPage;
+    viewPageRef.current = null;
+    if (!byView) scrollToPage(currentPage);
+  }, [currentPage, scrollToPage]);
+
+  const drawnKeyRef = useRef({ page: -1, key: renderKey });
+
+  // ── Get the current page ready to be worked on ──
   useEffect(() => {
     if (!doc || !engineRef.current) return;
     let cancelled = false;
@@ -1444,9 +1606,11 @@ export default function EditorPage() {
         // A turned page (/Rotate) is made upright first, so clicks find its text.
         await makeUpright(doc!, currentPage);
         if (cancelled) return;
-        const result = await engine.renderPage(doc!, currentPage, { scale });
+        // Already drawn, unless something changed since.
+        const result = await drawPage(doc!, currentPage, scale, drawnKeyRef.current.page === currentPage && drawnKeyRef.current.key !== renderKey);
         if (cancelled) return;
-        setRenderResult(result);
+        drawnKeyRef.current = { page: currentPage, key: renderKey };
+        setRendered({ page: currentPage, result });
 
         // Extract display items (images, significant paths) for bounding box overlays
         try {
@@ -1575,16 +1739,14 @@ export default function EditorPage() {
         // Mount canvas
         if (canvasContainerRef.current) {
           const wrapper = canvasContainerRef.current;
-          // Remove old PDF canvas
           const oldCanvas = wrapper.querySelector('canvas.pdf-canvas');
-          if (oldCanvas) oldCanvas.remove();
-
-          result.canvas.className = 'pdf-canvas';
-          result.canvas.style.display = 'block';
-          result.canvas.style.position = 'relative';
-          result.canvas.style.zIndex = '1';
+          if (oldCanvas !== result.canvas) {
+            oldCanvas?.remove();
+            wrapper.prepend(result.canvas);
+            // An older picture of this page may still be in the layer below.
+            stackRef.current?.querySelector(`[data-page-slot="${currentPage}"] > div`)?.replaceChildren();
+          }
           pdfCanvasRef.current = result.canvas;
-          wrapper.prepend(result.canvas);
 
           // Size the overlay canvas to match
           const overlay = overlayRef.current;
@@ -1592,8 +1754,8 @@ export default function EditorPage() {
             const dpr = window.devicePixelRatio || 1;
             overlay.width = result.canvas.width;
             overlay.height = result.canvas.height;
-            overlay.style.width = result.canvas.style.width;
-            overlay.style.height = result.canvas.style.height;
+            overlay.style.width = `${result.canvas.width / dpr}px`;
+            overlay.style.height = `${result.canvas.height / dpr}px`;
           }
         }
       } catch (e) {
@@ -1607,16 +1769,16 @@ export default function EditorPage() {
     render();
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [doc, currentPage, scale, renderKey, makeUpright]);
+  }, [doc, currentPage, scale, renderKey, makeUpright, drawPage]);
 
   // ── Draw overlay (caret, freehand paths) — NO boxes or highlights ──
   const drawOverlay = useCallback(() => {
     const overlay = overlayRef.current;
-    if (!overlay || !renderResult) return;
-    const ctx = overlay.getContext('2d');
-    if (!ctx) return;
+    const ctx = overlay?.getContext('2d');
+    if (!overlay || !ctx) return;
     const dpr = window.devicePixelRatio || 1;
     ctx.clearRect(0, 0, overlay.width, overlay.height);
+    if (!renderResult) return;
 
     const page = doc?.pages[currentPage];
     if (!page) return;
@@ -1667,8 +1829,8 @@ export default function EditorPage() {
       const growW = coverWPdf * scale;
       const rx = leftPt.cssX + editOffsetCss.x;
       const ry = leftPt.cssY - ascent + editOffsetCss.y;
-      const rw = editManualSize.w ?? growW;
-      const rh = editManualSize.h ?? (ascent + descent);
+      const rw = growW;
+      const rh = ascent + descent;
 
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(rx - 0.5, ry - 0.5, rw + 1, rh + 1);
@@ -1906,30 +2068,7 @@ export default function EditorPage() {
       }
       ctx.restore();
     }
-
-    // ── Drawing picked with the Select tool (BE-307) ──
-    if (selectedDrawing && activeTool === 'select') {
-      let box: { x: number; y: number; width: number; height: number } | null = null;
-      if (selectedDrawing.kind === 'overlay') {
-        const path = drawnPaths.find((p) => p.id === selectedDrawing.id);
-        box = path ? drawnPathBounds(path) : null;
-      } else {
-        const r = selectedDrawing.rect;
-        const tl = pdfToCanvas(r.x, r.y + r.height, scale, renderResult.pageHeight, mediaBox.x, mediaBox.y);
-        const br = pdfToCanvas(r.x + r.width, r.y, scale, renderResult.pageHeight, mediaBox.x, mediaBox.y);
-        box = { x: tl.cssX, y: tl.cssY, width: br.cssX - tl.cssX, height: br.cssY - tl.cssY };
-      }
-      if (box) {
-        ctx.save();
-        ctx.scale(dpr, dpr);
-        ctx.strokeStyle = '#3b82f6';
-        ctx.lineWidth = 1.5;
-        ctx.setLineDash([5, 3]);
-        ctx.strokeRect(box.x - 3, box.y - 3, box.width + 6, box.height + 6);
-        ctx.restore();
-      }
-    }
-  }, [selectedDrawing, editingLine, editText, caretPos, renderResult, doc, currentPage, scale, drawnPaths, activeTool, displayItems, selectedDisplayItem, editOffsetCss, editManualSize, editStyleOverrides, editSel, textFontSize, textUnderline, textColor, strokePaths, pageLinks, selectedLink, linksHighlighted, detectedTables, activeTableId]);
+  }, [editingLine, editText, caretPos, renderResult, doc, currentPage, scale, drawnPaths, activeTool, displayItems, selectedDisplayItem, editOffsetCss, editStyleOverrides, editSel, textFontSize, textUnderline, textColor, strokePaths, pageLinks, selectedLink, linksHighlighted, detectedTables, activeTableId]);
 
   // Re-draw overlay whenever edit state changes
   useEffect(() => { drawOverlay(); }, [drawOverlay]);
@@ -1990,7 +2129,6 @@ export default function EditorPage() {
     typingStyleRef.current = {};
     setEditStyleOverrides([]);
     setEditOffsetCss({ x: 0, y: 0 });
-    setEditManualSize({ w: null, h: null });
     setSelectedDisplayItem(null);
     setActiveTool('text');
     setSelectedLine(line);
@@ -2094,7 +2232,6 @@ export default function EditorPage() {
       typingStyleRef.current = {};
       setEditStyleOverrides([]);
       setEditOffsetCss({ x: 0, y: 0 });
-      setEditManualSize({ w: null, h: null });
       if (closeEdit) {
         setEditingLine(null);
         setSelectedLine(null);
@@ -2337,7 +2474,6 @@ export default function EditorPage() {
       typingStyleRef.current = {};
       setEditStyleOverrides([]);
       setEditOffsetCss({ x: 0, y: 0 });
-      setEditManualSize({ w: null, h: null });
       setIsDirty(true);
       if (closeEdit) {
         setEditingLine(null);
@@ -2373,6 +2509,32 @@ export default function EditorPage() {
       if (lineSaveRef.current === save) lineSaveRef.current = null;
     }
   }, []);
+
+  /** Give the paragraph being edited another width: its words wrap anew, in the same letters. */
+  const widenParagraph = useCallback(async (points: number) => {
+    const engine = engineRef.current;
+    const line = editingLineRef.current;
+    if (!engine || !doc || !line) return;
+    const page = doc.pages[currentPage];
+    await handleEditSubmit(true);
+    try {
+      const bytes = engine.getPageContentBytes(page, doc.objects);
+      const flow = engine.buildDocumentFlow(engine.interpretPage(bytes, page, doc.objects).textRuns);
+      const now = flow.lines.find((l: TextLine) => Math.abs(l.baseline - line.baseline) < 1.5 && Math.abs(l.x - line.x) < 3);
+      const result = now && engine.rebuildParagraph(bytes, page, doc.objects, engine.paragraphLines(bytes, page, doc.objects, now), { widen: points });
+      if (!result?.bytes) {
+        setError(result ? 'There is no free space below for the extra lines. Make it a little wider.' : 'The width of this text can\'t be changed.');
+        return;
+      }
+      await engine.updatePageContent(page.contentRefs, result.bytes, doc.objects);
+      pushEditorHistory('text-width');
+      setIsDirty(true);
+      setRenderKey(k => k + 1);
+    } catch (e) {
+      console.error('[Editor] Changing the width failed:', e);
+      setError(actionErrorMessage('Couldn\'t change the width', e));
+    }
+  }, [doc, currentPage, handleEditSubmit, pushEditorHistory]);
 
   /** Text typed into a form field becomes one undo step when the field is left. */
   const commitFormEdit = useCallback(() => {
@@ -2410,7 +2572,6 @@ export default function EditorPage() {
     typingStyleRef.current = {};
     setEditStyleOverrides([]);
     setEditOffsetCss({ x: 0, y: 0 });
-    setEditManualSize({ w: null, h: null });
     setEditingLine(null);
     setSelectedLine(null);
     setEditText('');
@@ -3136,6 +3297,28 @@ export default function EditorPage() {
     setRenderKey(k => k + 1);
   }, [doc, currentPage, ensureHistoryBaseline, pushEditorHistory, setIsDirty]);
 
+  /** Select the drawing under a click: on its line, or anywhere inside it. */
+  const pickDrawing = useCallback((cssX: number, cssY: number, pdfX: number, pdfY: number, inside: boolean): boolean => {
+    if (!doc) return false;
+    // With the text tool, highlighted words are there to be edited.
+    const typing = activeTool === 'text';
+    const path = inside
+      ? drawnPathsRef.current.findLast((p) => { const b = drawnPathBounds(p); return b && cssX >= b.x && cssX <= b.x + b.width && cssY >= b.y && cssY <= b.y + b.height; })
+      : hitTestDrawnPath(typing ? drawnPathsRef.current.filter(p => p.type !== 'highlight') : drawnPathsRef.current, cssX, cssY);
+    const mark = path ? null : listMarkups(doc, currentPage).findLast(m => (inside
+      ? pdfX >= m.box.x && pdfX <= m.box.x + m.box.width && pdfY >= m.box.y && pdfY <= m.box.y + m.box.height
+      : !(typing && (m.opacity < 1 || !['Square', 'Circle', 'Line', 'Ink'].includes(m.type))) && onMarkupInk(m, doc.objects, pdfX, pdfY, 4 / scale)));
+    if (!path && !mark) return false;
+    if (editingLine) void handleEditSubmit(false);
+    setSelectedDrawing(path ? { kind: 'overlay', id: path.id } : { kind: 'annot', refKey: mark!.ref.toKey() });
+    setSelectedDisplayItem(null);
+    setSelectedLine(null);
+    setActiveFloatingImageId(null);
+    setActiveFloatingTextId(null);
+    if (typing) setActiveTool('select');
+    return true;
+  }, [doc, currentPage, scale, activeTool, editingLine, handleEditSubmit]);
+
   const handleCanvasClick = useCallback((e: React.MouseEvent) => {
     if (!renderResult || !doc) return;
     const wrapper = canvasContainerRef.current;
@@ -3170,21 +3353,8 @@ export default function EditorPage() {
         }
       }
 
-      // Select tool: pick a drawing (unsaved stroke first, then saved markup)
-      if (activeTool === 'select' && engineRef.current) {
-        const pathHit = hitTestDrawnPath(drawnPathsRef.current, cssX, cssY);
-        const annotHit = pathHit ? null : engineRef.current.hitTestMarkupAnnotation(page.dict, doc.objects, pdfX, pdfY, 4 / scale);
-        if (pathHit || annotHit) {
-          if (editingLine) void handleEditSubmit(false);
-          setSelectedDrawing(pathHit
-            ? { kind: 'overlay', id: pathHit.id }
-            : { kind: 'annot', refKey: annotHit!.ref.toKey(), rect: annotHit!.rect });
-          setSelectedDisplayItem(null);
-          setSelectedLine(null);
-          setActiveFloatingImageId(null);
-          return;
-        }
-      }
+      // The line of a drawing (one not written into the page yet first)
+      if (pickDrawing(cssX, cssY, pdfX, pdfY, false)) return;
       setSelectedDrawing(null);
 
       // Ctrl/Cmd+click opens an existing link (Acrobat-like)
@@ -3269,6 +3439,8 @@ export default function EditorPage() {
           ? hitTestDisplayList(spatialIndexRef.current, pdfX, pdfY)
           : null;
         // While editing text, cell backgrounds and rules are part of the page, not targets.
+        // Inside a drawn shape, where there is nothing else to click.
+        if (activeTool === 'select' && spatialHit?.data.type !== 'image' && pickDrawing(cssX, cssY, pdfX, pdfY, true)) return;
         const itemHit = spatialHit && (spatialHit.data.type === 'image' || (spatialHit.data.type === 'path' && activeTool === 'select'))
           ? spatialHit.data as ImageItem | PathItem
           : null;
@@ -3302,6 +3474,10 @@ export default function EditorPage() {
         setActiveFloatingImageId(null);
         setSelectedSignatureId(null);
       }
+    } else if (activeTool === 'draw') {
+      // The click that ends a drag: the drawing is made.
+      if (justDrewRef.current) justDrewRef.current = false;
+      else if (!pickDrawing(cssX, cssY, pdfX, pdfY, false) && !pickDrawing(cssX, cssY, pdfX, pdfY, true)) setSelectedDrawing(null);
     } else if (activeTool === 'redact') {
       // The click that ends a drag: the box is already marked.
       if (drawDraggedRef.current) {
@@ -3385,7 +3561,7 @@ export default function EditorPage() {
       setSelectedSignatureId(null);
       setSelectedPdfSigFieldId(null);
     }
-  }, [renderResult, doc, currentPage, scale, activeTool, editingLine, handleEditSubmit, beginEditSession, highlightColor, linksHighlighted, linkPopoverMode, resolveLinkDisplay, pdfSignatureFields, placeLibrarySignatureIntoField, pushEditorHistory, startTextBox, selectedDisplayItem, activeFloatingTextId, activeFloatingImageId, selectedSignatureId, selectedDrawing, activeLibraryId, selectedPdfSigFieldId, placeSignature]);
+  }, [pickDrawing, renderResult, doc, currentPage, scale, activeTool, editingLine, handleEditSubmit, beginEditSession, highlightColor, linksHighlighted, linkPopoverMode, resolveLinkDisplay, pdfSignatureFields, placeLibrarySignatureIntoField, pushEditorHistory, startTextBox, selectedDisplayItem, activeFloatingTextId, activeFloatingImageId, selectedSignatureId, selectedDrawing, activeLibraryId, selectedPdfSigFieldId, placeSignature]);
 
   // Double-click in select mode → enter text edit
   const handleCanvasDoubleClick = useCallback((e: React.MouseEvent) => {
@@ -4117,6 +4293,7 @@ export default function EditorPage() {
     const y = e.clientY - rect.top;
 
     setIsDrawing(true);
+    justDrewRef.current = false;
     drawDraggedRef.current = false;
     eraseChangedRef.current = false;
 
@@ -4281,6 +4458,9 @@ export default function EditorPage() {
           return next;
         });
         setIsDirty(true);
+        // Ready to be moved, resized or deleted.
+        setSelectedDrawing({ kind: 'overlay', id: newPath.id });
+        justDrewRef.current = true;
       }
       shapeStartRef.current = null;
       shapeEndRef.current = null;
@@ -4289,6 +4469,8 @@ export default function EditorPage() {
     }
 
     if (drawDraggedRef.current && currentDrawPath.current.length > 1) {
+      justDrewRef.current = true;
+      setSelectedDrawing(null);
       // Drag produced a freehand stroke — suppress the trailing click annotation
       if (activeTool === 'highlight') {
         skipNextHighlightClickRef.current = true;
@@ -5074,8 +5256,51 @@ export default function EditorPage() {
     await commitDrawingsToPdf();
     closeLinkPopover();
     setLinkCreatePending(false);
+    if (index === currentPage) scrollToPage(index);
     setCurrentPage(index);
-  }, [settleEdits, commitDrawingsToPdf, closeLinkPopover]);
+  }, [settleEdits, commitDrawingsToPdf, closeLinkPopover, currentPage, scrollToPage]);
+
+  /** Work on a page that is on screen already: the view stays where it is. */
+  const takeUpPage = useCallback(async (index: number) => {
+    if (index === currentPage) { viewPageRef.current = null; return; }
+    if (viewPageRef.current === index) return;
+    viewPageRef.current = index;
+    await settleEdits();
+    await commitDrawingsToPdf();
+    if (viewPageRef.current !== index) return;
+    closeLinkPopover();
+    setLinkCreatePending(false);
+    setCurrentPage(index);
+  }, [settleEdits, commitDrawingsToPdf, closeLinkPopover, currentPage]);
+
+  /** The page that takes up most of the view becomes the current one. */
+  const handleViewScroll = useCallback(() => {
+    const viewport = scrollViewportRef.current;
+    const stack = stackRef.current;
+    if (!viewport || !stack || editingLineRef.current || activeFloatingTextId || isDrawing) return;
+    if (Math.abs(viewport.scrollTop - ownScrollRef.current) < 1.5) return;
+    ownScrollRef.current = -1;
+    const top = viewport.getBoundingClientRect().top - stack.getBoundingClientRect().top;
+    const seen = ({ top: t, height }: { top: number; height: number }) => Math.min(t + height, top + viewport.clientHeight) - Math.max(t, top);
+    let best = currentPage;
+    pageLayout.places.forEach((p, i) => { if (seen(p) > seen(pageLayout.places[best] ?? p) + 1) best = i; });
+    const now = pageLayout.places[currentPage];
+    if (now && best !== currentPage && (seen(now) >= now.height - 2 || seen(now) >= seen(pageLayout.places[best]) * 0.5)) return;
+    void takeUpPage(best);
+  }, [activeFloatingTextId, isDrawing, currentPage, pageLayout, takeUpPage]);
+
+  /** A click on another page works there at once, as if it had been the current one. */
+  const handleSlotClick = useCallback(async (index: number, e: React.MouseEvent) => {
+    if (panDragRef.current?.moved || isPanning) return;
+    const at = { clientX: e.clientX, clientY: e.clientY, ctrlKey: e.ctrlKey, metaKey: e.metaKey, shiftKey: e.shiftKey };
+    const wanted = takeUpPage(index);
+    await wanted;
+    for (let i = 0; i < 100 && readyPageRef.current !== index; i++) await new Promise(r => setTimeout(r, 30));
+    if (readyPageRef.current !== index || ['draw', 'highlight', 'erase', 'redact'].includes(activeTool)) return;
+    const target = document.elementsFromPoint(at.clientX, at.clientY).find(el => canvasContainerRef.current?.contains(el));
+    if (target instanceof HTMLElement) target.focus();
+    target?.dispatchEvent(new MouseEvent('click', { ...at, bubbles: true, cancelable: true }));
+  }, [takeUpPage, isPanning, activeTool]);
 
   /** Go to a field, on whichever page it is, and start typing in it. */
   const goToFormField = useCallback(async (field: AcroFormWidget) => {
@@ -5145,34 +5370,15 @@ export default function EditorPage() {
     const viewport = scrollViewportRef.current;
     if (!viewport) return;
 
-    let lastPageFlip = 0;
     const onWheel = (e: WheelEvent) => {
-      // Plain wheel at the top or bottom edge of a page moves to the
-      // neighbouring page (one page is shown at a time), throttled so one
-      // flick doesn't skip several pages.
-      if (!(e.ctrlKey || e.metaKey)) {
-        const now = Date.now();
-        if (now - lastPageFlip < 450 || Math.abs(e.deltaY) < 4) return;
-        const atBottom = viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 2;
-        const atTop = viewport.scrollTop <= 1;
-        if (e.deltaY > 0 && atBottom && currentPage < totalPages - 1) {
-          lastPageFlip = now;
-          e.preventDefault();
-          void goToNext().then(() => { viewport.scrollTop = 0; });
-        } else if (e.deltaY < 0 && atTop && currentPage > 0) {
-          lastPageFlip = now;
-          e.preventDefault();
-          void goToPrev().then(() => {
-            requestAnimationFrame(() => { viewport.scrollTop = viewport.scrollHeight; });
-          });
-        }
-        return;
-      }
+      if (!(e.ctrlKey || e.metaKey)) return;
       e.preventDefault();
       e.stopPropagation();
 
       const intensity = Math.max(0.05, Math.min(0.25, Math.abs(e.deltaY) * 0.012));
       const direction = e.deltaY < 0 ? 1 : -1;
+      const view = viewport.getBoundingClientRect();
+      zoomAtRef.current = { x: e.clientX - view.left, y: e.clientY - view.top };
       setScale(s => {
         const next = s + direction * intensity;
         const clamped = Math.min(4, Math.max(0.5, next));
@@ -5182,7 +5388,7 @@ export default function EditorPage() {
 
     viewport.addEventListener('wheel', onWheel, { passive: false });
     return () => viewport.removeEventListener('wheel', onWheel);
-  }, [doc, isLoading, currentPage, totalPages, goToNext, goToPrev]);
+  }, [doc, isLoading]);
   // ── Watermark Handlers ──
   const handleWatermarkImageUpload = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -5857,58 +6063,51 @@ export default function EditorPage() {
     handleDeletePage(currentPage);
   }, [doc, currentPage, handleDeletePage]);
 
+  /** Puts a copy of an image in the bin before it is removed. Asks first when it is most of the page. */
+  const keepRemovedImage = useCallback(async (pageIndex: number, item: ImageItem): Promise<boolean> => {
+    if (!doc) return false;
+    const page = doc.pages[pageIndex];
+    // Common for scanned certificates: the image is the whole page.
+    if (Math.abs(item.width * item.height) / Math.max(1, page.mediaBox.width * page.mediaBox.height) >= 0.5) {
+      const ok = await confirmDialog({
+        title: 'Delete this image?',
+        description: 'This image covers most of the page, so deleting it removes most of what you see.',
+        confirmLabel: 'Delete image',
+        destructive: true,
+      });
+      if (!ok) return false;
+    }
+    try {
+      const dataUrl = await extractImageItemDataUrl(item, page, doc.objects);
+      if (dataUrl) {
+        const record: RemovedImageRecord = {
+          id: `removed-img-${Date.now()}-${Math.random().toString(36).substr(2, 6)}`,
+          dataUrl,
+          name: item.name,
+          fileName,
+          sourceType: 'embedded',
+          originalPage: pageIndex,
+          originalBounds: { x: item.x, y: item.y, width: item.width, height: item.height },
+          deletedAt: Date.now(),
+        };
+        setRemovedImages(prev => {
+          if (prev.some(r => r.dataUrl === dataUrl)) return prev;
+          const updated = [record, ...prev.filter(r => !(r.originalPage === pageIndex && r.name === item.name))];
+          saveRemovedImages(updated);
+          return updated;
+        });
+      }
+    } catch (extractErr) {
+      console.warn('[Editor] Failed to extract image for removed bin:', extractErr);
+    }
+    return true;
+  }, [doc, fileName]);
+
   const handleDeleteSelectedDisplayItem = useCallback(async () => {
     if (!doc || !engineRef.current || !selectedDisplayItem) return;
     try {
-      const engine = engineRef.current;
-      const page = doc.pages[currentPage];
       const item = selectedDisplayItem;
-
-      // Warn when removing a near-full-page image (common for scanned certificates)
-      if (item.type === 'image') {
-        const pageArea = Math.max(1, page.mediaBox.width * page.mediaBox.height);
-        const imgArea = Math.max(0, item.width) * Math.max(0, item.height);
-        if (imgArea / pageArea >= 0.5) {
-          const ok = await confirmDialog({
-            title: 'Delete this image?',
-            description: 'This image covers most of the page, so deleting it removes most of what you see.',
-            confirmLabel: 'Delete image',
-            destructive: true,
-          });
-          if (!ok) return;
-        }
-
-        // Extract image data to store in removed images bin
-        try {
-          const dataUrl = await extractImageItemDataUrl(item, page, doc.objects);
-          if (dataUrl) {
-            const record: RemovedImageRecord = {
-              id: `removed-img-${Date.now()}-${Math.random().toString(36).substr(2, 6)}`,
-              dataUrl,
-              name: item.name,
-              fileName,
-              sourceType: 'embedded',
-              originalPage: currentPage,
-              originalBounds: {
-                x: item.x,
-                y: item.y,
-                width: item.width,
-                height: item.height,
-              },
-              deletedAt: Date.now(),
-            };
-            setRemovedImages(prev => {
-              const isDuplicate = prev.some(r => r.dataUrl === dataUrl);
-              if (isDuplicate) return prev;
-              const updated = [record, ...prev.filter(r => !(r.originalPage === currentPage && r.name === item.name))];
-              saveRemovedImages(updated);
-              return updated;
-            });
-          }
-        } catch (extractErr) {
-          console.warn('[Editor] Failed to extract image for removed bin:', extractErr);
-        }
-      }
+      if (item.type === 'image' && !(await keepRemovedImage(currentPage, item))) return;
 
       const editable: EditableObject = {
         id: `sel-${item.type}`,
@@ -5931,7 +6130,7 @@ export default function EditorPage() {
       console.error('[Editor] Delete object failed:', e);
       setError(actionErrorMessage('Couldn\'t delete that', e));
     }
-  }, [doc, currentPage, selectedDisplayItem, fileName, pushEditorHistory]);
+  }, [doc, currentPage, selectedDisplayItem, keepRemovedImage, pushEditorHistory]);
 
   const handleRestoreRemovedImage = useCallback((record: RemovedImageRecord) => {
     if (!doc) return;
@@ -6018,7 +6217,8 @@ export default function EditorPage() {
   // ── AI assistant ──
   // A request goes on over many renders, so it always works through the newest functions here.
   const aiHostRef = useRef<AiHost | null>(null);
-  const aiRunRef = useRef<{ id: string; touched: Set<number>; changed: boolean }>({ id: '', touched: new Set(), changed: false });
+  const aiRunRef = useRef<{ id: string; touched: Set<number>; latest: number[]; changed: boolean }>({ id: '', touched: new Set(), latest: [], changed: false });
+  const goToAiPage = (p: number) => { if (p === currentPage) scrollToPage(p); else setCurrentPage(p); };
   const aiFlush = () => {
     const run = aiRunRef.current;
     for (const p of [...run.touched].sort((a, b) => a - b)) pushEditorHistory('ai', undefined, p, run.id);
@@ -6041,10 +6241,18 @@ export default function EditorPage() {
         const run = aiRunRef.current;
         if (!run.touched.has(p) && !historyRef.current.hasPage(p)) pushEditorHistory('baseline', undefined, p);
         run.touched.add(p);
+        run.latest.push(p);
         run.changed = true;
       },
+      show: goToAiPage,
+      keepPicture: keepRemovedImage,
       changed: () => {
-        if (!aiRunRef.current.touched.size) return;
+        const run = aiRunRef.current;
+        // The person sees what was changed, also when it is on another page.
+        const { latest } = run;
+        run.latest = [];
+        if (latest.length && !latest.includes(currentPage)) goToAiPage(latest[0]);
+        if (!run.touched.size) return;
         bumpRender();
         setThumbnailKey(k => k + 1);
       },
@@ -6072,7 +6280,7 @@ export default function EditorPage() {
   const ai = useAiAssistant({
     hostRef: aiHostRef, currentPage,
     prepare: useCallback(async (id: string) => {
-      aiRunRef.current = { id, touched: new Set(), changed: false };
+      aiRunRef.current = { id, touched: new Set(), latest: [], changed: false };
       await settleEdits();
       await commitDrawingsToPdf();
     }, [settleEdits, commitDrawingsToPdf]),
@@ -6128,7 +6336,16 @@ export default function EditorPage() {
       if (focusedTag === 'INPUT' || focusedTag === 'TEXTAREA' || focusedTag === 'SELECT') return;
       if ((document.activeElement as HTMLElement | null)?.isContentEditable) return;
 
-      if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+      if (e.key.startsWith('Arrow') && drawingFrame && drawingFrame.type !== 'text-mark') {
+        e.preventDefault();
+        const step = (e.shiftKey ? 10 : 1) * scale;
+        const [dx, dy] = ({ ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] } as Record<string, number[]>)[e.key] ?? [0, 0];
+        const { place } = drawingFrame;
+        changeSelectedDrawing({ place: {
+          ...place, left: place.left + dx, top: place.top + dy,
+          line: place.line && [{ x: place.line[0].x + dx, y: place.line[0].y + dy }, { x: place.line[1].x + dx, y: place.line[1].y + dy }],
+        } });
+      } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
         e.preventDefault(); goToPrev();
       } else if (e.key === 'ArrowRight' || e.key === 'PageDown') {
         e.preventDefault(); goToNext();
@@ -6154,6 +6371,8 @@ export default function EditorPage() {
         if (!e.metaKey && !e.ctrlKey) setActiveTool('erase');
       } else if (e.key === 's' || e.key === 'S') {
         if (!e.metaKey && !e.ctrlKey && !e.shiftKey) setActiveTool('sign');
+      } else if (e.key === 'Escape' && selectedDrawing) {
+        setSelectedDrawing(null);
       } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedDrawing) {
         e.preventDefault();
         handleDeleteSelectedDrawing();
@@ -6216,7 +6435,7 @@ export default function EditorPage() {
     }
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [selectTool, goToPrev, goToNext, zoomIn, zoomOut, editingLine, selectedSignatureId, handleSignatureDelete, selectedDisplayItem, handleDeleteSelectedDisplayItem, activeFloatingImageId, floatingImages, fileName, currentPage, activeTool, handleValidateSignatures, updateFloatingImages, selectedDrawing, handleDeleteSelectedDrawing]);
+  }, [selectTool, goToPrev, goToNext, zoomIn, zoomOut, editingLine, selectedSignatureId, handleSignatureDelete, selectedDisplayItem, handleDeleteSelectedDisplayItem, activeFloatingImageId, floatingImages, fileName, currentPage, activeTool, handleValidateSignatures, updateFloatingImages, selectedDrawing, handleDeleteSelectedDrawing, drawingFrame, changeSelectedDrawing, scale]);
 
   // ── Global clipboard paste listener for images (Ctrl+V on Windows / Cmd+V on Mac) ──
   useEffect(() => {
@@ -6590,7 +6809,7 @@ export default function EditorPage() {
               </div>
             </div>
           )}
-          {isRendering && (
+          {isRendering && doc && !pageCanvases.drawnPage(doc, currentPage) && (
             <div className="absolute top-4 right-4 z-30 bg-popover backdrop-blur border border-border shadow-lg rounded-full px-4 py-2 flex items-center gap-2 text-foreground/90 text-sm font-medium animate-in slide-in-from-top-4 fade-in">
               <Loader2 size={16} className="animate-spin text-primary" />
               Rendering…
@@ -6610,6 +6829,7 @@ export default function EditorPage() {
             e.dataTransfer.dropEffect = 'copy';
           }}
           onDrop={handleCanvasDrop}
+          onScroll={handleViewScroll}
         >
           {/*
             Centering wrapper: minWidth 100% + width max-content so overflow scroll
@@ -6619,12 +6839,30 @@ export default function EditorPage() {
             className="flex justify-center items-start pt-6 md:pt-8 pb-28"
             style={{ minWidth: '100%', width: 'max-content', minHeight: '100%' }}
           >
+          <div ref={stackRef} className="relative shrink-0" style={{ width: pageLayout.width, height: pageLayout.height }}>
+          {doc && pageLayout.places.map((place, i) => (
+            <div
+              key={i}
+              onClick={i === currentPage ? undefined : e => void handleSlotClick(i, e)}
+              // Drawing starts with a drag, so the page has to be ready before the button goes down.
+              onPointerMove={i === currentPage ? undefined : (e) => {
+                if (!e.buttons && !isDrawing && (e.movementX || e.movementY) && (['draw', 'highlight', 'erase', 'redact'].includes(activeTool) || buildingForm)) void takeUpPage(i);
+              }}
+              onPointerDown={i === currentPage ? undefined : (e) => {
+                if (e.pointerType !== 'mouse' && ['draw', 'highlight', 'erase', 'redact'].includes(activeTool)) void takeUpPage(i);
+              }}
+              onDragEnter={i === currentPage ? undefined : () => void takeUpPage(i)}
+            >
+              <PageSlot index={i} place={place} canvas={pageCanvases.drawnPage(doc, i)?.canvas ?? null} thumbnail={thumbnails[i]} live={i === currentPage} />
+            </div>
+          ))}
           <div
             ref={canvasContainerRef}
             data-testid="page-canvas"
+            data-page={currentPage + 1}
             data-text-lines={renderResult?.textLines.length ?? 0}
-            className="relative inline-block shrink-0 shadow-[0_20px_50px_-12px_rgba(15,23,42,0.18),0_4px_16px_-2px_rgba(0,0,0,0.06),0_0_0_1px_rgba(15,23,42,0.06)] rounded-sm bg-white transition-shadow duration-300"
-            style={{ cursor: cursorForTool }}
+            className="absolute z-[1]"
+            style={{ cursor: cursorForTool, ...pageLayout.places[currentPage] }}
             onDragOver={(e) => {
               e.preventDefault();
               e.dataTransfer.dropEffect = 'copy';
@@ -6749,6 +6987,19 @@ export default function EditorPage() {
                   />
                 );
               })
+            )}
+
+            {drawingFrame && !editingLine && (
+              <ShapeFrame
+                {...drawingFrame}
+                scale={scale}
+                dragInside={activeTool === 'select'}
+                onChange={place => changeSelectedDrawing({ place })}
+                onColor={color => changeSelectedDrawing({ color })}
+                onThickness={thickness => changeSelectedDrawing({ thickness })}
+                onDelete={handleDeleteSelectedDrawing}
+                onDone={() => setSelectedDrawing(null)}
+              />
             )}
 
             {/* Interactive overlay for selected embedded PDF image */}
@@ -7440,10 +7691,9 @@ export default function EditorPage() {
                   onBlur={handleHiddenBlur}
                   offsetCssX={editOffsetCss.x}
                   offsetCssY={editOffsetCss.y}
-                  manualWidth={editManualSize.w}
-                  manualHeight={editManualSize.h}
                   onOffsetChange={(x, y) => setEditOffsetCss({ x, y })}
-                  onSizeChange={(w, h) => setEditManualSize({ w, h })}
+                  onWiden={(dx) => void widenParagraph(dx / scale)}
+                  maxWidth={renderResult.pageWidth * scale - left - editOffsetCss.x - 4 * scale}
                 />
               );
             })()}
@@ -7502,6 +7752,7 @@ export default function EditorPage() {
                 />
               );
             })()}
+          </div>
           </div>
           </div>
         </div>
@@ -7628,7 +7879,7 @@ export default function EditorPage() {
           drawSize={drawSize}
           setDrawSize={setDrawSize}
           drawMode={drawMode}
-          setDrawMode={setDrawMode}
+          setDrawMode={(mode) => { setDrawMode(mode); setSelectedDrawing(null); }}
           highlightColor={highlightColor}
           setHighlightColor={setHighlightColor}
           highlightSize={highlightSize}

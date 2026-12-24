@@ -25,7 +25,7 @@ export async function openInEditor(page: Page, file = fx("sample.pdf")) {
   await page.getByTestId("file-input").setInputFiles(file);
   await page.waitForURL("**/editor");
   await expect(page.getByTestId("page-canvas")).toBeVisible();
-  await expect(page.locator("[data-testid=page-canvas] canvas").first()).toBeVisible();
+  await expect(page.locator("[data-testid=page-canvas] canvas.pdf-canvas")).toBeVisible();
 }
 
 export async function download(page: Page, trigger: Locator | { click: () => Promise<void> }) {

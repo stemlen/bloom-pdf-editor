@@ -18,13 +18,16 @@ beforeAll(() => setShaper(harfbuzz));
 
 const fixture = (name: string) => new Uint8Array(readFileSync(join(__dirname, '../../../tests/fixtures', name)));
 
-async function open(name: string, confirm = true) {
-  const doc = await engine.parsePDF(fixture(name));
+async function open(file: string | Uint8Array, confirm = true) {
+  const doc = await engine.parsePDF(typeof file === 'string' ? fixture(file) : file);
   const touched = new Set<number>();
+  const shown: number[] = [];
   const host: AiHost = {
     engine, doc: () => doc,
     upright: async (p) => { await uprightPage(doc, p); },
     touch: async (p) => { await uprightPage(doc, p); touched.add(p); },
+    show: (p) => { shown.push(p); },
+    keepPicture: async () => confirm,
     changed: () => {},
     confirmDelete: async () => confirm,
     pages: {
@@ -41,7 +44,7 @@ async function open(name: string, confirm = true) {
     return { text: r.text, bad: !!r.failed };
   };
   const lines = (p = 0) => engine.buildDocumentFlow(engine.interpretPage(engine.getPageContentBytes(doc.pages[p], doc.objects), doc.pages[p], doc.objects).textRuns).lines.filter(l => l.text.trim());
-  return { doc, run, lines, touched };
+  return { doc, run, lines, touched, shown };
 }
 
 describe('the assistant\'s tools', () => {
@@ -160,6 +163,51 @@ describe.each(['sample.pdf', 'cff-fonts.pdf', 'framed-form.pdf', 'hindi-letter.p
   });
 });
 
+describe('paragraphs', () => {
+  const look = (l: { x: number; fontSize: number; runs: Array<{ fontName: string }> }) => [Math.round(l.x), Number(l.fontSize.toFixed(1)), l.runs[0].fontName];
+
+  it('reports and keeps sizes below 12 points', async () => {
+    const { run, lines } = await open('sample.pdf');
+    await run('read_pages', { from: 1, to: 1 });
+    const small = lines().filter(l => l.fontSize < 11.5);
+    expect(small.length).toBeGreaterThan(0);
+  });
+
+  it('keeps font, size and place, and says how many lines it takes', async () => {
+    const { run, lines } = await open('sample.pdf');
+    await run('read_pages', { from: 1, to: 1 });
+    const before = lines().slice(1, 4);
+    const r = await run('replace_lines', { page: 1, changes: [{ first_line: 2, last_line: 4, text: 'Bloom is a private PDF editor. Every edit runs inside the browser, so files never leave the device, and nobody else can read them.' }] });
+    expect(r.text).toContain('takes 2 lines now instead of 3, in the same size');
+    expect(look(lines()[1])).toEqual(look(before[0]));
+    expect(look(lines()[2])).toEqual(look(before[1]));
+    expect(lines()[2].baseline).toBeCloseTo(before[1].baseline, 1);
+  });
+
+  it('keeps a right-aligned line at the right edge, in its own size', async () => {
+    const { run, lines } = await open('hindi-letter.pdf');
+    await run('read_pages', { from: 1, to: 1 });
+    const [before] = lines();
+    const r = await run('replace_lines', { page: 1, changes: [{ first_line: 1, last_line: 1, text: 'दिनांक: १२/०२/२०२६' }] });
+    expect(r.text).toBe('Changed 1 of 1 place on page 1.');
+    expect(lines()[0].rightEdge).toBeCloseTo(before.rightEdge, 0);
+    expect(lines()[0].fontSize).toBeCloseTo(before.fontSize, 1);
+  });
+
+  it('does not pretend that a long text fits in one line', async () => {
+    const { run, lines } = await open('sample.pdf');
+    await run('read_pages', { from: 1, to: 1 });
+    const before = lines().map(l => l.text);
+    const all = before.slice(1, 4).join(' ');
+    const r = await run('replace_lines', { page: 1, changes: [{ first_line: 2, last_line: 4, text: all, max_lines: 1 }] });
+    expect(r.bad).toBe(true);
+    const letters = Number(/about (\d+) letters/.exec(r.text)![1]);
+    expect(lines().map(l => l.text)).toEqual(before);
+    const short = await run('replace_lines', { page: 1, changes: [{ first_line: 2, last_line: 4, text: all.slice(0, letters).replace(/\s+\S*$/, ''), max_lines: 1 }] });
+    expect(short.text).toContain('takes 1 line now');
+  });
+});
+
 describe('the request', () => {
   it('always starts the same, so it can be cached, and offers no pictures to a model without eyes', () => {
     expect(JSON.stringify(chatRequest('m', [], true))).toBe(JSON.stringify(chatRequest('m', [], true)));
@@ -266,5 +314,91 @@ describe('Hindi without the text shaper', () => {
     setShaper(harfbuzz);
     expect(r.bad, `${r.text} ${lines()[3].text}`).toBe(true);
     expect(lines().map(l => l.text)).toEqual(before);
+  });
+});
+
+describe('pictures and drawings', () => {
+  const pictures = (doc: engine.PDFDocumentData, p = 0) => engine.interpretPage(engine.getPageContentBytes(doc.pages[p], doc.objects), doc.pages[p], doc.objects).displayList.filter(d => d.type === 'image') as engine.ImageItem[];
+
+  it('shows a page when asked to go there', async () => {
+    const { run, shown } = await open('sample.pdf');
+    expect((await run('go_to_page', { page: 3 })).text).toContain('Page 3');
+    expect(shown).toEqual([2]);
+    expect((await run('go_to_page', { page: 9 })).bad).toBe(true);
+  });
+
+  it('lists pictures with their place and the words beside them, then moves, resizes and removes one', async () => {
+    const { run, doc, lines } = await open('sample.pdf');
+    const read = await run('read_pages', { from: 1, to: 1 });
+    expect(read.text).toMatch(/- picture 1: at \(60, \d+\), 420 by 280 points, wide; under it: "Figure 1/);
+    const before = lines().map(l => l.text);
+    const [was] = pictures(doc);
+    expect((await run('change_object', { page: 1, kind: 'picture', number: 1, shows: 'other', action: 'resize', width: 210 })).text).toContain('210 by 140');
+    let [now] = pictures(doc);
+    expect([now.x, now.y + now.height].map(Math.round)).toEqual([was.x, was.y + was.height].map(Math.round));
+    expect((await run('change_object', { page: 1, kind: 'picture', number: 1, shows: 'other', action: 'move', x: 300 })).bad).toBe(false);
+    [now] = pictures(doc);
+    expect(Math.round(now.x)).toBe(300);
+    expect((await run('change_object', { page: 1, kind: 'picture', number: 1, shows: 'other', action: 'move', x: 500 })).text).toContain('runs off the page');
+    expect((await run('change_object', { page: 1, kind: 'picture', number: 1, shows: 'other', action: 'remove' })).bad).toBe(false);
+    expect(pictures(doc)).toHaveLength(0);
+    expect(lines().map(l => l.text)).toEqual(before);
+    expect((await run('change_object', { page: 1, kind: 'picture', number: 1, shows: 'other', action: 'remove' })).bad).toBe(true);
+  });
+
+  it('keeps the picture when the person says no', async () => {
+    const { run, doc } = await open('sample.pdf', false);
+    await run('read_pages', { from: 1, to: 1 });
+    expect((await run('change_object', { page: 1, kind: 'picture', number: 1, shows: 'other', action: 'remove' })).bad).toBe(true);
+    expect(pictures(doc)).toHaveLength(1);
+  });
+
+  it('does not touch the logo when the photo was asked for', async () => {
+    const { PDFDocument } = await import('pdf-lib');
+    const made = await PDFDocument.create();
+    const page = made.addPage([595, 842]);
+    const image = await made.embedPng(fixture('small.png'));
+    page.drawImage(image, { x: 270, y: 765, width: 55, height: 55 });
+    page.drawImage(image, { x: 490, y: 560, width: 85, height: 110 });
+    page.drawImage(image, { x: 430, y: 470, width: 110, height: 45 });
+    page.drawText('Scanned Signature', { x: 440, y: 455, size: 8 });
+    page.drawText('000123', { x: 150, y: 650, size: 10 });
+    const { run, doc } = await open(await made.save());
+    const read = await run('read_pages', { from: 1, to: 1 });
+    expect(read.text).toMatch(/picture 1, probably a logo[\s\S]*picture 2, probably a photo[\s\S]*picture 3, probably a signature/);
+    const ask = (number: number, shows?: string) => run('change_object', { page: 1, kind: 'picture', number, shows, action: 'remove' });
+    expect((await ask(1, 'photo')).text).toContain('the photo is probably picture 2');
+    expect((await ask(1)).bad).toBe(true);
+    expect(pictures(doc)).toHaveLength(3);
+    expect((await ask(2, 'photo')).bad).toBe(false);
+    expect(pictures(doc).map(p => Math.round(p.width))).toEqual([55, 110]);
+    // A guessed box would cut through the number.
+    expect((await run('draw_shape', { page: 1, shape: 'rectangle', x: 148, y: 178, width: 76, height: 18 })).text).toContain('give those words as text');
+    expect((await run('draw_shape', { page: 1, shape: 'rectangle', text: '000123' })).bad).toBe(false);
+  });
+
+  it('draws on a picture, around words and at a spot, and changes what it drew', async () => {
+    const { run, doc } = await open('sample.pdf');
+    await run('read_pages', { from: 1, to: 1 });
+    const r = await run('draw_shape', { page: 1, shape: 'circle', picture: 1 });
+    expect(r.text).toContain('It is drawing 1.');
+    const [p] = pictures(doc);
+    const [circle] = engine.listMarkups(doc, 0);
+    expect(circle).toMatchObject({ type: 'Circle', box: { x: p.x, y: p.y, width: p.width, height: p.height } });
+    await run('draw_shape', { page: 1, shape: 'rectangle', text: 'hello@bloompdf.app', color: '#0000ff' });
+    await run('draw_shape', { page: 1, shape: 'arrow', x: 500, y: 300, to_x: 560, to_y: 330 });
+    await run('draw_shape', { page: 1, shape: 'tick', text: 'Figure 1' });
+    expect(engine.listMarkups(doc, 0).map(m => m.type)).toEqual(['Circle', 'Square', 'Line', 'Ink']);
+    expect((await run('draw_shape', { page: 1, shape: 'circle' })).bad).toBe(true);
+    expect((await run('draw_shape', { page: 1, shape: 'circle', text: 'not there' })).bad).toBe(true);
+    expect((await run('draw_shape', { page: 1, shape: 'circle', x: 580, y: 10, width: 50 })).bad).toBe(true);
+    expect((await run('change_object', { page: 1, kind: 'drawing', number: 2, action: 'restyle', color: '#00ff00', thickness: 5 })).bad).toBe(false);
+    expect((await run('change_object', { page: 1, kind: 'drawing', number: 3, action: 'move', x: 50, y: 50 })).bad).toBe(false);
+    const [, box, arrow] = engine.listMarkups(doc, 0);
+    expect(box).toMatchObject({ color: [0, 1, 0], lineWidth: 5 });
+    expect(arrow.line!.x1).toBeCloseTo(50);
+    expect((await run('change_object', { page: 1, kind: 'drawing', number: 1, action: 'remove' })).bad).toBe(false);
+    const read = await run('read_pages', { from: 1, to: 1 });
+    expect(read.text).toContain('- drawing 1: #00ff00 rectangle');
   });
 });
