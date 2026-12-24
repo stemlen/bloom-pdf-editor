@@ -415,15 +415,16 @@ function removeContentStreamWatermarks(
     );
     modifications += formModCount;
 
-    // Update the stream if modified
-    if (modifiedStr !== contentStr) {
+    // A new object in place of the old one, so that pages drawn earlier are known to be
+    // out of date (also when only a form they draw is gone), and the old one can be put back.
+    if (modifications > 0 || modifiedStr !== contentStr) {
       const newBytes = stringToBytes(modifiedStr);
-      streamObj.rawBytes = newBytes;
-      streamObj.decodedBytes = newBytes;
-      streamObj.dict.set('Length', new PDFNumber(newBytes.length));
+      const dict = new PDFDict([...streamObj.dict.entries()]);
+      dict.set('Length', new PDFNumber(newBytes.length));
       // The bytes are now stored uncompressed — drop the old filter chain.
-      streamObj.dict.delete('Filter');
-      streamObj.dict.delete('DecodeParms');
+      dict.delete('Filter');
+      dict.delete('DecodeParms');
+      objects.set(ref.toKey(), new PDFStream(dict, newBytes, newBytes));
     }
 
     for (const det of detections) {
