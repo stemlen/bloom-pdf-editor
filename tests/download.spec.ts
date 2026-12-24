@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { download, downloadPdf, editLine, magic, openInEditor, pdfDoc, pdfPoint, pdfText, zipText } from "./helpers";
+import { download, downloadPdf, downloadSmaller, editLine, magic, openInEditor, pdfDoc, pdfPoint, pdfText, zipText } from "./helpers";
 
 test("an unedited download is a valid copy of the original", async ({ page }) => {
   await openInEditor(page);
@@ -37,9 +37,7 @@ test("downloading twice gives the same file, and later edits are still added", a
 test("a smaller PDF shrinks the photo", async ({ page }) => {
   await openInEditor(page);
   const original = (await downloadPdf(page)).bytes.length;
-  await page.getByTitle("Download options").click();
-  await page.getByRole("menuitem", { name: /^Smaller PDF/ }).click();
-  const { name, bytes } = await download(page, page.getByRole("menuitem", { name: /^As small as possible/ }));
+  const { name, bytes } = await downloadSmaller(page, "Smallest");
   expect(magic(bytes)).toBe("pdf");
   expect((await pdfDoc(bytes)).getPageCount()).toBe(3);
   expect(bytes.length).toBeLessThanOrEqual(original);

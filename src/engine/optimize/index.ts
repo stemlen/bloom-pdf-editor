@@ -23,8 +23,8 @@ export type {
 
 export { DEFAULT_OPTIMIZE_OPTIONS, fnv1aHex } from './types';
 
-export { compressDocumentImages } from './image-compress';
-export type { ImageCompressOptions, ImageCompressResult } from './image-compress';
+export { PRESET_LEVELS, settingsAt } from './compress/levels';
+export type { CompressPreset, PictureSettings } from './compress/levels';
 
 export { recompressStreams } from './stream-recompress';
 export type { RecompressResult } from './stream-recompress';

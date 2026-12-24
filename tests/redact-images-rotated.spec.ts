@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { annotCount, download, downloadPdf, fx, openInEditor, openWithPdfJs, pageImages, pdfDoc, pdfPoint, pdfText, pickTool, trackErrors } from "./helpers";
+import { annotCount, download, downloadPdf, downloadSmaller, fx, openInEditor, openWithPdfJs, pageImages, pdfDoc, pdfPoint, pdfText, pickTool, trackErrors } from "./helpers";
 
 /** Colour of the page as shown, at a point in PDF units. */
 async function shown(page: Page, x: number, y: number, size: { width: number; height: number }) {
@@ -109,9 +109,7 @@ test("a smaller PDF keeps the edits, even when compressing can't shrink it", asy
   await page.getByLabel("Edit line").press("End");
   await page.keyboard.type(" for the whole of next year");
   await page.keyboard.press("Enter");
-  await page.getByTitle("Download options").click();
-  await page.getByRole("menuitem", { name: /^Smaller PDF/ }).click();
-  const { bytes } = await download(page, page.getByRole("menuitem", { name: /^As small as possible/ }));
+  const { bytes } = await downloadSmaller(page, "Smallest");
   expect(await pdfText(bytes)).toContain("schedule for the whole of next year");
 });
 

@@ -42,12 +42,23 @@ function openDb(): Promise<IDBDatabase> {
   });
 }
 
+/**
+ * Files are stored as Blobs: Chrome refuses other values over about 128 MB,
+ * which kept large scans from opening. Older records hold an ArrayBuffer.
+ */
+type Stored<T extends { bytes: ArrayBuffer }> = Omit<T, 'bytes'> & { bytes: ArrayBuffer | Blob };
+async function withBytes<T extends { bytes: ArrayBuffer }>(record: Stored<T> | undefined): Promise<T | null> {
+  if (!record) return null;
+  const { bytes } = record;
+  return { ...record, bytes: bytes instanceof Blob ? await bytes.arrayBuffer() : bytes } as T;
+}
+
 export async function savePdfToStorage(bytes: ArrayBuffer, fileName: string): Promise<void> {
   const db = await openDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, 'readwrite');
     const store = tx.objectStore(STORE_NAME);
-    store.put({ bytes, fileName }, PDF_KEY);
+    store.put({ bytes: new Blob([bytes]), fileName } satisfies Stored<StoredPdf>, PDF_KEY);
     // New upload replaces any prior dirty session and previous removed images
     store.delete(SESSION_KEY);
     store.delete(REMOVED_IMAGES_KEY);
@@ -66,7 +77,7 @@ export async function loadPdfFromStorage(): Promise<StoredPdf | null> {
     const tx = db.transaction(STORE_NAME, 'readonly');
     const store = tx.objectStore(STORE_NAME);
     const req = store.get(PDF_KEY);
-    req.onsuccess = () => resolve((req.result as StoredPdf) ?? null);
+    req.onsuccess = () => { withBytes<StoredPdf>(req.result).then(resolve, reject); };
     req.onerror = () => reject(req.error);
   });
 }
@@ -93,7 +104,7 @@ export async function saveEditorSession(session: EditorSessionRecord): Promise<v
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, 'readwrite');
     const store = tx.objectStore(STORE_NAME);
-    store.put(session, SESSION_KEY);
+    store.put({ ...session, bytes: new Blob([session.bytes]) } satisfies Stored<EditorSessionRecord>, SESSION_KEY);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
@@ -105,7 +116,7 @@ export async function loadEditorSession(): Promise<EditorSessionRecord | null> {
     const tx = db.transaction(STORE_NAME, 'readonly');
     const store = tx.objectStore(STORE_NAME);
     const req = store.get(SESSION_KEY);
-    req.onsuccess = () => resolve((req.result as EditorSessionRecord) ?? null);
+    req.onsuccess = () => { withBytes<EditorSessionRecord>(req.result).then(resolve, reject); };
     req.onerror = () => reject(req.error);
   });
 }

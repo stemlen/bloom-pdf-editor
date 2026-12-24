@@ -58,6 +58,7 @@ import { watermarkFitScale, watermarkNaturalSize } from '@/lib/watermarkFit';
 import { rasterizeTextLine } from '@/lib/complexTextRaster';
 import pako from 'pako';
 import { ConfirmDialogHost, confirmDialog, noticeDialog } from './components/ConfirmDialog';
+import { CompressDialog, type CompressRequest } from './components/CompressDialog';
 import { SignedCompressDialog, type SignedCompressChoice } from './components/SignedCompressDialog';
 import { ThumbnailsSidebar } from './components/ThumbnailsSidebar';
 import { FindReplacePanel } from './components/FindReplacePanel';
@@ -5567,11 +5568,9 @@ export default function EditorPage() {
 
   // ── Compressed Download ──
 
-  const handleCompressedDownload = useCallback(async (opts: {
-    quality: number;
-    dpi: number;
-    targetBytes?: number;
-  }) => {
+  const [compressRequest, setCompressRequest] = useState<CompressRequest | null>(null);
+
+  const handleCompress = useCallback(async () => {
     if (!doc || !engineRef.current) return;
     await settleEdits();
     if (redactionMarks.length > 0 && !(await handleApplyRedactions())) return;
@@ -5588,7 +5587,6 @@ export default function EditorPage() {
       }
     }
     try {
-      setIsSaving(true);
       setError(null);
       const exportDoc = await createExportDocWithOverlays(
         doc,
@@ -5597,59 +5595,27 @@ export default function EditorPage() {
         floatingTextsRef.current,
         floatingImagesRef.current
       );
-      const engine = engineRef.current;
-      const originalLen = doc.rawBytes?.length ?? 0;
       const edited = editedRef.current || drawnPathsRef.current.length + floatingTextsRef.current.length
         + floatingImagesRef.current.length + signaturesRef.current.length > 0;
-
-      const result = await engine.compressDocumentImages(exportDoc, {
-        quality: opts.quality,
-        dpi: opts.dpi,
-        targetBytes: opts.targetBytes,
-        edited,
-      });
-
-      // Hard safety: never hand the user a bigger file than they started with
-      let outBytes = result.bytes;
-      let outLen = result.compressedBytes;
-      let note = result.message;
-      if (!edited && originalLen > 0 && outLen > originalLen) {
-        outBytes = doc.rawBytes!;
-        outLen = originalLen;
-        note = `Compression produced a larger file (${(result.compressedBytes / 1024).toFixed(1)} KB). Kept original ${(originalLen / 1024).toFixed(1)} KB instead.`;
-      }
-
-      console.log('[Compress]', note, {
-        method: result.method,
-        originalBytes: originalLen,
-        compressedBytes: outLen,
-      });
-
-      const blob = new Blob([outBytes as BlobPart], { type: 'application/pdf' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      const base = (fileName || 'document.pdf').replace(/\.pdf$/i, '');
-      a.download =
-        outLen < originalLen * 0.98 ? `${base}_compressed.pdf` : `${base}.pdf`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-
-      if (result.targetMissed || result.method === 'unchanged' || outLen >= originalLen) {
-        setError(note);
-      } else {
-        setError(null);
-      }
-      setIsDirty(false);
+      const size = doc.rawBytes?.length || (await getPdfBackend().save(exportDoc, 'optimized')).length;
+      setCompressRequest({ doc: exportDoc, original: edited || !doc.rawBytes?.length ? null : doc.rawBytes, currentSize: size });
     } catch (e) {
-      console.error('[Editor] Compressed download failed:', e);
+      console.error('[Editor] Compression could not start:', e);
       setError(actionErrorMessage('Couldn\'t compress the PDF', e));
-    } finally {
-      setIsSaving(false);
     }
-  }, [settleEdits, doc, currentPage, fileName, createExportDocWithOverlays, handleDownload, redactionMarks, handleApplyRedactions]);
+  }, [settleEdits, doc, currentPage, createExportDocWithOverlays, handleDownload, redactionMarks, handleApplyRedactions]);
+
+  const saveCompressed = useCallback((bytes: Uint8Array) => {
+    const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: 'application/pdf' }));
+    const a = document.createElement('a');
+    a.href = url;
+    const base = (fileName || 'document.pdf').replace(/\.pdf$/i, '');
+    a.download = bytes.length < (compressRequest?.currentSize ?? 0) * 0.98 ? `${base}_compressed.pdf` : `${base}.pdf`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setCompressRequest(null);
+    setIsDirty(false);
+  }, [fileName, compressRequest]);
 
   const handleClose = useCallback(async () => {
     await clearEditorSession();
@@ -6388,7 +6354,7 @@ export default function EditorPage() {
         onToggleSearch={() => setIsSearchOpen(!isSearchOpen)}
         onDownload={handleDownload}
         onDownloadWord={() => void handleDownloadWord()}
-        onCompressedDownload={handleCompressedDownload}
+        onCompress={handleCompress}
         onMoreFormats={() => setShowExportPanel(true)}
       />
 
@@ -7733,6 +7699,7 @@ export default function EditorPage() {
 
       {/* ── Export Panel ── */}
       <ConfirmDialogHost />
+      <CompressDialog request={compressRequest} onClose={() => setCompressRequest(null)} onDownload={saveCompressed} />
       <SignedCompressDialog open={signedCompressOpen} onChoose={chooseSignedCompress} reason={signedDialogReason} />
       <ExportPanel
         isOpen={showExportPanel}

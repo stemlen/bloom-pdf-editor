@@ -126,6 +126,12 @@ function streamBytes(obj: PDFObject): Uint8Array | null {
   return obj.getBytes();
 }
 
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
 /** Dictionary keys that describe only how the bytes are stored, not what the stream is. */
 const STORAGE_KEYS = new Set(['Length', 'Filter', 'DecodeParms', 'DL']);
 
@@ -162,6 +168,8 @@ export function deduplicateStreams(
     const groupKey = `${hash}\n${streamDictSignature(obj as PDFStream)}`;
     contentHash.set(groupKey, hash);
     const list = byHash.get(groupKey) ?? [];
+    // The hash is only 32 bits: different content can share one, and must never be merged.
+    if (list.length > 0 && !sameBytes(bytes, streamBytes(objects.get(list[0])!)!)) continue;
     list.push(key);
     byHash.set(groupKey, list);
   }

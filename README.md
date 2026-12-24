@@ -94,7 +94,7 @@ The client engine handles everything from raw binary parsing to pixel-perfect Ca
 | **Color** (`color/`) | ICC profile parsing, LUT-based color transforms, DeviceCMYK→RGB conversion | `ICCProfile`, `ICCLutInfo`, `Mft2Table` |
 | **Watermark** (`watermark/`) | Text/image/pattern watermark creation, detection, and removal | `Watermark`, `DetectedWatermark`, `RemovalResult` |
 | **AI** (`ai/`) | Document chunking, semantic search index (TF-IDF), text diff/compare | `DocumentChunk`, `SemanticSearchIndex`, `DocumentCompareResult` |
-| **Optimize** (`optimize/`) | Garbage collection of unreferenced objects, stream deduplication, image recompression | `GarbageCollectResult`, `DeduplicateResult`, `ReachabilityResult` |
+| **Optimize** (`optimize/`) | Garbage collection of unreferenced objects, stream deduplication, compression by level or to an exact size | `PdfCompressor`, `GarbageCollectResult`, `DeduplicateResult` |
 | **OCR** (`ocr/`) | Page layout analysis — projection profiles, region detection, deskew angle computation | `LayoutRegion`, `PageLayout`, `ProjectionProfile` |
 | **Accessibility** (`accessibility/`) | Scaffolded for tagged PDF structure | — |
 

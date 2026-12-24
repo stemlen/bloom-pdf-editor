@@ -1,5 +1,5 @@
 declare module 'pako' {
-  interface Options { level?: number }
+  interface Options { level?: number; memLevel?: number }
   const pako: {
     inflate(data: Uint8Array): Uint8Array;
     inflateRaw(data: Uint8Array): Uint8Array;

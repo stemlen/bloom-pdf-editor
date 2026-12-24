@@ -449,14 +449,11 @@ export {
   garbageCollect,
   deduplicateStreams,
   computeReachability,
-  compressDocumentImages,
 } from './optimize';
 export type {
   GarbageCollectResult,
   DeduplicateResult,
   ReachabilityResult,
-  ImageCompressOptions,
-  ImageCompressResult,
 } from './optimize';
 
 // ── Signatures (Phase 10 + visual Phases 1–5) ──

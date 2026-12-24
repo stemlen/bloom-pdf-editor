@@ -187,3 +187,14 @@ export async function isLandscape(bytes: Uint8Array, pageIndex: number) {
   const wide = page.getWidth() > page.getHeight();
   return page.getRotation().angle % 180 === 0 ? wide : !wide;
 }
+
+/** Makes a smaller PDF at one of the levels in the dialog, and downloads it. */
+export async function downloadSmaller(page: Page, level: "High quality" | "Balanced" | "Smallest") {
+  await page.getByTitle("Download options").click();
+  await page.getByRole("menuitem", { name: /^Smaller PDF/ }).click();
+  const dialog = page.getByTestId("compress-dialog");
+  await dialog.getByRole("radio", { name: new RegExp(`^${level}`) }).click();
+  await dialog.getByRole("button", { name: "Make it smaller" }).click();
+  await expect(dialog.getByTestId("compress-result")).toBeVisible({ timeout: 40_000 });
+  return download(page, dialog.getByRole("button", { name: "Download" }));
+}
