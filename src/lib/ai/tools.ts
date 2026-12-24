@@ -3,6 +3,8 @@ import type { AcroFormWidget, Annotation, DocumentFlow, ImageItem, Markup, PDFDo
 import { insertTextBox, layoutTextBox, loadTextBoxFonts, unsupportedStandardFontChars, unsupportedTextBoxChars, type TextBoxStyle } from '@/engine/editor/text-box';
 import { getFallbackFace } from '@/engine/fonts/embedded-fallback';
 import { shapeText } from '@/engine/fonts/shaper';
+import { sketch as knownSketch } from '@/engine/pen/sketches';
+import { cannotWriteByHand, dividedStroke, smoothStroke, strokeBounds, unsteady, writeByHand, type Strokes } from '@/engine/pen/pen';
 import { loadPageFonts } from '@/engine/fonts/font-parser';
 import { rasterizeTextLine } from '@/lib/complexTextRaster';
 import { plural } from '@/lib/format';
@@ -86,7 +88,12 @@ export class AiTools {
   private flow(p: number): DocumentFlow {
     const { engine, doc } = this.host();
     const page = doc().pages[p];
-    return engine.buildDocumentFlow(engine.interpretPage(engine.getPageContentBytes(page, doc().objects), page, doc().objects).textRuns);
+    const content = engine.getPageContentBytes(page, doc().objects);
+    const { textRuns } = engine.interpretPage(content, page, doc().objects);
+    // A watermark is no line of the page, and its letters must not end up between those of others.
+    const own = new Set(engine.listOwnWatermarks(content).flatMap(w => w.text?.trim() || []));
+    const slanted = (r: (typeof textRuns)[number]) => Math.abs(r.textMatrix.b) > 0.01 * Math.abs(r.textMatrix.a);
+    return engine.buildDocumentFlow(own.size ? textRuns.filter(r => !(own.has(r.text.trim()) && (r.fillAlpha < 1 || slanted(r)))) : textRuns);
   }
 
   /** A page's lines and fields as text, numbered for replace_lines and style_lines. */
@@ -95,7 +102,9 @@ export class AiTools {
     await this.host().upright(p);
     const { engine, doc } = this.host();
     const box = doc().pages[p].mediaBox;
-    const lines = this.flow(p).lines.filter(l => l.text.trim());
+    // Watermarks have their own tool.
+    const watermarks = this.watermarks(p);
+    const lines = this.flow(p).lines.filter(l => l.text.trim() && !watermarks.some(w => w.text?.trim() === l.text.trim()));
     this.seen.set(p, lines.map(l => ({ x: l.x, baseline: l.baseline, text: l.text })));
     const out = [`<page number="${pageNumber}" width="${Math.round(box.width)}" height="${Math.round(box.height)}">`];
     lines.forEach((l, i) => {
@@ -119,8 +128,9 @@ export class AiTools {
     this.seenDrawings.set(p, drawings);
     if (drawings.length) {
       out.push('Drawings and marks:');
-      drawings.forEach((d, i) => out.push(`- drawing ${i + 1}: ${hex(d.color)} ${nameOf(d)} ${place(d.box)}`));
+      drawings.forEach((d, i) => out.push(`- drawing ${i + 1}: ${hex(d.color)} ${nameOf(d)} ${place(d.box)}, line ${Number(d.lineWidth.toFixed(1))} thick`));
     }
+    for (const w of new Set(watermarks.map(w => w.text?.trim() || '(a picture)'))) out.push(`Watermark: ${w}`);
     const fields = engine.detectFormFieldsOnPage(doc(), p);
     if (fields.length) out.push('Form fields:', ...describeFields(engine, fields));
     out.push('</page>');
@@ -305,14 +315,203 @@ export class AiTools {
     if (x !== undefined && (pointed ? [[x, y!], [to_x!, to_y!]].some(([u, v]) => u < 0 || v < 0 || u > m.width || v > m.height) : outside(targets[0]))) {
       throw new ToolProblem(`That runs off the page, which is ${Math.round(m.width)} by ${Math.round(m.height)} points. Nothing was drawn.`);
     }
-    for (const a of made) {
-      const ref = engine.addMarkup(doc(), p, a);
-      const now = engine.readMarkup(ref, doc().objects);
-      if (now) this.seenDrawings.set(p, [...this.seenDrawings.get(p) ?? engine.listMarkups(doc(), p).filter(d => !d.ref.equals(ref)), now]);
-    }
+    for (const a of made) this.addDrawing(p, a);
     const last = this.seenDrawings.get(p)!.length;
     const where = picture !== undefined ? `on picture ${picture}` : text !== undefined ? `at "${text}"${made.length > 1 ? `, in ${made.length} places` : ''}` : 'there';
     return `Drew ${shape === 'arrow' ? 'an' : 'a'} ${shape} ${where} on page ${page}. It is drawing ${made.length > 1 ? `${last - made.length + 1} to ${last}` : last}.`;
+  }
+
+  /** Puts a drawing on the page and returns its number. */
+  private addDrawing(p: number, annotation: Annotation, subject?: string): number {
+    const { engine, doc } = this.host();
+    const ref = engine.addMarkup(doc(), p, annotation, subject);
+    const now = engine.readMarkup(ref, doc().objects);
+    if (now) this.seenDrawings.set(p, [...this.seenDrawings.get(p) ?? engine.listMarkups(doc(), p).filter(d => !d.ref.equals(ref)), now]);
+    return this.seenDrawings.get(p)!.length;
+  }
+
+  private items(p: number) {
+    const { engine, doc } = this.host();
+    const page = doc().pages[p];
+    return engine.interpretPage(engine.getPageContentBytes(page, doc().objects), page, doc().objects);
+  }
+
+  /** Refuses a colour that can't be told from what is behind it. */
+  private mustShow(p: number, box: PDFRectangle, color: string | undefined) {
+    if (!color) return;
+    const [x, y] = [box.x + box.width / 2, box.y + box.height / 2];
+    let paper: number[] | null = [1, 1, 1];
+    for (const d of this.items(p).displayList) {
+      if (d.type !== 'image' && d.type !== 'path') continue;
+      if (x < d.x || x > d.x + d.width || y < d.y || y > d.y + d.height) continue;
+      if (d.type === 'image') paper = null;
+      else if ((d.paintType === 'fill' || d.paintType === 'both') && d.fillColor && d.fillAlpha > 0.5) paper = d.fillColor;
+    }
+    const light = (c: number[]) => 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2];
+    const ink = rgbOf(color);
+    if (paper && Math.abs(light(paper) - light(ink)) < 0.12 && Math.max(...ink.map((v, i) => Math.abs(v - paper![i]))) < 0.25) {
+      throw new ToolProblem(`Nothing was written: ${color} can't be seen there, because the paper behind it is almost the same colour (${hex(paper as [number, number, number])}). Leave the colour out, or take one that stands out.`);
+    }
+  }
+
+  /**
+   * Finds room for something the pen makes. sizeAt gives its width and height
+   * at a scale from 1 down; the answer is its lower left corner and that scale.
+   */
+  private room(
+    p: number, sizeAt: (scale: number) => { width: number; height: number },
+    { picture, drawing, near, side, x, y, over_text }: Pick<ToolInput<'write_by_hand'>, 'picture' | 'drawing' | 'near' | 'side' | 'x' | 'y' | 'over_text'>,
+    /** Above and below words: in the middle instead of where they start. */
+    middle = false,
+  ): { x: number; y: number; scale: number; where: string } {
+    const { engine, doc } = this.host();
+    const { mediaBox: m } = doc().pages[p];
+    if ([picture, drawing, near].filter(v => v !== undefined).length > 1) throw new ToolProblem('Say where in one way: picture, drawing, near, or x and y.');
+    const centred = (r: PDFRectangle, fill: number) => {
+      const full = sizeAt(1);
+      const scale = Math.min(1, (r.width * fill) / full.width, (r.height * fill) / full.height);
+      const s = sizeAt(scale);
+      return { x: r.x + (r.width - s.width) / 2, y: r.y + (r.height - s.height) / 2, scale };
+    };
+    // "Below the photo" is beside it, not on it.
+    const beside = side && side !== 'over';
+    let target: PDFRectangle | undefined;
+    if (picture !== undefined) {
+      target = this.pictureNow(p, picture);
+      if (!beside) return { ...centred(target, 0.92), where: `on picture ${picture}` };
+    }
+    if (drawing !== undefined) {
+      const seen = this.seenDrawings.get(p)?.[drawing - 1];
+      const now = seen && engine.readMarkup(seen.ref, doc().objects);
+      if (!now) throw new ToolProblem(this.seenDrawings.has(p) ? `Page ${p + 1} has no drawing ${drawing}.` : `Read page ${p + 1} first, to get the numbers of its drawings.`);
+      target = now.box;
+      if (!beside) return { ...centred(now.box, now.type === 'Circle' ? 0.72 : 0.88), where: `inside drawing ${drawing}` };
+    }
+
+    const { displayList, textRuns } = this.items(p);
+    const texts = this.flow(p).lines.filter(l => l.text.trim()).map(l => ({ text: l.text.trim(), x: l.x, right: l.rightEdge, y: l.baseline - l.fontSize * 0.2, top: l.baseline + l.fontSize * 0.75 }));
+    const covered = (r: PDFRectangle, air: number) => texts.find(t => Math.min(r.x + r.width, t.right) - Math.max(r.x, t.x) > -air && Math.min(r.y + r.height, t.top) - Math.max(r.y, t.y) > -air);
+    const inside = (r: PDFRectangle) => r.x >= m.x + 2 && r.y >= m.y + 2 && r.x + r.width <= m.x + m.width - 2 && r.y + r.height <= m.y + m.height - 2;
+    // Lines of tables and boxes, and pictures, are better not crossed either.
+    const rules = displayList.flatMap((d): PDFRectangle[] => {
+      if (d.type === 'image') return d.width * d.height < m.width * m.height * 0.5 ? [d] : [];
+      if (d.type !== 'path' || d.paintType === 'none') return [];
+      if (d.width < 2 || d.height < 2) return [d];
+      if (d.paintType === 'fill') return [];
+      return [{ ...d, height: 0 }, { ...d, y: d.y + d.height, height: 0 }, { ...d, width: 0 }, { ...d, x: d.x + d.width, width: 0 }];
+    });
+    const crosses = (r: PDFRectangle) => rules.some(d => d.x < r.x + r.width - 1 && d.x + d.width > r.x + 1 && d.y < r.y + r.height - 1 && d.y + d.height > r.y + 1);
+
+    let spots: Array<{ where: string; at: (s: { width: number; height: number }) => { x: number; y: number } }>;
+    if (near !== undefined || target) {
+      const found = target ?? engine.findTextMatches(textRuns, near!, false).map(engine.textMatchBounds)[0];
+      const what = near !== undefined ? `"${near}"` : picture !== undefined ? `picture ${picture}` : `drawing ${drawing}`;
+      if (!found) throw new ToolProblem(`"${near}" is not on page ${p + 1}. Give the words exactly as they are there, within one line.`);
+      const [cx, cy] = [found.x + found.width / 2, found.y + found.height / 2];
+      const own = target ? undefined : texts.find(t => cx >= t.x && cx <= t.right && cy >= t.y && cy <= t.top);
+      const [low, high] = [Math.min(found.y, own?.y ?? found.y), Math.max(found.y + found.height, own?.top ?? 0)];
+      if (side === 'over') {
+        const s = sizeAt(1);
+        const r = { x: Math.max(m.x + 2, Math.min(m.x + m.width - 2 - s.width, cx - s.width / 2)), y: cy - s.height / 2 };
+        return { ...r, scale: 1, where: `over ${what}` };
+      }
+      const all = {
+        right: { where: `to the right of ${what}`, at: (s: { height: number }) => ({ x: found.x + found.width + 6, y: cy - s.height / 2 }) },
+        below: { where: `below ${what}`, at: (s: { width: number; height: number }) => ({ x: middle ? cx - s.width / 2 : found.x, y: low - 3 - s.height }) },
+        above: { where: `above ${what}`, at: (s: { width: number }) => ({ x: middle ? cx - s.width / 2 : found.x, y: high + 3 }) },
+        left: { where: `to the left of ${what}`, at: (s: { width: number; height: number }) => ({ x: found.x - 6 - s.width, y: cy - s.height / 2 }) },
+      };
+      spots = side ? [all[side]] : [all.right, all.below, all.above, all.left];
+    } else {
+      if (x === undefined || y === undefined) throw new ToolProblem('Say where: picture, drawing, near, or both x and y.');
+      // The spot is read off a list, so look a little around it.
+      spots = [0, 4, -4, 8, -8, 12, -12].map(off => ({ where: 'there', at: s => ({ x: m.x + x, y: m.y + m.height - y - off - s.height }) }));
+    }
+    const scales = [1, 0.85, 0.7, 0.6];
+    let hit: string | undefined;
+    for (const strict of [true, false]) {
+      for (const scale of scales) {
+        const s = sizeAt(scale);
+        for (const spot of spots) {
+          const r = { ...s, ...spot.at(s) };
+          if (!inside(r)) continue;
+          const under = over_text ? undefined : covered(r, strict ? 1.5 : 0);
+          hit ??= under?.text;
+          if (!under && !(strict && crosses(r))) return { x: r.x, y: r.y, scale, where: spot.where };
+        }
+      }
+    }
+    const s = sizeAt(1);
+    throw new ToolProblem(`Nothing was drawn: ${hit ? `it would run over "${hit.slice(0, 60)}"` : `it would run off the page, which is ${Math.round(m.width)} by ${Math.round(m.height)} points`}. It needs ${Math.round(s.width)} by ${Math.round(s.height)} points. Take another spot or side, or a smaller size.`);
+  }
+
+  private inkOn(p: number, strokes: Strokes, color: string, lineWidth: number, subject: string): string {
+    const b = strokeBounds(strokes);
+    const { mediaBox: m } = this.host().doc().pages[p];
+    const number = this.addDrawing(p, {
+      type: 'Ink', inkPaths: strokes.map(s => s.map(v => Math.round(v * 100) / 100)), lineWidth, color: rgbOf(color), opacity: 1,
+      rect: { x: b.x - lineWidth, y: b.y - lineWidth, width: b.width + lineWidth * 2, height: b.height + lineWidth * 2 },
+    }, subject);
+    return `at (${Math.round(b.x - m.x)}, ${Math.round(m.y + m.height - b.y - b.height)}), ${Math.round(b.width)} by ${Math.round(b.height)} points, in ${color}. It is drawing ${number}.`;
+  }
+
+  private async write_by_hand({ page, text, size, width, hand: asked, color, thickness, ...place }: ToolInput<'write_by_hand'>) {
+    const p = this.index(page);
+    // Nobody joins up words in capitals.
+    const hand = /\p{Lu}{4}/u.test(text) ? 'print' : asked ?? 'joined';
+    const lost = await cannotWriteByHand(text, hand);
+    if (lost.length) throw new ToolProblem(`The pen has no letters for ${lost.slice(0, 8).map(c => `"${c}"`).join(', ')}: it only writes Latin letters. Ask the person whether to write it in Latin letters, or use add_text for typed text. Nothing was written.`);
+    if (!text.trim()) throw new ToolProblem('Give the words to write.');
+    const fits = (place.picture !== undefined || place.drawing !== undefined) && (!place.side || place.side === 'over');
+    const full = size ?? (fits ? 72 : 22);
+    const engineHas = (d: Markup) => !!this.host().engine.readMarkup(d.ref, this.host().doc().objects);
+    const seed = [...text].reduce((h, c) => (Math.imul(h, 31) + c.codePointAt(0)!) | 0, 7) + (this.seenDrawings.get(p)?.length ?? 0) * 977;
+    const strokes = await writeByHand(text, { hand, size: full, seed, width });
+    const b = strokeBounds(strokes);
+    const at = this.room(p, k => ({ width: b.width * k, height: b.height * k }), place);
+    this.mustShow(p, { x: at.x, y: at.y, width: b.width * at.scale, height: b.height * at.scale }, color);
+    await this.host().touch(p);
+    const put = strokes.map(s => s.map((v, i) => (i % 2 ? at.y + (v - b.y) * at.scale : at.x + (v - b.x) * at.scale)));
+    const said = this.inkOn(p, put, color ?? '#1f3a93', thickness ?? Math.max(0.6, full * at.scale * 0.045), `handwriting "${text.replace(/\s+/g, ' ').slice(0, 100)}${text.length > 100 ? '…' : ''}"`);
+    const again = (this.seenDrawings.get(p) ?? []).slice(0, -1).findIndex(d => d.subject === this.seenDrawings.get(p)!.at(-1)!.subject && engineHas(d));
+    return `Wrote all of "${text}" by hand ${at.where} on page ${page}, ${said}${again >= 0 ? ` Drawing ${again + 1} has the same words: remove it if this one was to replace it.` : ''}`;
+  }
+
+  private async draw_freehand({ page, sketch, strokes, straight, width, height, color, thickness, ...place }: ToolInput<'draw_freehand'>) {
+    const p = this.index(page);
+    if (!sketch === !strokes) throw new ToolProblem('Give either sketch or strokes.');
+    const known = sketch && knownSketch(sketch);
+    const sheet = known ? known.strokes : strokes!.map(s => (s.match(/-?\d+(?:\.\d+)?/g) ?? []).map(Number));
+    if (sheet.some(s => s.length < 2 || s.length % 2 || s.some(v => v < -5 || v > 105))) throw new ToolProblem('Each stroke is a text of x,y points from 0 to 100, such as "10,50 30,20 50,50".');
+    const corners = known ? !!known.straight : straight;
+    let [w, h] = [width ?? height ?? 60, height ?? width ?? 60];
+    const beside = place.near !== undefined && ['above', 'below'].includes(place.side ?? '');
+    const long = sketch === 'wavy_line' || sketch === 'zigzag';
+    if (!width && !height && beside && long) {
+      const words = this.host().engine.findTextMatches(this.items(p).textRuns, place.near!, false).map(this.host().engine.textMatchBounds)[0];
+      if (words) w = h = Math.max(20, words.width);
+    }
+    const on = !place.side || place.side === 'over';
+    if (!width && !height && on && place.picture !== undefined) ({ width: w, height: h } = this.pictureNow(p, place.picture));
+    if (!width && !height && on && place.drawing !== undefined) { const box = this.seenDrawings.get(p)?.[place.drawing - 1]?.box; if (box) w = h = Math.min(box.width, box.height); }
+    const size = Math.max(w, h);
+    // What is drawn gets the size, not the empty sheet around it.
+    const used = strokeBounds(sheet);
+    const k = Math.min(w / Math.max(used.width, 1), h / Math.max(used.height, 1));
+    const up = long && !height ? Math.min(k, 7 / used.height) : k;
+    const lines = sheet.map((points) => {
+      const flat = points.map((v, i) => (i % 2 ? (used.y + used.height - v) * up : (v - used.x) * k));
+      // A single point is a dot.
+      if (flat.length === 2) return [...flat, flat[0] + 0.01, flat[1]];
+      return corners ? dividedStroke(flat, size / 12) : smoothStroke(flat);
+    });
+    const drawn = unsteady(lines, size, sheet.length * 53 + sheet[0].length * 17 + (this.seenDrawings.get(p)?.length ?? 0), 0.45);
+    const b = strokeBounds(drawn);
+    const at = this.room(p, k => ({ width: b.width * k, height: b.height * k }), place, true);
+    this.mustShow(p, { x: at.x, y: at.y, width: b.width * at.scale, height: b.height * at.scale }, color);
+    await this.host().touch(p);
+    const put = drawn.map(s => s.map((v, i) => (i % 2 ? at.y + (v - b.y) * at.scale : at.x + (v - b.x) * at.scale)));
+    return `Drew ${sketch ? `a ${sketch.replace('_', ' ')}` : 'it'} ${at.where} on page ${page}, ${this.inkOn(p, put, color ?? '#e5282e', thickness ?? 1.5, sketch ? `hand-drawn ${sketch.replace('_', ' ')}` : 'freehand drawing')}`;
   }
 
   // ─── Text ─────────────────────────────────────────────────────────────────
@@ -575,6 +774,10 @@ export class AiTools {
     const seen = this.seenLines(p, first_line, last_line);
     const style = { ...flags, ...(size ? { fontSize: size } : {}), ...(color ? { color: rgbOf(color) } : {}) };
     if (!Object.values(style).some(v => v !== undefined)) throw new ToolProblem('Say what to change: bold, italic, underline, size or color.');
+    for (const s of seen) {
+      const line = this.current(this.flow(p), s);
+      if (line) this.mustShow(p, { x: line.x, y: line.baseline, width: line.rightEdge - line.x, height: line.fontSize * 0.5 }, color);
+    }
     await this.host().touch(p);
     let done = 0;
     for (const s of seen) {
@@ -613,6 +816,12 @@ export class AiTools {
       return x < 0 || y < 0 || x + box.width > w + 1 || y + box.height > h + 1;
     });
     if (outside.length) throw new ToolProblem(`That runs off page ${outside.map(p => p + 1).join(', ')}. Page ${outside[0] + 1} is ${Math.round(this.shown(outside[0]).width)} by ${Math.round(this.shown(outside[0]).height)} points. Nothing was added.`);
+    for (const p of list) {
+      const { mediaBox: m } = doc().pages[p];
+      const { x, y, width } = spot(p);
+      const box = layoutTextBox(words(p), style, width);
+      this.mustShow(p, { x: m.x + x, y: m.y + m.height - y - box.height, width: box.width, height: box.height }, color);
+    }
     for (const p of list) {
       await this.host().touch(p);
       const page = doc().pages[p];
@@ -736,6 +945,52 @@ export class AiTools {
     return `Added the watermark to ${plural(list.length, 'page')}.`;
   }
 
+  private watermarks(p: number) {
+    const { engine, doc } = this.host();
+    const page = doc().pages[p];
+    const own = engine.listOwnWatermarks(engine.getPageContentBytes(page, doc().objects));
+    // What only hints at one, such as a faint setting nothing uses, is not one.
+    const others = engine.detectWatermarksOnPage(page, doc().objects, p)
+      .filter(w => w.detectionMethod !== 'resource-analysis' && !own.some(o => !w.text || o.text?.trim() === w.text.trim()));
+    return [...own.map(o => ({ text: o.text, own: o, other: undefined })), ...others.map(o => ({ text: o.text, own: undefined, other: o }))];
+  }
+
+  private async remove_watermark({ pages, text }: ToolInput<'remove_watermark'>) {
+    const { engine, doc } = this.host();
+    const list = pages?.length ? [...new Set(pages.map(n => this.index(n)))] : doc().pages.map((_, i) => i);
+    const wanted = (p: number) => {
+      const all = this.watermarks(p);
+      // The words of a picture can't be read; if it is the only one, it is the one that is meant.
+      return all.filter(w => !text || (w.text ? w.text.trim().toLowerCase() === text.trim().toLowerCase() : all.length === 1));
+    };
+    const having = list.filter(p => wanted(p).length);
+    if (!having.length) throw new ToolProblem(`There is no ${text ? `watermark "${text}"` : 'watermark'} on ${list.length === 1 ? `page ${list[0] + 1}` : 'those pages'}.`);
+    const done: number[] = [];
+    const kept: number[] = [];
+    for (const p of having) {
+      await this.host().touch(p);
+      const found = wanted(p);
+      const words = new Set(found.map(w => w.text?.trim()));
+      const rest = () => this.items(p).textRuns.map(r => r.text.trim()).filter(t => t && !words.has(t)).join('\n');
+      const before = rest();
+      const page = doc().pages[p];
+      const was = page.contentRefs.map(r => [r.toKey(), doc().objects.get(r.toKey())] as const);
+      const own = found.flatMap(w => w.own ?? []);
+      if (own.length) await engine.updatePageContent(page.contentRefs, engine.withoutOwnWatermarks(engine.getPageContentBytes(page, doc().objects), own), doc().objects);
+      const others = found.flatMap(w => w.other ?? []);
+      // Their pictures and settings stay in the file for Undo, and for other pages that share them.
+      if (others.length) engine.removeWatermarks(doc(), others, { keepResources: true });
+      if (rest() === before && !wanted(p).length) { done.push(p + 1); continue; }
+      for (const [key, value] of was) if (value) doc().objects.set(key, value);
+      kept.push(p + 1);
+    }
+    this.seenDrawings.clear();
+    const lost = kept.length ? ` It could not be taken off page ${kept.join(', ')} without harming the text there, so it is still there.` : '';
+    if (!done.length) throw new ToolProblem(lost.trim());
+    const left = doc().pages.flatMap((_, p) => (wanted(p).length ? [p + 1] : []));
+    return `Removed the watermark from page ${done.join(', ')}.${lost} ${left.length ? `It is still on page ${left.join(', ')}.` : 'No page has it any more.'}`;
+  }
+
   private async change_pages({ action, pages, degrees, to }: ToolInput<'change_pages'>) {
     const host = this.host();
     const total = host.doc().pages.length;
@@ -795,7 +1050,7 @@ function continues(before: TextLine, line: TextLine, all: TextLine[]): boolean {
   return before.rightEdge - before.x > line.fontSize * 15 && before.rightEdge + word + line.fontSize * 1.5 >= edge;
 }
 
-const nameOf = (d: Markup) => (d.line ? (d.line.arrow ? 'arrow' : 'line')
+const nameOf = (d: Markup) => (d.subject && d.type === 'Ink' ? d.subject : d.line ? (d.line.arrow ? 'arrow' : 'line')
   : { Square: 'rectangle', Circle: 'circle', Ink: 'freehand drawing', Highlight: 'highlight', Underline: 'underline', StrikeOut: 'strike-out', Squiggly: 'wavy underline', Line: 'line' }[d.type]);
 
 /** What an object of the page needs to be found again in its instructions. */

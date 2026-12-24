@@ -434,7 +434,7 @@ function buildInkAppearance(annot: InkAnnotation): PDFStream {
 
   lines.push(`${color[0]} ${color[1]} ${color[2]} RG`);
   lines.push(`${lineWidth} w`);
-  lines.push('1 J'); // Round line cap
+  lines.push('1 J 1 j'); // Round line caps and joins
 
   for (const path of inkPaths) {
     if (path.length < 4) continue;

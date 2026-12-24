@@ -401,4 +401,107 @@ describe('pictures and drawings', () => {
     const read = await run('read_pages', { from: 1, to: 1 });
     expect(read.text).toContain('- drawing 1: #00ff00 rectangle');
   });
+
+  it('writes by hand on a picture, in a drawing and beside words, as strokes that can be changed', async () => {
+    const { run, doc } = await open('sample.pdf');
+    await run('read_pages', { from: 1, to: 1 });
+    const beside = await run('write_by_hand', { page: 1, text: 'Asha', near: 'hello@bloompdf.app' });
+    expect(beside.text).toContain('to the right of "hello@bloompdf.app"');
+    expect(beside.text).toContain('It is drawing 1.');
+    await run('draw_shape', { page: 1, shape: 'circle', picture: 1, color: '#ff0000' });
+    expect((await run('write_by_hand', { page: 1, text: 'Asha', drawing: 2, color: '#ff0000' })).bad).toBe(false);
+    const [first, circle, second] = engine.listMarkups(doc, 0);
+    expect(first).toMatchObject({ type: 'Ink', subject: 'handwriting "Asha"' });
+    expect(second.color).toEqual([1, 0, 0]);
+    expect(second.box.x).toBeGreaterThan(circle.box.x);
+    expect(second.box.x + second.box.width).toBeLessThan(circle.box.x + circle.box.width);
+    expect((await run('read_pages', { from: 1, to: 1 })).text).toMatch(/drawing 3: #ff0000 handwriting "Asha" at .* thick/);
+    await run('change_object', { page: 1, kind: 'drawing', number: 3, action: 'resize', width: 60 });
+    const after = engine.listMarkups(doc, 0)[2];
+    expect(after.subject).toBe('handwriting "Asha"');
+    expect(after.box.width).toBeCloseTo(60, 0);
+  });
+
+  it('keeps clear of the text, unless it is meant to go over it', async () => {
+    const { run, doc, lines } = await open('sample.pdf');
+    const [title] = lines();
+    const top = 842 - title.baseline - title.fontSize * 0.7;
+    const over = { page: 1, text: 'Checked', x: title.x + 10, y: top, size: 30 };
+    expect((await run('write_by_hand', over)).text).toContain('would run over');
+    expect(engine.listMarkups(doc, 0)).toHaveLength(0);
+    expect((await run('write_by_hand', { ...over, over_text: true })).bad).toBe(false);
+    expect((await run('write_by_hand', { page: 1, text: 'Checked' })).text).toContain('Say where');
+    expect((await run('write_by_hand', { page: 1, text: 'आशा', x: 60, y: 700 })).text).toContain('only writes Latin letters');
+    const page = doc.pages[0].mediaBox;
+    expect((await run('write_by_hand', { page: 1, text: 'A much longer note that has to go on over several lines', x: 60, y: 640, width: 150 })).bad).toBe(false);
+    const note = engine.listMarkups(doc, 0)[1].box;
+    expect(note.width).toBeLessThan(170);
+    expect(note.height).toBeGreaterThan(50);
+    expect(note.y).toBeGreaterThan(page.y);
+  });
+
+  it('draws freehand strokes', async () => {
+    const { run, doc } = await open('sample.pdf');
+    const smiley = ['50,0 100,50 50,100 0,50 50,0', '35,35', '65,35', '25,60 50,80 75,60'];
+    expect((await run('draw_freehand', { page: 1, strokes: smiley, x: 200, y: 650, width: 80 })).bad).toBe(false);
+    const [face] = engine.listMarkups(doc, 0);
+    expect(face).toMatchObject({ type: 'Ink', subject: 'freehand drawing' });
+    expect(face.box.width).toBeGreaterThan(70);
+    expect(face.box.width).toBeLessThan(90);
+    expect((await run('draw_freehand', { page: 1, strokes: ['0,0 120,50'], x: 200, y: 600 })).bad).toBe(true);
+    expect((await run('draw_freehand', { page: 1, x: 200, y: 600 })).bad).toBe(true);
+    await run('read_pages', { from: 1, to: 1 });
+    expect((await run('draw_freehand', { page: 1, sketch: 'heart', picture: 1 })).text).toContain('Drew a heart on picture 1');
+    expect((await run('draw_freehand', { page: 1, sketch: 'wavy_line', near: 'Quarterly Garden Report', side: 'below' })).bad).toBe(false);
+    const above = await run('write_by_hand', { page: 1, text: 'Asha', picture: 1, side: 'above' });
+    expect(above.text).toContain('above picture 1');
+    expect((await run('write_by_hand', { page: 1, text: 'Asha', x: 60, y: 650 })).text).toContain('Drawing 4 has the same words');
+    const [, heart, wave] = engine.listMarkups(doc, 0);
+    expect(heart.subject).toBe('hand-drawn heart');
+    expect(wave.box.width).toBeGreaterThan(wave.box.height * 8);
+  });
+
+  it('never writes white on white', async () => {
+    const { run, doc, lines } = await open('sample.pdf');
+    const count = lines().length;
+    expect((await run('add_text', { pages: [1], text: 'Asha', x: 60, y: 650, size: 12, color: '#ffffff' })).text).toContain("can't be seen");
+    expect((await run('write_by_hand', { page: 1, text: 'Asha', x: 60, y: 650, color: '#fefefe' })).text).toContain("can't be seen");
+    expect(lines()).toHaveLength(count);
+    expect(engine.listMarkups(doc, 0)).toHaveLength(0);
+  });
+
+  it('takes a watermark off some pages in one go, and nothing else', async () => {
+    const { run, lines, doc } = await open('sample.pdf');
+    const text = () => doc.pages.map((_, p) => lines(p).map(l => l.text));
+    const before = text();
+    for (const words of ['happy', 'Do (not) copy']) {
+      await run('add_watermark', { text: words });
+      const read = (await run('read_pages', { from: 1, to: 1 })).text;
+      expect(read).toContain(`Watermark: ${words}`);
+      expect(read).not.toMatch(/^\d+\. .*(happy|copy)/m);
+      const some = await run('remove_watermark', { pages: [2] });
+      expect(some.text).toBe('Removed the watermark from page 2. It is still on page 1, 3.');
+      expect(text()[1]).toEqual(before[1]);
+      expect((await run('remove_watermark', { pages: [2] })).bad).toBe(true);
+      expect((await run('remove_watermark', {})).text).toContain('No page has it any more.');
+      expect(text()).toEqual(before);
+    }
+  });
+
+  it('takes off only the watermark that was meant, and leaves the look of the others', async () => {
+    const { run, doc, lines } = await open('sample.pdf');
+    // Pages that share their resources, as many files have it.
+    for (const p of doc.pages) p.dict.set('Resources', doc.pages[0].dict.get('Resources')!);
+    await run('add_watermark', { text: 'happy' });
+    await run('add_watermark', { text: 'DRAFT' });
+    expect((await run('remove_watermark', { pages: [2], text: 'happy' })).bad).toBe(false);
+    expect(lines(1).map(l => l.text)).toContain('DRAFT');
+    expect(lines(1).map(l => l.text)).not.toContain('happy');
+    const read = (await run('read_pages', { from: 1, to: 1 })).text;
+    expect(read).toContain('Watermark: happy\nWatermark: DRAFT');
+    expect(read.match(/^\d+\. .*/gm)).toHaveLength(6);
+    const dict = (o: engine.PDFObject | undefined) => engine.resolveRef(o!, doc.objects) as engine.PDFDict;
+    const states = dict(dict(doc.pages[0].dict.get('Resources')).get('ExtGState'));
+    for (const w of engine.listOwnWatermarks(engine.getPageContentBytes(doc.pages[0], doc.objects))) expect(engine.resolveRef(states.get(`GS_wm_${w.id}`)!, doc.objects)).toBeInstanceOf(engine.PDFDict);
+  });
 });

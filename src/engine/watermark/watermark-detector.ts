@@ -1208,7 +1208,10 @@ function analyzeResources(
   // or have very low opacity (< 0.3). Use page center as position.
   const extGState = resDict.get('ExtGState');
   if (extGState instanceof PDFDict) {
+    const content = new TextDecoder('latin1').decode(getPageContentBytes(page, objects) ?? new Uint8Array(0));
     for (const [key, value] of extGState.entries()) {
+      // Left behind by a watermark that is gone.
+      if (!content.includes(`/${key} `)) continue;
       const isWatermarkNamed = key.startsWith('GS_wm_');
 
       let gsDict: PDFDict | undefined;
