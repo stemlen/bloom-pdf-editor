@@ -44,7 +44,7 @@ function blockToXml(b: ReturnType<typeof extractContentBlocks>[number]): string 
     case 'caption':
       return `    <caption>${escXml(b.text)}</caption>`;
     case 'list':
-      return `    <list ordered="${b.ordered}">${b.items.map((i) => `<item>${escXml(i)}</item>`).join('')}</list>`;
+      return `    <list ordered="${b.ordered}"${b.start > 1 ? ` start="${b.start}"` : ''}>${b.items.map((i) => `<item>${escXml(i)}</item>`).join('')}</list>`;
     case 'table': {
       const rows = tableToRows(b.table)
         .map(

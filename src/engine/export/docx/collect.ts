@@ -1,7 +1,7 @@
 /** Read a PDF page into display space: upright, origin top-left, y downwards. */
 
 import {
-  interpretPage, type ClipPathNode, type GlyphPosition, type ImageItem, type PathItem, type ShadingItem, type TextRun,
+  interpretPage, type ClipPathNode, type DisplayItem, type GlyphPosition, type ImageItem, type PathItem, type ShadingItem, type TextRun,
 } from '../../content/interpreter';
 import { listPageLinks } from '../../editor/link';
 import { buildDocumentFlow } from '../../flow';
@@ -130,11 +130,33 @@ interface Outer { clips: ClipPathNode[]; matrix: M }
 interface Placed { item: PathItem | ImageItem | ShadingItem; matrix: M; page: PDFPageInfo; outer: Outer[] }
 interface Layer { matrix: M; text: TextRun[]; fonts: Map<string, FontData>; items: Placed[] }
 
+/** Text a picture was drawn over, such as "place photo here". Scans keep theirs: it makes them searchable. */
+function coveredRuns(displayList: DisplayItem[], page: PDFPageInfo, doc: PDFDocumentData): Set<TextRun> {
+  const out = new Set<TextRun>();
+  const { width, height } = page.mediaBox;
+  displayList.forEach((item, at) => {
+    if (item.type !== 'image') return;
+    const { a, b, c, d, e, f } = item.ctm;
+    if (Math.abs(b) + Math.abs(c) > 0.01 || Math.abs(a * d) > width * height * 0.5 || (item.fillAlpha ?? 1) < 1) return;
+    const image = getResource(page.resources, 'XObject', item.name, doc.objects);
+    if (!(image instanceof PDFStream) || ['SMask', 'Mask', 'ImageMask', 'SMaskInData'].some(k => image.dict.has(k))) return;
+    const [x0, y0, x1, y1] = intersect([[Math.min(e, e + a), Math.min(f, f + d), Math.max(e, e + a), Math.max(f, f + d)]], clipBounds(item.clipPaths, (x, y) => [x, y]));
+    for (const run of displayList.slice(0, at)) {
+      if (run.type !== 'text' || run.invisible || run.glyphs.length === 0) continue;
+      const base = run.glyphs[0].tRm.f;
+      const size = visualFontSize(run);
+      if (run.x > x0 - 1 && run.x + run.width < x1 + 1 && base > y0 - 1 && base + size * 0.7 < y1 + 1) out.add(run);
+    }
+  });
+  return out;
+}
+
 /** The page's content and that of every form placed on it (logos, stamps, embedded pages), in drawing order. */
 function readLayers(bytes: Uint8Array, page: PDFPageInfo, doc: PDFDocumentData, matrix: M, outer: Outer[], depth = 0): Layer[] {
   const { displayList, textRuns } = interpretPage(bytes, page, doc.objects);
   const layer = (text: TextRun[]): Layer => ({ matrix, text, fonts: text.length ? loadPageFonts(page.resources, doc.objects) : new Map(), items: [] });
-  const out = [layer(textRuns)];
+  const covered = coveredRuns(displayList, page, doc);
+  const out = [layer(covered.size ? textRuns.filter(r => !covered.has(r)) : textRuns)];
   for (const item of displayList) {
     if (item.type === 'path' || item.type === 'image' || item.type === 'shading') {
       if (out[out.length - 1].matrix !== matrix) out.push(layer([]));

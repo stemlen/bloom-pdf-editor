@@ -1,8 +1,9 @@
 import { createId } from '../../utils/id.js';
 import { bboxFromPoints, type BoundingBox } from '../common/geometry.js';
-import type { RawPage } from '../parser/raw-model.js';
 import type { SemanticNode, SemanticRun } from '../semantic/types.js';
 import type { ICellFiller, ICellMerger, TableEngineInput } from './algorithms/types.js';
+import { pageWords } from './words.js';
+import { ruledRegions } from './regions.js';
 import type { LogicalCell, TableCandidate, TableGrid } from './types.js';
 
 export class CellFiller implements ICellFiller {
@@ -50,11 +51,23 @@ export class CellFiller implements ICellFiller {
       buckets.get(`${row},${col}`)?.push(node);
     }
 
+    const regions =
+      grid.kind === 'borderless'
+        ? []
+        : ruledRegions(grid, pageWords(input, candidate.pageIndex).filter((w) => w.text.trim()));
+    const starts = new Map(regions.map((g) => [`${g.row},${g.col}`, g]));
+
     for (let r = 0; r < rowCount; r++) {
       for (let c = 0; c < colCount; c++) {
-        const nodes = buckets.get(`${r},${c}`) ?? [];
+        const region = starts.get(`${r},${c}`);
+        if (regions.length > 0 && !region) continue;
+        const { rowSpan, colSpan } = region ?? { rowSpan: 1, colSpan: 1 };
+        const nodes: SemanticNode[] = [];
+        for (let rr = r; rr < r + rowSpan; rr++) {
+          for (let cc = c; cc < c + colSpan; cc++) nodes.push(...(buckets.get(`${rr},${cc}`) ?? []));
+        }
         nodes.sort((a, b) => a.readingOrderIndex - b.readingOrderIndex);
-        const bbox = cellBBox(grid, r, c, rowBands);
+        const bbox = spanBBox(cellBBox(grid, r, c, rowBands), cellBBox(grid, r + rowSpan - 1, c + colSpan - 1, rowBands));
         const text = nodes
           .map((n) => ('text' in n ? String(n.text ?? '') : ''))
           .filter(Boolean)
@@ -84,8 +97,8 @@ export class CellFiller implements ICellFiller {
           childIds: [],
           rowIndex: r,
           colIndex: c,
-          rowSpan: 1,
-          colSpan: 1,
+          rowSpan,
+          colSpan,
           bbox,
           contentBBox,
           text,
@@ -98,6 +111,14 @@ export class CellFiller implements ICellFiller {
       }
     }
 
+    // Every line of the table is in the words above, also where a word was
+    // credited to a neighbouring line: none may appear again as a paragraph.
+    const holder = cells.find((c) => c.text);
+    if (words && holder) {
+      const used = new Set(cells.flatMap((c) => c.contentNodeIds));
+      holder.contentNodeIds.push(...candidate.nodeIds.filter((id) => !used.has(id)));
+    }
+
     return cells;
   }
 }
@@ -106,14 +127,15 @@ export class CellMerger implements ICellMerger {
   readonly name = 'CellMerger';
 
   merge(cells: LogicalCell[], grid: TableGrid): LogicalCell[] {
+    // A ruled table's lines already say which slots are one cell.
+    if (grid.kind !== 'borderless' && grid.lines.length > 0) return cells;
     const colCount = grid.xs.length - 1;
     const rowCount = grid.ys.length - 1;
     const byKey = new Map(cells.map((c) => [`${c.rowIndex},${c.colIndex}`, c]));
     const absorbed = new Set<string>();
 
     // Horizontal merges: empty neighbors to the right of a filled cell that
-    // visually spans (content extent reaches into the empty slot) or, in
-    // bordered mode, when no vertical separator sits between the slots.
+    // visually spans (content extent reaches into the empty slot).
     for (let r = 0; r < rowCount; r++) {
       for (let c = 0; c < colCount; c++) {
         const cell = byKey.get(`${r},${c}`);
@@ -127,11 +149,8 @@ export class CellMerger implements ICellMerger {
 
           const nextMid = next.bbox.x + next.bbox.width * 0.35;
           const reaches = contentRight >= nextMid;
-          const noVSep =
-            grid.kind === 'bordered' &&
-            !hasVerticalLineNear(grid, grid.xs[c + span]!);
 
-          if (!reaches && !noVSep && contentRight < next.bbox.x) break;
+          if (!reaches && contentRight < next.bbox.x) break;
 
           absorbed.add(next.id);
           span++;
@@ -191,12 +210,9 @@ function ruledRowWords(
     inner.some((x) => n.bbox!.x < x - 2 && n.bbox!.x + n.bbox!.width > x + 2),
   );
   if (!spans) return null;
-  const page = input.raw.pages.find((p) => p.index === candidate.pageIndex);
-  if (!page) return null;
-  const pageWords = page.words.length > 0 ? page.words : wordsFromCharacters(page.characters);
 
   const out: SemanticNode[] = [];
-  for (const w of pageWords) {
+  for (const w of pageWords(input, candidate.pageIndex)) {
     const cx = w.bbox.x + w.bbox.width / 2;
     const cy = w.bbox.y + w.bbox.height / 2;
     const b = candidate.bbox;
@@ -241,41 +257,12 @@ function ruledRowWords(
   return out.length > 0 ? out : null;
 }
 
-function centerY(n: SemanticNode): number {
-  return n.bbox!.y + n.bbox!.height / 2;
+function spanBBox(a: BoundingBox, b: BoundingBox): BoundingBox {
+  return { x: a.x, y: b.y, width: b.x + b.width - a.x, height: a.y + a.height - b.y };
 }
 
-/** Group characters into words at spaces, line changes and wide gaps. */
-function wordsFromCharacters(
-  chars: RawPage['characters'],
-): Array<{ id: string; text: string; bbox: BoundingBox }> {
-  const words: Array<{ id: string; text: string; bbox: BoundingBox }> = [];
-  let cur: { id: string; text: string; bbox: BoundingBox } | null = null;
-  for (const ch of chars) {
-    const text = ch.unicode ?? '';
-    if (!text.trim()) {
-      cur = null;
-      continue;
-    }
-    const b = ch.bbox;
-    if (
-      cur &&
-      Math.abs(cur.bbox.y - b.y) <= ch.fontSize * 0.3 &&
-      b.x - (cur.bbox.x + cur.bbox.width) <= ch.fontSize * 0.25 &&
-      b.x >= cur.bbox.x
-    ) {
-      const right = Math.max(cur.bbox.x + cur.bbox.width, b.x + b.width);
-      const top = Math.max(cur.bbox.y + cur.bbox.height, b.y + b.height);
-      cur.bbox = { x: cur.bbox.x, y: Math.min(cur.bbox.y, b.y), width: 0, height: 0 };
-      cur.bbox.width = right - cur.bbox.x;
-      cur.bbox.height = top - cur.bbox.y;
-      cur.text += text;
-    } else {
-      cur = { id: ch.id, text, bbox: { ...b } };
-      words.push(cur);
-    }
-  }
-  return words;
+function centerY(n: SemanticNode): number {
+  return n.bbox!.y + n.bbox!.height / 2;
 }
 
 function buildRowBands(ys: number[]): Array<{ lo: number; hi: number }> {
@@ -330,12 +317,6 @@ function contentRightEdge(cell: LogicalCell): number {
     return cell.bbox.x + cell.text.length * fs * 0.55;
   }
   return cell.bbox.x;
-}
-
-function hasVerticalLineNear(grid: TableGrid, x: number): boolean {
-  return grid.lines.some(
-    (l) => l.orientation === 'v' && Math.abs(l.position - x) < 2,
-  );
 }
 
 function inferAlign(

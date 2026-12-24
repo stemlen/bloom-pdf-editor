@@ -619,7 +619,7 @@ function isDingbatOrSymbolFamily(baseFont: string): boolean {
 }
 
 import { drawType3Glyph, prepareType3Images, type3CharName } from './type3';
-import { webFontBytes } from '../fonts/font-repair';
+import { cffGlyphId, GLYPH_CHARS, webFontBytes } from '../fonts/font-repair';
 import { drawOutlineGlyph, outlineGlyphId, usesGlyphOutlines } from './glyph-outlines';
 
 function drawTextRun(
@@ -644,7 +644,11 @@ function drawTextRun(
     const isType3 = fontData?.charProcs && fontData.charProcs.size > 0;
 
     if (usesGlyphOutlines(fontData)) {
-      drawOutlineRun(ctx, run, fontData, family, weight, style, fillColor);
+      drawOutlineRun(ctx, run, (glyph, e) =>
+        drawOutlineGlyph(ctx, fontData.ttfFont, outlineGlyphId(fontData, glyph.charCode), glyph.tRm, e, glyph.tRm.f),
+      family, weight, style, fillColor);
+    } else if (fontData && hasGlyphChars(fontData)) {
+      drawOutlineRun(ctx, run, (glyph, e) => drawFontGlyph(ctx, fontData, glyph, e), family, weight, style, fillColor);
     } else if (isType3) {
       for (let i = 0; i < run.glyphs.length; i++) {
         const glyph = run.glyphs[i];
@@ -666,6 +670,26 @@ function drawTextRun(
   });
 }
 
+/** True when the browser holds this very CFF font, so its glyphs can be asked for one by one. */
+function hasGlyphChars(fontData: FontData): boolean {
+  if (!fontData.fontBytes || !fontData.ttfFont?.tables.has('CFF ')) return false;
+  const known = registeredFonts.get(fontData.baseFont);
+  return !!known?.face && sameBytes(known.source, fontData.fontBytes);
+}
+
+function drawFontGlyph(ctx: CanvasRenderingContext2D, fontData: FontData, glyph: GlyphPosition, e: number): boolean {
+  const gid = cffGlyphId(fontData, glyph.charCode);
+  const { a, b, c, d, f } = glyph.tRm;
+  const size = Math.sqrt(c * c + d * d);
+  if (!gid || size < 0.01) return false;
+  ctx.save();
+  ctx.transform(a / size, b / size, -c / size, -d / size, e, f);
+  ctx.font = `${size}px "${fontData.baseFont}"`;
+  ctx.fillText(String.fromCodePoint(GLYPH_CHARS + gid), 0, 0);
+  ctx.restore();
+  return true;
+}
+
 /**
  * Draw a run from the embedded TrueType outlines, glyph by glyph at the PDF's
  * own positions (complex-script CID fonts, see glyph-outlines.ts).
@@ -673,7 +697,7 @@ function drawTextRun(
 function drawOutlineRun(
   ctx: CanvasRenderingContext2D,
   run: TextRun,
-  fontData: FontData & { ttfFont: NonNullable<FontData['ttfFont']> },
+  drawExact: (glyph: GlyphPosition, e: number) => boolean,
   family: string,
   weight: string,
   style: string,
@@ -685,7 +709,7 @@ function drawOutlineRun(
     // Indic repair may move a cluster's first glyph onto its pre-base matra;
     // ink goes where the PDF put it.
     const e = glyph.originalE ?? glyph.tRm.e;
-    const drawn = drawOutlineGlyph(ctx, fontData.ttfFont, outlineGlyphId(fontData, glyph.charCode), glyph.tRm, e, glyph.tRm.f);
+    const drawn = drawExact(glyph, e);
     if (!drawn && glyph.unicode.trim()) {
       drawGlyph(ctx, glyph, run, family, weight, style, fillColor, e, glyph.tRm.f);
     }

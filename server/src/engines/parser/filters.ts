@@ -58,6 +58,9 @@ async function applyFilter(
     case 'ASCII85Decode':
     case 'A85':
       return decodeAscii85(data);
+    case 'LZWDecode':
+    case 'LZW':
+      return applyParamsPredictor(decodeLzw(data, params?.getNumber('EarlyChange') ?? 1), params);
     case 'RunLengthDecode':
     case 'RL':
       return decodeRunLength(data);
@@ -75,15 +78,62 @@ async function decodeFlate(data: Uint8Array, params: PdfDict | null): Promise<Ui
     inflated = zlib().inflateRawSync(data);
   }
 
+  return applyParamsPredictor(new Uint8Array(inflated), params);
+}
+
+function applyParamsPredictor(data: Uint8Array, params: PdfDict | null): Uint8Array {
   const predictor = params?.getNumber('Predictor') ?? 1;
-  if (predictor <= 1) {
-    return new Uint8Array(inflated.buffer, inflated.byteOffset, inflated.byteLength);
-  }
+  if (predictor <= 1) return data;
 
   const columns = params?.getNumber('Columns') ?? 1;
   const colors = params?.getNumber('Colors') ?? 1;
   const bpc = params?.getNumber('BitsPerComponent') ?? 8;
-  return undoPredictor(new Uint8Array(inflated), predictor, columns, colors, bpc);
+  return undoPredictor(data, predictor, columns, colors, bpc);
+}
+
+function decodeLzw(data: Uint8Array, earlyChange: number): Uint8Array {
+  const out: number[] = [];
+  // Each entry is a slice of the output: where it starts and how long it is.
+  const starts: number[] = [];
+  const lengths: number[] = [];
+  let size = 9;
+  let buffer = 0;
+  let bits = 0;
+  let previous: { start: number; length: number } | null = null;
+
+  for (const byte of data) {
+    buffer = ((buffer << 8) | byte) & 0xffffff;
+    bits += 8;
+    if (bits < size) continue;
+    bits -= size;
+    const code = (buffer >> bits) & ((1 << size) - 1);
+    if (code === 257) break;
+    if (code === 256) {
+      starts.length = 0;
+      lengths.length = 0;
+      size = 9;
+      previous = null;
+      continue;
+    }
+    const start = out.length;
+    if (code < 256) {
+      out.push(code);
+    } else {
+      const known = code - 258;
+      if (known > starts.length || (known === starts.length && !previous)) break;
+      // A code not in the table yet is the previous entry plus its first byte.
+      const from = known < starts.length ? starts[known]! : previous!.start;
+      const length = known < starts.length ? lengths[known]! : previous!.length + 1;
+      for (let i = 0; i < length; i++) out.push(out[from + i]!);
+    }
+    if (previous && starts.length + 258 < 4096) {
+      starts.push(previous.start);
+      lengths.push(previous.length + 1);
+      if (starts.length + 258 >= (1 << size) - earlyChange && size < 12) size++;
+    }
+    previous = { start, length: out.length - start };
+  }
+  return Uint8Array.from(out);
 }
 
 function undoPredictor(

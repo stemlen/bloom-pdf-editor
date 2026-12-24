@@ -9,7 +9,7 @@ export type ContentBlock =
   | { kind: 'quote'; text: string }
   | { kind: 'code'; text: string }
   | { kind: 'caption'; text: string }
-  | { kind: 'list'; ordered: boolean; items: string[] }
+  | { kind: 'list'; ordered: boolean; start: number; items: string[] }
   | { kind: 'table'; table: LogicalTable }
   | { kind: 'image'; alt: string }
   | { kind: 'link'; text: string; uri: string };
@@ -42,12 +42,16 @@ export function extractContentBlocks(udm: UnifiedDocumentModel): ContentBlock[] 
         .filter((n) => n?.type === 'list_item')
         .map((n) => ('text' in n! ? String(n!.text ?? '') : ''))
         .filter(Boolean);
+      const marker = node.childIds.map((id) => udm.semantic.nodes[id]).find((n) => n?.type === 'list_item');
+      const start = 'listStyle' in node && node.listStyle === 'numbered' && marker && 'marker' in marker
+        ? parseInt(String(marker.marker), 10) || 1
+        : 1;
       const ordered =
         'listStyle' in node &&
         (node.listStyle === 'numbered' ||
           node.listStyle === 'alphabetic' ||
           node.listStyle === 'roman');
-      out.push({ kind: 'list', ordered: !!ordered, items });
+      out.push({ kind: 'list', ordered: !!ordered, start, items });
       continue;
     }
 

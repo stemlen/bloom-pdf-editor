@@ -129,7 +129,8 @@ function blockHtml(b: ReturnType<typeof extractContentBlocks>[number]): string {
       return `<p><em>${escHtml(b.text)}</em></p>`;
     case 'list': {
       const tag = b.ordered ? 'ol' : 'ul';
-      return `<${tag}>${b.items.map((i) => `<li>${escHtml(i)}</li>`).join('')}</${tag}>`;
+      const from = b.ordered && b.start > 1 ? ` start="${b.start}"` : '';
+      return `<${tag}${from}>${b.items.map((i) => `<li>${escHtml(i)}</li>`).join('')}</${tag}>`;
     }
     case 'table': {
       const rows = tableToRows(b.table);

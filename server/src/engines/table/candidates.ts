@@ -2,7 +2,9 @@ import { bboxFromPoints, type BoundingBox } from '../common/geometry.js';
 import type { SemanticNode } from '../semantic/types.js';
 import type { ITableCandidateDetector, TableEngineInput } from './algorithms/types.js';
 import { vectorToLines } from './grid.js';
+import { tableArea, textRows } from './lattice.js';
 import type { TableCandidate } from './types.js';
+import { pageWords } from './words.js';
 
 // Headings/titles are allowed — short bold header cells are often typed as
 // headings by the semantic stage and must still join table lattices.
@@ -67,6 +69,11 @@ export class TableCandidateDetector implements ITableCandidateDetector {
 
       const clusters = clusterLattice(nodes);
       for (const cluster of clusters) {
+        const area = tableArea(textRows(pageWords(input, pageIndex), cluster.bbox));
+        if (area) {
+          cluster.nodeIds = cluster.nodeIds.filter((id) => centreInside(input.semantic.nodes[id]!.bbox!, area));
+          cluster.bbox = area;
+        }
         if (cluster.nodeIds.length < 4) continue;
         const clusterNodes = cluster.nodeIds.map((id) => input.semantic.nodes[id]!);
         if (!hasMultiCellRows(clusterNodes)) continue;

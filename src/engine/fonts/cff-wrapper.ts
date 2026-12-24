@@ -14,6 +14,9 @@ export interface CFFWrapOptions {
   weight?: number | null;
   italicAngle?: number | null;
   bbox?: [number, number, number, number] | null;
+  /** Character map to use instead of the placeholder one. */
+  cmap?: Uint8Array;
+  unitsPerEm?: number;
   widths?: Map<number, number> | null;
 }
 
@@ -186,10 +189,11 @@ export function wrapCFFInOTF(cffData: Uint8Array, options: CFFWrapOptions = {}):
   const widthsMap = options.widths || undefined;
   const cffTable = cffData;
   const headTable = buildHeadTable(bbox, isBold, isItalic);
+  if (options.unitsPerEm) new DataView(headTable.buffer).setUint16(18, options.unitsPerEm);
   const hheaTable = buildHheaTable(numGlyphs, ascent, descent, widthsMap);
   const maxpTable = buildMaxpTable(numGlyphs);
   const hmtxTable = buildHmtxTable(numGlyphs, widthsMap);
-  const cmapTable = buildCmapTable(numGlyphs);
+  const cmapTable = options.cmap ?? buildCmapTable();
   const nameTable = buildNameTable(familyName, isBold, isItalic);
   const os2Table = buildOS2Table(familyName, weight, isBold, isItalic, ascent, descent);
   const postTable = buildPostTable(options.italicAngle ?? 0);
@@ -381,7 +385,8 @@ function buildHmtxTable(numGlyphs: number, widths?: Map<number, number>): Uint8A
   return buf;
 }
 
-function buildCmapTable(numGlyphs: number): Uint8Array {
+/** Every code to the glyph of the same number: enough for our own parser, but browsers refuse it. */
+function buildCmapTable(): Uint8Array {
   // Build a standard Format 4 cmap table covering Unicode BMP
   const segCount = 2;
   const segCountX2 = segCount * 2;

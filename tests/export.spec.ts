@@ -195,3 +195,17 @@ test("a page range typed backwards exports those pages", async ({ page }) => {
   expect(md).toContain("Sales by Region");
   expect(md).not.toContain("Quarterly Garden Report");
 });
+
+test("Word: a page frame, a photo over its placeholder and tight lines keep the form's shape", async ({ page }) => {
+  await openInEditor(page, fx("framed-form.pdf"));
+  const panel = await openExport(page);
+  await panel.getByRole("button", { name: "Document convert" }).click();
+  await panel.getByRole("button", { name: /^Word \(DOCX\)/ }).click();
+  const xml = await zipText((await download(page, panel.getByTestId("export-submit"))).bytes, "word/document.xml");
+  expect(xml).toContain("Asha Example");
+  expect(xml).not.toContain("Paste photo here");
+  // The empty bottom row would be 542 pt high and start a page of its own.
+  const rows = [...xml.matchAll(/<w:trHeight w:val="(\d+)"/g)].map((m) => Number(m[1]));
+  expect(rows.length).toBeGreaterThan(0);
+  expect(Math.max(...rows)).toBeLessThan(5000);
+});
