@@ -307,7 +307,11 @@ function keepBreaks(lines: Char[][], right: number, justified: boolean): void {
     }
   } else if (lines.every(l => l.every(c => !c.style.fit))) {
     // Lines squeezed to fit in the PDF need their letters as close together in Word, or a word drops to the next line.
-    const tight = Math.min(...lines.map(l => (right - l[0].x0 - naturalWidth(l)) / Math.max(1, l.length)));
+    // The same when they would run well past where they end in the PDF, over a frame perhaps.
+    const reach = Math.max(...lines.map(l => l[l.length - 1].x1));
+    const over = lines.some(l => l[0].x0 + naturalWidth(l) > reach + 2);
+    const edge = over ? Math.min(right, reach + 1) : right;
+    const tight = Math.min(...lines.map(l => (edge - l[0].x0 - naturalWidth(l)) / Math.max(1, l.length)));
     const spacing = Math.floor(tight * 20) / 20;
     if (tight < -0.003 && spacing > -0.03 * lines[0][0].style.size) {
       const made = new Map<CharStyle, CharStyle>();
