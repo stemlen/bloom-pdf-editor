@@ -305,6 +305,18 @@ function keepBreaks(lines: Char[][], right: number, justified: boolean): void {
         c.style = next;
       }
     }
+  } else if (lines.every(l => l.every(c => !c.style.fit))) {
+    // Lines squeezed to fit in the PDF need their letters as close together in Word, or a word drops to the next line.
+    const tight = Math.min(...lines.map(l => (right - l[0].x0 - naturalWidth(l)) / Math.max(1, l.length)));
+    const spacing = Math.floor(tight * 20) / 20;
+    if (tight < -0.003 && spacing > -0.03 * lines[0][0].style.size) {
+      const made = new Map<CharStyle, CharStyle>();
+      for (const c of lines.flat()) {
+        let next = made.get(c.style);
+        if (!next) made.set(c.style, next = { ...c.style, spacing: Math.round(((c.style.spacing ?? 0) + spacing) * 20) / 20 || undefined });
+        c.style = next;
+      }
+    }
   }
   for (let i = 0; i + 1 < lines.length; i++) {
     const line = lines[i];

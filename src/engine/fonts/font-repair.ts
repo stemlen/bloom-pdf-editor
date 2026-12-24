@@ -7,8 +7,9 @@
  * would show in a substitute font.
  */
 
-import { assembleSfnt, buildNameTable, buildOS2Table, buildPostTable } from './cff-wrapper';
-import { charCodeToUnicode, type FontData } from './font-parser';
+import { readCffGlyphs, tidyCidFont, type CffGlyphs } from './cff-glyphs';
+import { assembleSfnt, buildNameTable, buildOS2Table, buildPostTable, wrapCFFInOTF } from './cff-wrapper';
+import { charCodeToUnicode, glyphNameToUnicode, type FontData } from './font-parser';
 import type { TTFFont } from './truetype-parser';
 
 interface CmapTables {
@@ -133,12 +134,12 @@ const repaired = new WeakMap<Uint8Array, Uint8Array>();
 export function webFontBytes(font: FontData): Uint8Array | null {
   const bytes = font.fontBytes;
   const ttf = font.ttfFont;
-  if (!bytes || !ttf || !ttf.tables.has('glyf')) return bytes ?? null;
+  if (!bytes || !ttf || !(ttf.tables.has('glyf') || ttf.tables.has('CFF '))) return bytes ?? null;
   const cached = repaired.get(bytes);
   if (cached) return cached;
   let out = bytes;
   try {
-    out = repair(font, ttf);
+    out = ttf.tables.has('glyf') ? repair(font, ttf) : completeCff(font) ?? bytes;
   } catch (err) {
     console.warn(`[fonts] Couldn't complete ${font.baseFont}:`, err);
   }
@@ -187,6 +188,85 @@ function repair(font: FontData, ttf: TTFFont): Uint8Array {
   const prep = table('prep');
   if (prep) tables.push({ tag: 'prep', data: prep });
   return assembleSfnt(0x00010000, tables);
+}
+
+// ─── CFF fonts ──────────────────────────────────────────────────────────────
+
+const cffTables = new WeakMap<TTFFont, Uint8Array>();
+
+function cffTable(font: FontData): Uint8Array | null {
+  const ttf = font.ttfFont;
+  const t = ttf?.tables.get('CFF ');
+  if (!ttf || !t) return null;
+  let cff = cffTables.get(ttf);
+  if (!cff) cffTables.set(ttf, cff = ttf.rawData.subarray(t.offset, t.offset + t.length));
+  return cff;
+}
+
+const cffCodes = new WeakMap<FontData, (code: number) => number>();
+
+/** Glyph a character code draws in an embedded CFF font. 0 if unknown. */
+export function cffGlyphId(font: FontData, code: number): number {
+  let find = cffCodes.get(font);
+  if (!find) {
+    const cff = cffTable(font);
+    const glyphs = cff && readCffGlyphs(cff);
+    cffCodes.set(font, find = glyphs ? cffCodeMap(font, glyphs) : () => 0);
+  }
+  return find(code);
+}
+
+function cffCodeMap(font: FontData, glyphs: CffGlyphs): (code: number) => number {
+  if (font.isComposite) {
+    if (!/^Identity-[HV]$/.test(font.encoding)) return () => 0;
+    if (!glyphs.cidKeyed) return (cid) => (cid < glyphs.ids.length ? cid : 0);
+    const byCid = new Map(glyphs.ids.map((cid, gid) => [cid, gid]));
+    return (cid) => byCid.get(cid) ?? 0;
+  }
+  if (glyphs.cidKeyed) return () => 0;
+  const byName = new Map<string, number>();
+  const byText = new Map<string, number>();
+  glyphs.names.forEach((name, gid) => {
+    if (!byName.has(name)) byName.set(name, gid);
+    const text = glyphNameToUnicode(name);
+    if (text && !byText.has(text)) byText.set(text, gid);
+  });
+  const named = /^(WinAnsi|MacRoman)/.test(font.encoding);
+  return (code) => {
+    const name = font.differences.get(code);
+    if (name) return byName.get(name) ?? 0;
+    const viaText = byText.get(encodedText(font, code)) ?? 0;
+    const builtIn = glyphs.encoding.get(code) ?? 0;
+    return named ? viaText || builtIn : builtIn || viaText;
+  };
+}
+
+/** Every glyph also gets a private character, so the page can ask for exactly that glyph. */
+export const GLYPH_CHARS = 0xf0000;
+
+/** The bare CFF program as a font file: real character map, widths and units. */
+function completeCff(font: FontData): Uint8Array | null {
+  const cff = cffTable(font);
+  const glyphs = cff && readCffGlyphs(cff);
+  if (!cff || !glyphs) return null;
+  const map = new Map<number, number>();
+  const widths = new Map<number, number>();
+  const em = glyphs.unitsPerEm / 1000;
+  const codes = font.isComposite ? (glyphs.cidKeyed ? glyphs.ids : glyphs.ids.map((_, gid) => gid)) : Array.from({ length: 256 }, (_, i) => i);
+  for (const code of codes) {
+    const gid = cffGlyphId(font, code);
+    if (!gid) continue;
+    if (!widths.has(gid)) widths.set(gid, Math.round((font.widths.get(code) ?? font.defaultWidth) * em));
+    const text = font.isComposite ? font.toUnicode.get(code) ?? '' : charCodeToUnicode(code, font);
+    const cp = text.codePointAt(0);
+    if (cp !== undefined && String.fromCodePoint(cp) === text && !map.has(cp)) map.set(cp, gid);
+  }
+  for (let gid = 1; gid < glyphs.ids.length; gid++) map.set(GLYPH_CHARS + gid, gid);
+  return wrapCFFInOTF(glyphs.cidKeyed ? tidyCidFont(cff) : cff, {
+    familyName: font.baseFont, weight: font.fontWeight, italicAngle: font.italicAngle,
+    ascent: font.ascent && font.ascent * em, descent: font.descent && font.descent * em,
+    widths, cmap: buildCmap(map), unitsPerEm: glyphs.unitsPerEm,
+  });
 }
 
 const scaled = (per1000: number, ttf: TTFFont) => Math.round((per1000 * ttf.unitsPerEm) / 1000);

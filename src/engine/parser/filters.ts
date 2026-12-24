@@ -657,15 +657,15 @@ function lzwDecode(data: Uint8Array, params: PDFDict | null): Uint8Array {
 
     for (let i = 0; i < entry.length; i++) output.push(entry[i]);
 
-    if (prevEntry) {
+    if (prevEntry && table.length < 4096) {
       const newEntry = new Uint8Array(prevEntry.length + 1);
       newEntry.set(prevEntry);
       newEntry[prevEntry.length] = entry[0];
       table.push(newEntry);
 
-      // Increase code size when table grows past threshold
+      // Codes get longer as soon as the table reaches the threshold (by default one code early)
       const threshold = (1 << codeSize) - earlyChange;
-      if (table.length > threshold && codeSize < 12) {
+      if (table.length >= threshold && codeSize < 12) {
         codeSize++;
       }
     }

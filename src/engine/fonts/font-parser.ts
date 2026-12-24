@@ -692,7 +692,7 @@ function isObscureSymbolChar(ch: string): boolean {
  * Map common Adobe glyph names to Unicode characters.
  * This is a subset of the Adobe Glyph List.
  */
-function glyphNameToUnicode(name: string): string | null {
+export function glyphNameToUnicode(name: string): string | null {
   const map: Record<string, string> = {
     'space': ' ', 'exclam': '!', 'quotedbl': '"', 'numbersign': '#',
     'dollar': '$', 'percent': '%', 'ampersand': '&', 'quotesingle': "'",

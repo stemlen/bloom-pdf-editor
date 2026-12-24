@@ -76,6 +76,7 @@ function writeDocx(models: PageModel[], title: string): Uint8Array {
     const m = margins[i];
     const box = { left: m.left, right: model.width - m.right };
     const regions = layoutPage(model, ruledTables(model), box);
+    openLastRow(model, regions, model.height - m.bottom);
     if (regions.length === 0) regions.push({ columns: [{ box, blocks: [] }], top: m.top, bottom: m.top });
     return regions;
   });
@@ -199,6 +200,31 @@ function writeDocx(models: PageModel[], title: string): Uint8Array {
     ]),
     ...[...media.values()].map(m => ({ name: `word/${m.path}`, data: m.media.bytes })),
   ]);
+}
+
+/**
+ * A page frame often ends in an empty table row that reaches down to the page
+ * number. Word would move that row to a new page, so draw its lines instead.
+ */
+function openLastRow(model: PageModel, regions: Region[], bottom: number): void {
+  const block = regions.at(-1)?.columns.at(-1)?.blocks.at(-1);
+  if (block?.kind !== 'table') return;
+  const { xs, ys, cells } = block;
+  const row = ys.length - 2;
+  const last = cells.filter(c => c.row + c.rowSpan - 1 >= row);
+  if (row < 1 || ys[row + 1] <= bottom - 1 || ys[row] > bottom || last.some(c => c.row !== row || c.paras.length > 0)) return;
+  const id = Math.max(0, ...model.fills.map(f => f.id), ...model.hRules.map(r => r.id), ...model.vRules.map(r => r.id)) + 1;
+  for (const c of last) {
+    const [x0, x1, y0, y1] = [xs[c.col], xs[c.col + c.colSpan], ys[row], ys[row + 1]];
+    const { top, bottom: under, left, right } = c.borders;
+    if (c.fill) model.fills.push({ x: x0, y: y0, w: x1 - x0, h: y1 - y0, color: c.fill, alpha: 1, id: id - 1 });
+    if (top) model.hRules.push({ x0, x1, y: y0, w: top.w, color: top.color, id });
+    if (under) model.hRules.push({ x0, x1, y: y1, w: under.w, color: under.color, id });
+    if (left) model.vRules.push({ x: x0, y0, y1, w: left.w, color: left.color, id });
+    if (right) model.vRules.push({ x: x1, y0, y1, w: right.w, color: right.color, id });
+  }
+  block.cells = cells.filter(c => c.row !== row);
+  ys.pop();
 }
 
 const spacer = (height: number, pageBreak = false): Extract<Node, { kind: 'p' }> => ({ kind: 'p', para: null, extras: { before: 0, after: 0, line: Math.max(1, height), pageBreak } });
