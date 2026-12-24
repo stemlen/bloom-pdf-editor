@@ -1378,20 +1378,23 @@ export const SPACE_TJ_EM = 0.28;
  */
 export const SPACE_TJ_MAX_CHARS = 64;
 
+/** A space at least this wide (thousandths of em) is the font's own and needs no help. */
+const REAL_SPACE = 150;
+
 /**
- * Extra TJ (thousandths of em) needed beyond the font's native Space advance
- * so total ≈ SPACE_TJ_EM. Subset fonts often have ~0 Space width; Standard 14
- * Helvetica Space is already ~278 — adding a full 0.28em TJ on top doubles gaps.
+ * Extra TJ (thousandths of em) for each space, so that words stay apart in subset fonts
+ * whose space has next to no width. A font with a real space keeps exactly that one:
+ * adding to it would spread the words of an edited line.
  */
 export function spaceSupplementalTJ(
   fontData: FontData | null,
   useWinAnsi: boolean,
 ): number {
-  const desired = Math.round(SPACE_TJ_EM * 1000);
-  const glyphW = fontData?.widths?.get(32)
-    ?? fontData?.widths?.get(0x20)
-    ?? (useWinAnsi ? 278 : 0);
-  return Math.max(0, desired - Math.max(0, glyphW));
+  // In composite fonts the space can have any code.
+  const code = fontData?.isComposite && !useWinAnsi ? buildReverseUnicodeMap(fontData).get(' ') : 32;
+  const own = (code !== undefined ? fontData?.widths?.get(code) : undefined)
+    ?? (useWinAnsi ? 278 : fontData?.isComposite ? fontData.defaultWidth : 0) ?? 0;
+  return own >= REAL_SPACE ? 0 : Math.round(SPACE_TJ_EM * 1000) - Math.max(0, own);
 }
 
 /**
