@@ -323,4 +323,31 @@ test.describe("mobile", () => {
     expect(scroll).toBeLessThanOrEqual(width);
     expect(errors).toEqual([]);
   });
+
+  test("text format bar while a line is being edited", async ({ page }) => {
+    const errors = trackErrors(page);
+    await openInEditor(page);
+    await expect(page.getByTestId("mobile-format-bar")).toHaveCount(0);
+    const canvas = (await page.getByTestId("page-canvas").first().boundingBox())!;
+    await page.touchscreen.tap(canvas.x + canvas.width * 0.25, canvas.y + canvas.height * 0.1);
+    const bar = page.getByTestId("mobile-format-bar");
+    await expect(bar).toBeVisible();
+    const box = (await bar.boundingBox())!;
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(390);
+    const editing = page.getByLabel("Edit line");
+    const size = Number(await page.getByTestId("mobile-text-size").textContent());
+    await bar.getByRole("button", { name: "Larger text" }).tap();
+    await expect(page.getByTestId("mobile-text-size")).toHaveText(String(size + 1));
+    await bar.getByRole("button", { name: "Italic" }).tap();
+    await expect(bar.getByRole("button", { name: "Italic" })).toHaveAttribute("aria-pressed", "true");
+    await bar.getByRole("button", { name: "Text color" }).tap();
+    await bar.getByRole("button", { name: "Red" }).tap();
+    // The line is still being edited, so the keyboard stays open.
+    await expect(editing).toBeFocused();
+    await bar.getByRole("button", { name: "More text options" }).tap();
+    await expect(page.getByTestId("options-panel")).toBeVisible();
+    await expect(bar).toHaveCount(0);
+    expect(errors).toEqual([]);
+  });
 });

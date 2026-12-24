@@ -23,6 +23,7 @@ import type { EditorTool, ToolDef, PathType, DrawnPath, FloatingText, FloatingIm
 import { Header } from './components/Header';
 import { ToolBar } from './components/ToolBar';
 import { ViewControls } from './components/ViewControls';
+import { MobileFormatBar } from './components/MobileFormatBar';
 import { convertAndDownload } from '@/lib/bloom-api';
 import {
   canvasToPdf, displayBoxToPage, pdfToCanvas, pdfBoxToCanvasRect, hexToRGB,
@@ -7368,18 +7369,34 @@ export default function EditorPage() {
             </div>
           )}
 
-          <ViewControls
-            currentPage={currentPage}
-            totalPages={totalPages}
-            scale={scale}
-            onPrevPage={goToPrev}
-            onNextPage={goToNext}
-            onZoomIn={zoomIn}
-            onZoomOut={zoomOut}
-            onFit={fitWidth}
-            onShowPages={isMobile ? () => setShowMobileThumbnails(true) : undefined}
-            isMobile={isMobile}
-          />
+          {isMobile && !isPanelOpen && (activeFloatingTextId || selectedLine) ? (
+            <MobileFormatBar
+              bold={textBold}
+              setBold={handleTextBold}
+              italic={textItalic}
+              setItalic={handleTextItalic}
+              underline={textUnderline}
+              setUnderline={handleTextUnderline}
+              size={textFontSize}
+              setSize={handleTextFontSize}
+              color={textColor}
+              setColor={handleTextColor}
+              onMore={() => setIsPanelOpen(true)}
+            />
+          ) : (
+            <ViewControls
+              currentPage={currentPage}
+              totalPages={totalPages}
+              scale={scale}
+              onPrevPage={goToPrev}
+              onNextPage={goToNext}
+              onZoomIn={zoomIn}
+              onZoomOut={zoomOut}
+              onFit={fitWidth}
+              onShowPages={isMobile ? () => setShowMobileThumbnails(true) : undefined}
+              isMobile={isMobile}
+            />
+          )}
         </div>
 
         {/* ── Options for the current tool ── */}
