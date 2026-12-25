@@ -11,7 +11,7 @@
 
 import { needsVirtualSpace, virtualSpaceAfter, type TextRun, type GlyphPosition } from '../content/interpreter';
 import type { StyledSegment, TextLine } from './types';
-import { computeBaseline, getRunBounds } from './metrics';
+import { computeBaseline, getRunBounds, runSlant } from './metrics';
 import { detectTabSplitIndex, detectJustifiedBodyText, detectColumnSplitIndices } from './justification-detect';
 
 let lineIdCounter = 0;
@@ -225,15 +225,19 @@ export function reconstructLines(runs: TextRun[]): TextLine[] {
     baseline: computeBaseline(run),
     left: getRunBounds(run).left,
     fontSize: run.fontSize || run.glyphs[0]?.fontSize || 12,
+    slant: runSlant(run),
   }));
 
   enriched.sort((a, b) => b.baseline - a.baseline || a.left - b.left);
 
   const clusters: TextRun[][] = [];
+  const slanted: TextRun[] = [];
 
   for (let i = 0; i < enriched.length; i++) {
     const item = enriched[i];
     let placed = false;
+    // A slanted stamp crosses many lines; it is a line of its own, never a part of theirs.
+    if (item.slant !== 0) { slanted.push(item.run); continue; }
 
     for (let c = 0; c < clusters.length; c++) {
       const cluster = clusters[c];
@@ -257,6 +261,7 @@ export function reconstructLines(runs: TextRun[]): TextLine[] {
   for (let i = 0; i < clusters.length; i++) {
     lines.push(...processCluster(clusters[i]));
   }
+  for (const run of slanted) lines.push(finalizeLine([run]));
   lines.sort((a, b) => b.baseline - a.baseline);
   return lines;
 }

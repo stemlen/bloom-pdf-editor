@@ -72,6 +72,13 @@ export function computeBaseline(run: TextRun): number {
   return ys[Math.floor(ys.length / 2)];
 }
 
+/** The angle a run is written at, in radians; 0 for level text, also when a scan is off by a degree or two. */
+export function runSlant(run: TextRun): number {
+  const m = run.glyphs[0]?.tRm ?? run.textMatrix;
+  const angle = m ? Math.atan2(m.b, m.a) : 0;
+  return Math.abs(Math.sin(angle)) < 0.035 ? 0 : angle;
+}
+
 export function getRunBounds(run: TextRun): RunBounds {
   if (run.glyphs.length === 0) {
     const h = run.height || run.fontSize || 12;

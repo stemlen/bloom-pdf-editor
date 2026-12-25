@@ -33,6 +33,10 @@ test("a Hindi text watermark is drawn shaped, not as mojibake", async ({ page })
 test("apply a text watermark to every page, then scan and remove it", async ({ page }) => {
   const errors = trackErrors(page);
   await openInEditor(page);
+  // The next page, drawn ahead of time.
+  const next = () => page.evaluate(() => (document.querySelector('[data-page-slot="1"] canvas.pdf-canvas') as HTMLCanvasElement | null)?.toDataURL());
+  await expect.poll(next).toBeTruthy();
+  const plain = await next();
   await pickTool(page, "watermark");
   await page.getByLabel("Watermark text").fill("CONFIDENTIAL");
   const preview = page.getByRole("switch", { name: "Live preview" });
@@ -46,12 +50,14 @@ test("apply a text watermark to every page, then scan and remove it", async ({ p
 
   let { bytes } = await downloadPdf(page);
   expect((await pdfText(bytes)).match(/CONFIDENTIAL/g)?.length).toBe(3);
+  await expect.poll(next).not.toBe(plain);
 
   await page.getByRole("button", { name: "Scan for Watermarks" }).click();
   await page.getByRole("button", { name: "Remove Selected" }).click();
   await page.getByRole("button", { name: "Yes, Remove" }).click();
   ({ bytes } = await downloadPdf(page));
   expect((await pdfText(bytes)).match(/CONFIDENTIAL/g)?.length ?? 0).toBeLessThan(3);
+  await expect.poll(next).toBe(plain);
   expect(errors).toEqual([]);
 });
 

@@ -1430,8 +1430,11 @@ function deduplicateDetections(detections: DetectedWatermark[]): DetectedWaterma
   const seen = new Set<string>();
 
   const sorted = [...detections].sort((a, b) => b.confidence - a.confidence);
+  // The transparency a found watermark is drawn with is not a second watermark.
+  const drawnWith = new Set(detections.map(d => d.metadata.gsName).filter(Boolean));
 
   for (const det of sorted) {
+    if (det.detectionMethod === 'resource-analysis' && drawnWith.has(det.metadata.extGStateName)) continue;
     const fingerprint = `${det.text || det.id}-${det.pageIndex}-${det.type}`;
     if (!seen.has(fingerprint)) {
       seen.add(fingerprint);

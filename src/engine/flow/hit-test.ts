@@ -3,8 +3,27 @@
  */
 
 import type { TextLine } from './types';
-import { getRunBounds } from './metrics';
+import { getRunBounds, runSlant } from './metrics';
 import { segmentAtIndex } from './reflow';
+
+/**
+ * How far a point is from slanted text, or null for a level line. The box around slanted
+ * text covers most of a page, and a faint one is a watermark lying over what is clicked.
+ */
+function distanceToSlanted(pdfX: number, pdfY: number, line: TextLine): number | null {
+  const run = line.runs[0];
+  const slant = run ? runSlant(run) : 0;
+  if (!slant) return null;
+  const first = run.glyphs[0];
+  if (!first || run.fillAlpha < 0.7) return Infinity;
+  const last = run.glyphs[run.glyphs.length - 1];
+  const [cos, sin] = [Math.cos(slant), Math.sin(slant)];
+  const along = (x: number, y: number) => (x - first.tRm.e) * cos + (y - first.tRm.f) * sin;
+  const x = along(pdfX, pdfY);
+  const y = (pdfY - first.tRm.f) * cos - (pdfX - first.tRm.e) * sin;
+  const end = along(last.tRm.e, last.tRm.f) + line.fontSize * 0.6;
+  return Math.hypot(Math.max(0, -x, x - end), Math.max(0, -line.fontSize * 0.25 - y, y - line.fontSize * 0.85));
+}
 
 /** Hit-test: find the TextLine under a PDF coordinate. */
 export function hitTestTextLine(
@@ -15,6 +34,11 @@ export function hitTestTextLine(
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i];
     const pad = Math.max(3, line.fontSize * 0.15);
+    const slanted = distanceToSlanted(pdfX, pdfY, line);
+    if (slanted !== null) {
+      if (slanted <= pad) return line;
+      continue;
+    }
     const left = line.x - pad;
     const right = line.rightEdge + pad;
     const bottom = line.y - pad;
@@ -46,7 +70,7 @@ export function findNearestTextLine(
 
     const dx = pdfX < left ? left - pdfX : pdfX > right ? pdfX - right : 0;
     const dy = pdfY < bottom ? bottom - pdfY : pdfY > top ? pdfY - top : 0;
-    const dist = Math.sqrt(dx * dx + dy * dy);
+    const dist = distanceToSlanted(pdfX, pdfY, line) ?? Math.sqrt(dx * dx + dy * dy);
 
     if (dist < bestDist) {
       bestDist = dist;
