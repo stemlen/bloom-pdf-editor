@@ -489,12 +489,14 @@ export function EditableLineBox(props: EditableLineBoxProps) {
       {caretEnd === caretStart && caretBlink && (
         <div
           aria-hidden
+          data-testid="text-caret"
           className="absolute pointer-events-none z-[8]"
           style={{
             left: caretPx,
-            top: 1,
-            width: 1.5,
-            height: Math.max(fontSizeCss - 2, 10),
+            top: 0,
+            width: Math.min(1.5, Math.max(1, fontSizeCss / 8)),
+            // As tall as the letters at every zoom: a minimum height would hang below small text.
+            height: fontSizeCss,
             background: caretColor,
           }}
         />
