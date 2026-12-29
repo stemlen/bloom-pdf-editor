@@ -12,7 +12,9 @@ interface Marker { end: number; body: number; text: string }
 /** A list marker at the start of the row, set apart from the text after it. */
 export function markerOf(row: Row): Marker | null {
   let end = 0;
-  while (end < row.chars.length && row.chars[end].t.trim()) end++;
+  // Numbers are often set apart without a space character.
+  const apart = (i: number) => i > 0 && row.chars[i].x0 - row.chars[i - 1].x1 > row.size * 0.42;
+  while (end < row.chars.length && row.chars[end].t.trim() && !apart(end)) end++;
   let body = end;
   while (body < row.chars.length && !row.chars[body].t.trim()) body++;
   // The marker can also touch the next piece without any space character.
@@ -86,9 +88,13 @@ function continues(group: Row[], rows: Row[], at: number, box: Box, options: Par
   if (options?.ruled?.(a.baseline, b.baseline)) return false;
   const fa = faces(a);
   if (![...faces(b)].some(f => fa.has(f))) return false;
-  // Two centred lines in a cell with room to spare were typed as two lines.
-  if (options?.cell && group.length === 1 && !marker && Math.abs(a.x0 - b.x0) > fs * 0.5 && near(a.x0 + a.x1, b.x0 + b.x1, fs * 0.3)
-    && a.x1 - a.x0 + fs * 0.3 + firstWord(b) < (box.right - box.left) * 0.92) return false;
+  // A bracketed note under another, or the English under its Hindi: lines of their own.
+  const [textA, textB] = [a, b].map(r => r.chars.map(c => c.t).join(''));
+  if (/\)$/.test(textA) && /^\(/.test(textB)) return false;
+  if (/[\u0900-\u097f]/.test(textA) && /[\u0964|.?!:)/]$/.test(textA) && /^[(\p{Lu}]/u.test(textB) && !/[\u0900-\u097f]/.test(textB)) return false;
+  // Two centred lines with room to spare were typed as two lines.
+  if (group.length === 1 && !marker && Math.abs(a.x0 - b.x0) > fs * 0.5 && near(a.x0 + a.x1, b.x0 + b.x1, fs * 0.3)
+    && a.x1 - a.x0 + fs * 0.3 + firstWord(b) < (box.right - box.left) * (options?.cell ? 0.92 : 0.75)) return false;
 
   const tol = Math.max(1.2, fs * 0.12);
   const bodyX = group.length > 1 ? group[1].x0 : marker ? firstX(group[0]) : b.x0;
@@ -209,7 +215,7 @@ export function buildPara(group: Row[], box: Box, options: Parameters<typeof toP
     if (align === 'both') para.indRight = box.right - x1;
     else if (group.length > 1) para.indRight = box.right - x1 - slack;
     // One line: let it use the area, and never let it wrap for want of a hair.
-    else para.indRight = Math.min(0, box.right - x1 - Math.max(size, (x1 - first.x0) * 0.03));
+    else para.indRight = Math.min(0, box.right - x1 - Math.max(size, (x1 - first.x0) * (options?.cell ? 0.12 : 0.05)));
   }
   for (const key of ['indLeft', 'indRight', 'firstLine'] as const) if (Math.abs(para[key]) < 0.3) para[key] = 0;
 
@@ -379,7 +385,8 @@ const WORD_BULLETS: Record<string, [string, string]> = {
 };
 
 function listInfo(text: string, row: Row, box: Box): ListInfo {
-  const style = row.chars[0].style;
+  // The number shares the line's baseline here, whatever it does in the PDF.
+  const style = { ...row.chars[0].style, rise: undefined };
   const base = { markerX: row.x0 - box.left, style };
   const m = NUMBER.exec(text);
   if (!m || BULLET.test(text)) {

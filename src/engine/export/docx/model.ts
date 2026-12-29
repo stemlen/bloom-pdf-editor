@@ -71,6 +71,10 @@ export interface Shape {
   stroke?: string;
   strokeWidth: number;
   gradient?: Gradient;
+  /** Lengths of the dashes and the gaps between them, for a line. */
+  dash?: [number, number];
+  /** Words set inside the shape. */
+  text?: Para[];
   id: number;
 }
 
@@ -167,7 +171,7 @@ export interface Para {
   cellPads?: [number, number];
 }
 
-export interface Border { w: number; color: string }
+export interface Border { w: number; color: string; dashed?: boolean }
 
 export interface Cell {
   row: number;
@@ -178,6 +182,8 @@ export interface Cell {
   borders: { top?: Border; bottom?: Border; left?: Border; right?: Border };
   /** Paragraphs only; positions are page coordinates. */
   paras: Para[];
+  /** Pictures between the paragraphs. */
+  pictures?: Picture[];
 }
 
 export interface Table {

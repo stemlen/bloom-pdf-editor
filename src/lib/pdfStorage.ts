@@ -18,6 +18,8 @@ export interface EditorSessionOverlay {
   floatingImagesJson: string;
   signaturesJson: string;
   removedImagesJson?: string;
+  /** Pages in the recycle bin; the pages themselves are in `bytes`. */
+  pageBinJson?: string;
   currentPage: number;
 }
 

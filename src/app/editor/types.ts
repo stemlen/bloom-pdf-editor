@@ -34,7 +34,7 @@ export const TOOL_GROUPS: ToolDef[][] = [
     { id: 'forms', label: 'Forms', icon: ClipboardList, shortcut: 'F', hint: 'Make a form people can fill in, or fill one in.' },
     { id: 'link', label: 'Link', icon: Link2, shortcut: 'L', hint: 'Find the links on this page or add one to selected text.' },
     { id: 'redact', label: 'Redact', icon: EyeOff, shortcut: 'R', hint: 'Click a line or drag a box over what to remove, then confirm. It is gone for good.' },
-    { id: 'watermark', label: 'Watermark', icon: Stamp, shortcut: 'W', hint: 'Put text or an image across your pages.' },
+    { id: 'watermark', label: 'Watermark', icon: Stamp, shortcut: 'W', hint: 'Add or take off a watermark.' },
     { id: 'security', label: 'Protect', icon: ShieldCheck, shortcut: 'X', hint: 'Passwords, permissions and hidden data.' },
   ],
 ];

@@ -6,6 +6,7 @@ import { useRouter } from 'next/navigation';
 import {
   loadPdfFromStorage,
   clearPdfFromStorage,
+  savePdfToStorage,
   loadEditorSession,
   saveEditorSession,
   clearEditorSession,
@@ -33,7 +34,7 @@ import {
 } from './utils';
 import { changeMarkup, listMarkups, onMarkupInk, readMarkup, PDFRef, getPageContentBytes, interpretPage, findTextMatches, textMatchBounds, buildDisplayListIndex, hitTestDisplayList, isSelectableDisplayItem, EditorHistory, captureHistoryEntry, restoreAnnotSnapshot, parseOverlaySnapshot, deleteObject, visualFontSize, resolveRunStyleFlags, transformObject, applyObjectTransform, distributeTextChangeToSegments, segmentAtIndex, createVisualSignature, hitTestSignature, moveSignature, resizeSignature, rotateSignature, setSignatureOpacity, setSignatureLocked, deleteSignature, updateSignature, getSignatureLibrary, DEFAULT_SIGNATURE_SIZE, detectSignatureFieldsOnPage, hitTestSignatureField, createSignatureFieldAtPoint, applySignatureFieldAppearanceAsync, getCertificateManager, signDocumentCryptographic, validateDocumentSignatures, enableLongTermValidation, getLtvStatus, listManagedSignatures, buildRevisionViewer, lockSignaturesAfterSigning, pushRecentSignatureId, orderLibraryByRecent, SIGNATURE_SHORTCUTS } from '@/engine';
 import { listRedactionMarks } from '@/engine/editor/redaction';
-import { restoreHistoryResources } from '@/engine/editing/editor-history';
+import { mapPageIndex, restoreHistoryResources } from '@/engine/editing/editor-history';
 import { uprightPage } from '@/engine/writer/upright-page';
 import type { QuadTree, SelectableItem, EditableObject } from '@/engine';
 import { DEFAULT_TEXT_BOX_STYLE, insertTextBox, layoutTextBox, loadTextBoxFonts, resolveTextBoxStyle, unsupportedTextBoxChars, textBoxCssFamily, unsupportedStandardFontChars, type TextBoxAlign, type TextBoxList, type TextBoxStyle } from '@/engine/editor/text-box';
@@ -55,15 +56,19 @@ import { usePageCanvases } from './hooks/usePageCanvases';
 import { SignatureOverlay } from './components/signatures/SignatureOverlay';
 import { SignatureCreateDialog, type SignatureCreateResult } from './components/signatures/SignatureCreateDialog';
 import { CertificateImportDialog } from './components/signatures/CertificateImportDialog';
+import { WatermarkPanel, type WatermarkSettings } from './components/WatermarkPanel';
 import { WatermarkPreview } from './components/WatermarkPreview';
 import { hitTestDrawnPath, drawnPathBounds } from './drawingHitTest';
 import { watermarkFitScale, watermarkNaturalSize } from '@/lib/watermarkFit';
+import { groupWatermarks, isVisibleWatermark, watermarkKey } from '@/lib/watermarkGroups';
+import { addToBin, shiftBin, takeFromBin, type BinnedPage } from '@/lib/pageBin';
 import { rasterizeTextLine } from '@/lib/complexTextRaster';
 import pako from 'pako';
 import { ConfirmDialogHost, confirmDialog, noticeDialog } from './components/ConfirmDialog';
 import { CompressDialog, type CompressRequest } from './components/CompressDialog';
 import { SignedCompressDialog, type SignedCompressChoice } from './components/SignedCompressDialog';
 import { ThumbnailsSidebar } from './components/ThumbnailsSidebar';
+import { NewPdfDialog } from './components/NewPdfDialog';
 import { FindReplacePanel } from './components/FindReplacePanel';
 import { ExportPanel } from './components/ExportPanel';
 import { FormFieldsLayer } from './components/FormFieldsLayer';
@@ -81,7 +86,7 @@ import { useTextStyleActions, type TextStyleUI } from './hooks/useTextStyleActio
 import { useIsMobile } from './hooks/useIsMobile';
 import { Lotus } from '@/components/art/Doodles';
 import { LostPageIllustration } from '@/components/art/Illustrations';
-import { friendlyPdfError, actionErrorMessage } from '@/lib/pdfErrors';
+import { friendlyPdfError, actionErrorMessage, looksLikePdf } from '@/lib/pdfErrors';
 
 export interface SearchMatch {
   id: string;
@@ -385,6 +390,18 @@ export default function EditorPage() {
   /** The page being worked on; null for the moment it takes to get another page ready. */
   const renderResult = rendered?.page === currentPage ? rendered.result : null;
   const [thumbnails, setThumbnails] = useState<string[]>([]);
+  /** Deleted pages, in document order. The document keeps their objects; downloads leave them out. */
+  const [pageBin, setPageBinState] = useState<BinnedPage<VisualSignature>[]>([]);
+  const pageBinRef = useRef(pageBin);
+  const setPageBin = useCallback((next: BinnedPage<VisualSignature>[]) => {
+    pageBinRef.current = next;
+    setPageBinState(next);
+  }, []);
+  const [newPdfOpen, setNewPdfOpen] = useState(false);
+  const [newPdfBusy, setNewPdfBusy] = useState(false);
+  const [newPdfError, setNewPdfError] = useState<string | null>(null);
+  /** The document is being left: a save still on its way must not bring it back. */
+  const leavingRef = useRef(false);
   const [thumbnailKey, setThumbnailKey] = useState(0);
   const [isGeneratingThumbnails, setIsGeneratingThumbnails] = useState(false);
   /** Per page, the content streams its thumbnail was drawn from (see pageContentStreams). */
@@ -529,15 +546,22 @@ export default function EditorPage() {
   const [watermarkPosition, setWatermarkPosition] = useState<WatermarkPosition>('center');
   const [watermarkMosaic, setWatermarkMosaic] = useState(false);
   const [watermarkLivePreview, setWatermarkLivePreview] = useState(true);
-  const [showApplySuccessModal, setShowApplySuccessModal] = useState(false);
   const [watermarkPageFrom, setWatermarkPageFrom] = useState(1);
   const [watermarkPageTo, setWatermarkPageTo] = useState(1);
+  const [watermarkTab, setWatermarkTab] = useState<'add' | 'remove'>('add');
+  /** Pages the watermark was just added to: its preview would cover the real one. */
+  const [watermarkAddedTo, setWatermarkAddedTo] = useState<number | null>(null);
+  const [detectedWatermarks, setDetectedWatermarks] = useState<DetectedWatermark[] | null>(null);
+  const [selectedWatermarks, setSelectedWatermarks] = useState<string[]>([]);
+  const [isScanningWatermarks, setIsScanningWatermarks] = useState(false);
+  const [watermarksRemoved, setWatermarksRemoved] = useState<{ count: number; undoable: boolean } | null>(null);
   // Watermark the whole document by default (the range follows the page count).
   const [watermarkRangeTotal, setWatermarkRangeTotal] = useState(totalPages);
   if (watermarkRangeTotal !== totalPages) {
     setWatermarkRangeTotal(totalPages);
     setWatermarkPageFrom(1);
     setWatermarkPageTo(Math.max(1, totalPages));
+    setDetectedWatermarks(null);
   }
   const [watermarkLayer, setWatermarkLayer] = useState<'above' | 'below'>('above');
   const [watermarkColor, setWatermarkColor] = useState('#000000');
@@ -547,7 +571,6 @@ export default function EditorPage() {
   const [watermarkImageAlpha, setWatermarkImageAlpha] = useState<{ widthPx: number; heightPx: number; data: Uint8Array; samples: Uint8Array } | null>(null);
   const [watermarkBlendMode, setWatermarkBlendMode] = useState('Normal');
 
-  const [detectedWatermarks, setDetectedWatermarks] = useState<DetectedWatermark[] | null>(null);
   const [isConfirmingRemoval, setIsConfirmingRemoval] = useState(false);
 
   // Display items (images/paths) for selection overlays
@@ -1202,35 +1225,45 @@ export default function EditorPage() {
     return () => window.removeEventListener('beforeunload', handler);
   }, [isDirty]);
 
-  // Debounced IndexedDB session autosave (PDF bytes + overlay JSON)
+  // Session autosave to IndexedDB (PDF bytes + overlay JSON), for a refresh
+  const saveSession = useCallback(async () => {
+    const engine = engineRef.current;
+    if (!doc || !engine || leavingRef.current) return;
+    try {
+      const bin = pageBinRef.current.filter(b => doc.objects.has(`${b.ref.objNum}_${b.ref.genNum}`));
+      const bytes = await getPdfBackend().save(engine.withDeletedPages(doc, bin.map(b => new engine.PDFRef(b.ref.objNum, b.ref.genNum))), 'quick');
+      if (leavingRef.current) return;
+      const copy = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+      await saveEditorSession({
+        bytes: copy,
+        fileName,
+        updatedAt: Date.now(),
+        overlays: {
+          drawnPathsJson: JSON.stringify(drawnPathsRef.current),
+          floatingTextsJson: JSON.stringify(floatingTextsRef.current),
+          floatingImagesJson: JSON.stringify(floatingImagesRef.current),
+          signaturesJson: JSON.stringify(signaturesRef.current),
+          removedImagesJson: JSON.stringify(removedImagesRef.current),
+          pageBinJson: JSON.stringify(bin),
+          currentPage,
+        },
+      });
+      if (!leavingRef.current) await saveRemovedImages(removedImagesRef.current);
+    } catch (e) {
+      console.warn('[Editor] Session autosave failed:', e);
+    }
+  }, [doc, fileName, currentPage]);
+  const savedBinRef = useRef(pageBin);
   useEffect(() => {
-    if (!isDirty || !doc || !engineRef.current || isLoading) return;
+    // A page that was just deleted, or put back, is worth saving right away, downloaded or not.
+    const binChanged = savedBinRef.current !== pageBin;
+    if ((!isDirty && !binChanged) || !doc || !engineRef.current || isLoading) return;
     const timer = setTimeout(() => {
-      void (async () => {
-        try {
-          const bytes = await getPdfBackend().save(doc, 'quick');
-          const copy = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
-          await saveEditorSession({
-            bytes: copy,
-            fileName,
-            updatedAt: Date.now(),
-            overlays: {
-              drawnPathsJson: JSON.stringify(drawnPathsRef.current),
-              floatingTextsJson: JSON.stringify(floatingTextsRef.current),
-              floatingImagesJson: JSON.stringify(floatingImagesRef.current),
-              signaturesJson: JSON.stringify(signaturesRef.current),
-              removedImagesJson: JSON.stringify(removedImagesRef.current),
-              currentPage,
-            },
-          });
-          await saveRemovedImages(removedImagesRef.current);
-        } catch (e) {
-          console.warn('[Editor] Session autosave failed:', e);
-        }
-      })();
-    }, 2500);
+      savedBinRef.current = pageBin;
+      void saveSession();
+    }, binChanged ? 200 : 2500);
     return () => clearTimeout(timer);
-  }, [isDirty, doc, fileName, currentPage, isLoading, drawnPaths, floatingTexts, floatingImages, signatures, removedImages, renderKey]);
+  }, [isDirty, doc, isLoading, saveSession, pageBin, drawnPaths, floatingTexts, floatingImages, signatures, removedImages, renderKey]);
 
   // Caret blinking
   const caretVisibleRef = useRef(true);
@@ -1323,6 +1356,12 @@ export default function EditorPage() {
             const parsed = await getPdfBackend().parse(new Uint8Array(session.bytes));
             if (cancelled) return;
             if (!engine.securityEngine.isEncrypted(parsed)) {
+              // Saving may have renumbered the pages in the bin: the file lists them in the same order.
+              const kept = engine.takeDeletedPages(parsed);
+              const bin = parseOverlaySnapshot<BinnedPage<VisualSignature>[]>(session.overlays?.pageBinJson || '[]');
+              const restored = bin.length === kept.length ? bin.map((b, i) => ({ ...b, ref: { objNum: kept[i].objNum, genNum: kept[i].genNum } })) : [];
+              savedBinRef.current = restored;
+              setPageBin(restored);
               await finishLoad(parsed, engine, {
                 pageIndex: session.overlays?.currentPage ?? 0,
                 overlays: {
@@ -1345,6 +1384,8 @@ export default function EditorPage() {
         await clearRemovedImages();
         setRemovedImages([]);
         removedImagesRef.current = [];
+        savedBinRef.current = [];
+        setPageBin(savedBinRef.current);
         setDrawnPaths([]);
         drawnPathsRef.current = [];
         setFloatingTexts([]);
@@ -1379,7 +1420,7 @@ export default function EditorPage() {
 
     init();
     return () => { cancelled = true; };
-  }, [router]);
+  }, [router, setPageBin]);
 
   const handlePasswordSubmit = useCallback(async (password: string) => {
     const engine = engineRef.current;
@@ -5459,6 +5500,25 @@ export default function EditorPage() {
     setWatermarkImageAlpha(null);
   }, []);
 
+  const changeWatermark = useCallback((c: Partial<WatermarkSettings>) => {
+    setWatermarkAddedTo(null);
+    if (c.type !== undefined) setWatermarkType(c.type);
+    if (c.text !== undefined) setWatermarkText(c.text);
+    if (c.fontName !== undefined) setWatermarkFontName(c.fontName);
+    if (c.color !== undefined) setWatermarkColor(c.color);
+    if (c.shape !== undefined) setWatermarkShapeType(c.shape);
+    if (c.shapeColor !== undefined) setWatermarkShapeColor(c.shapeColor);
+    if (c.opacity !== undefined) setWatermarkOpacity(c.opacity);
+    if (c.rotation !== undefined) setWatermarkRotation(c.rotation);
+    if (c.size !== undefined) setWatermarkSize(c.size);
+    if (c.position !== undefined) setWatermarkPosition(c.position);
+    if (c.tile !== undefined) setWatermarkMosaic(c.tile);
+    if (c.layer !== undefined) setWatermarkLayer(c.layer);
+    if (c.blendMode !== undefined) setWatermarkBlendMode(c.blendMode);
+    if (c.pageFrom !== undefined) setWatermarkPageFrom(c.pageFrom);
+    if (c.pageTo !== undefined) setWatermarkPageTo(c.pageTo);
+  }, []);
+
   const handleApplyWatermark = useCallback(async () => {
     if (!doc || !engineRef.current) return;
     try {
@@ -5496,7 +5556,7 @@ export default function EditorPage() {
         const b = parseInt(watermarkColor.slice(5, 7), 16) / 255;
 
         wm = {
-          id: `wm-${Date.now()}`,
+          id: Date.now().toString(36),
           type: 'text',
           text: watermarkText,
           opacity: watermarkOpacity / 100,
@@ -5535,7 +5595,7 @@ export default function EditorPage() {
         }
 
         wm = {
-          id: `wm-${Date.now()}`,
+          id: Date.now().toString(36),
           type: 'shape',
           shape: watermarkShapeType,
           text: watermarkText,
@@ -5563,7 +5623,7 @@ export default function EditorPage() {
         }
 
         wm = {
-          id: `wm-${Date.now()}`,
+          id: Date.now().toString(36),
           type: 'image',
           // The upload handler always re-encodes the image as JPEG.
           imageBytes: watermarkImageBytes,
@@ -5594,9 +5654,9 @@ export default function EditorPage() {
       }
       setDoc({ ...doc });
       setRenderKey(k => k + 1);
-      setWatermarkLivePreview(false);
+      setWatermarkAddedTo(targets.length);
+      setDetectedWatermarks(null);
       setIsDirty(true);
-      setShowApplySuccessModal(true);
     } catch (e) {
       console.error('[Editor] Apply watermark failed:', e);
       setError(actionErrorMessage('Couldn\'t apply the watermark', e));
@@ -5678,50 +5738,64 @@ export default function EditorPage() {
     refreshSignatureLibrary();
   }, [refreshSignatureLibrary]);
 
-  const handleScanWatermarks = useCallback(() => {
+  const handleScanWatermarks = useCallback(async (scope: 'all' | 'page') => {
     if (!doc || !engineRef.current) return;
+    setIsScanningWatermarks(true);
+    setWatermarksRemoved(null);
+    // Long documents take a moment: let "Looking…" show first.
+    await new Promise(resolve => setTimeout(resolve, 30));
     try {
-      const detections = engineRef.current.detectWatermarks(doc);
-      setDetectedWatermarks(detections);
+      const found = engineRef.current.detectWatermarks(doc)
+        .filter(d => isVisibleWatermark(d) && (scope === 'all' || d.pageIndex === currentPage));
+      const groups = groupWatermarks(found);
+      setDetectedWatermarks(found);
+      setSelectedWatermarks(groups.filter(g => g.sure).map(g => g.key));
+      // Show the first one if there is none on this page.
+      const first = (groups.find(g => g.sure) ?? groups[0])?.pages;
+      if (first && !groups.some(g => g.pages.includes(currentPage))) setCurrentPage(first[0]);
     } catch (e) {
       console.error('[Editor] Scan watermarks failed:', e);
       setError(actionErrorMessage('Couldn\'t look for watermarks', e));
+    } finally {
+      setIsScanningWatermarks(false);
     }
-  }, [doc]);
+  }, [doc, currentPage]);
 
-  const handleConfirmRemoveWatermarks = useCallback(() => {
-    setIsConfirmingRemoval(true);
-  }, []);
+  const foundWatermarks = useMemo(() => detectedWatermarks && groupWatermarks(detectedWatermarks), [detectedWatermarks]);
+  const chosenWatermarks = foundWatermarks?.filter(g => selectedWatermarks.includes(g.key)) ?? [];
+  /** Watermarks in the page content come back with Undo; annotations don't. */
+  const undoableRemoval = chosenWatermarks.length > 0 && chosenWatermarks.every(g => g.undoable);
 
-  /** Repeated backgrounds are taken out of the page content alone, which Undo brings back. */
-  const undoableRemoval = !!detectedWatermarks?.length && detectedWatermarks.every(d => d.metadata.patternName);
-
-  const executeRemoveWatermarks = useCallback(() => {
-    if (!doc || !engineRef.current || !detectedWatermarks) return;
+  const executeRemoveWatermarks = () => {
+    if (!doc || !engineRef.current || chosenWatermarks.length === 0) return;
+    setIsConfirmingRemoval(false);
     try {
-      if (!undoableRemoval) engineRef.current.removeWatermarks(doc, detectedWatermarks);
-      else {
-        const pages = [...new Set(detectedWatermarks.map(d => d.pageIndex))].filter(p => doc.pages[p]);
-        for (const p of pages) if (!historyRef.current.hasPage(p)) pushEditorHistory('baseline', undefined, p);
-        engineRef.current.removeWatermarks(doc, detectedWatermarks);
+      // Looked up again: the pages may have changed since the scan.
+      const targets = engineRef.current.detectWatermarks(doc)
+        .filter(d => isVisibleWatermark(d) && chosenWatermarks.some(g => g.key === watermarkKey(d) && g.pages.includes(d.pageIndex)));
+      const pages = [...new Set(targets.map(d => d.pageIndex))];
+      if (undoableRemoval) for (const p of pages) if (!historyRef.current.hasPage(p)) pushEditorHistory('baseline', undefined, p);
+      const result = engineRef.current.removeWatermarks(doc, targets, { keepResources: undoableRemoval });
+      if (result.removed === 0) {
+        setError('Couldn\'t take that watermark off. Try selecting it on the page and pressing Delete.');
+        return;
+      }
+      if (undoableRemoval) {
         const batchId = `remove-watermark-${Date.now()}`;
         for (const p of pages) pushEditorHistory('remove-watermark', undefined, p, batchId);
       }
       setDoc({ ...doc });
       setRenderKey(k => k + 1);
-      setDetectedWatermarks(null);
-      setIsConfirmingRemoval(false);
+      const rest = detectedWatermarks?.filter(d => !selectedWatermarks.includes(watermarkKey(d))) ?? [];
+      setDetectedWatermarks(rest.length ? rest : null);
+      setSelectedWatermarks([]);
+      setWatermarksRemoved({ count: chosenWatermarks.length, undoable: undoableRemoval });
       setIsDirty(true);
     } catch (e) {
       console.error('[Editor] Remove watermarks failed:', e);
       setError(actionErrorMessage('Couldn\'t remove the watermarks', e));
     }
-  }, [doc, detectedWatermarks, undoableRemoval, pushEditorHistory]);
-
-  const handleCancelScan = useCallback(() => {
-    setDetectedWatermarks(null);
-  }, []);
-
+  };
 
   /** Current edited PDF for Bloom structure conversion (Export → Document convert). */
   const getPdfBytesForConvert = useCallback(async (): Promise<Uint8Array> => {
@@ -5878,7 +5952,7 @@ export default function EditorPage() {
       const edited = editedRef.current || drawnPathsRef.current.length + floatingTextsRef.current.length
         + floatingImagesRef.current.length + signaturesRef.current.length > 0;
       const size = doc.rawBytes?.length || (await getPdfBackend().save(exportDoc, 'optimized')).length;
-      setCompressRequest({ doc: exportDoc, original: edited || !doc.rawBytes?.length ? null : doc.rawBytes, currentSize: size });
+      setCompressRequest({ doc: engineRef.current.withoutDeletedPages(exportDoc), original: edited || !doc.rawBytes?.length ? null : doc.rawBytes, currentSize: size });
     } catch (e) {
       console.error('[Editor] Compression could not start:', e);
       setError(actionErrorMessage('Couldn\'t compress the PDF', e));
@@ -5897,7 +5971,30 @@ export default function EditorPage() {
     setIsDirty(false);
   }, [fileName, compressRequest]);
 
+  /** Another PDF takes this one's place. Reloading starts the editor clean, as from the home page. */
+  const handleNewPdf = useCallback(async (file: File) => {
+    setNewPdfError(null);
+    setNewPdfBusy(true);
+    try {
+      const buffer = await file.arrayBuffer();
+      if (!looksLikePdf(new Uint8Array(buffer, 0, Math.min(1029, buffer.byteLength)))) {
+        setNewPdfError(`"${file.name}" isn't a PDF. Please choose a PDF file.`);
+        setNewPdfBusy(false);
+        return;
+      }
+      leavingRef.current = true;
+      await savePdfToStorage(buffer, file.name);
+      flushSync(() => setIsDirty(false));
+      window.location.reload();
+    } catch (e) {
+      leavingRef.current = false;
+      setNewPdfError(actionErrorMessage('Couldn\'t open the file', e));
+      setNewPdfBusy(false);
+    }
+  }, [setIsDirty]);
+
   const handleClose = useCallback(async () => {
+    leavingRef.current = true;
     await clearEditorSession();
     await clearPdfFromStorage();
     router.push('/');
@@ -5908,11 +6005,22 @@ export default function EditorPage() {
     nextDoc: PDFDocumentData,
     nextCurrentPage?: number,
     pageChange?: Parameters<EditorHistory['applyPageChange']>[0],
+    /** When the page went to the bin, or came out of it. */
+    nextBin?: BinnedPage<VisualSignature>[],
   ) => {
     // Undo entries are keyed by page index: renumber them with the pages.
     if (pageChange) {
       historyRef.current.applyPageChange(pageChange);
       syncTxState();
+      // Signatures lie over a page by number, and go or move with it.
+      const moved = signaturesRef.current.flatMap((sig) => {
+        const pageIndex = mapPageIndex(pageChange, sig.pageIndex);
+        return pageIndex == null ? [] : [{ ...sig, pageIndex }];
+      });
+      signaturesRef.current = moved;
+      setSignatures(moved);
+      setPageBin(nextBin ?? shiftBin(pageBinRef.current, pageChange));
+      setDetectedWatermarks(null);
     }
     setDoc({ ...nextDoc });
     setTotalPages(nextDoc.pages.length);
@@ -5924,7 +6032,7 @@ export default function EditorPage() {
     setIsDirty(true);
     setRenderKey((k) => k + 1);
     setThumbnailKey((k) => k + 1);
-  }, [currentPage, syncTxState]);
+  }, [currentPage, syncTxState, setPageBin]);
 
   const downloadPdfBytes = useCallback((bytes: Uint8Array, name: string) => {
     const blob = new Blob([bytes as unknown as BlobPart], { type: 'application/pdf' });
@@ -5939,18 +6047,52 @@ export default function EditorPage() {
   const handleDeletePage = useCallback((index: number) => {
     if (!doc || !engineRef.current) return;
     try {
+      const { ref } = doc.pages[index];
       engineRef.current.deletePage(doc, index);
+      const bin = addToBin(pageBinRef.current, {
+        id: crypto.randomUUID(),
+        ref: { objNum: ref.objNum, genNum: ref.genNum },
+        number: index + 1,
+        slot: index,
+        thumbnail: thumbnails[index],
+        signatures: signaturesRef.current.filter(sig => sig.pageIndex === index),
+      });
+      // Until they are drawn again, thumbnails must still match their pages.
+      setThumbnails(prev => prev.filter((_, i) => i !== index));
       let nextPage = currentPage;
       if (currentPage === index) {
         nextPage = Math.min(index, doc.pages.length - 1);
       } else if (currentPage > index) {
         nextPage = currentPage - 1;
       }
-      refreshAfterPageOp(doc, nextPage, { kind: 'delete', index });
+      refreshAfterPageOp(doc, nextPage, { kind: 'delete', index }, bin);
     } catch (e) {
       setError(actionErrorMessage('Couldn\'t delete the page', e));
     }
-  }, [doc, currentPage, refreshAfterPageOp]);
+  }, [doc, currentPage, thumbnails, refreshAfterPageOp]);
+
+  const handleRestorePage = useCallback((id: string) => {
+    const engine = engineRef.current;
+    const item = pageBinRef.current.find(b => b.id === id);
+    if (!doc || !engine || !item) return;
+    try {
+      const { slot } = item;
+      engine.restorePage(doc, new engine.PDFRef(item.ref.objNum, item.ref.genNum), slot);
+      setThumbnails(prev => (item.thumbnail ? [...prev.slice(0, slot), item.thumbnail, ...prev.slice(slot)] : prev));
+      refreshAfterPageOp(doc, slot, { kind: 'insert', index: slot, count: 1 }, takeFromBin(pageBinRef.current, id));
+      const back = [...signaturesRef.current, ...item.signatures.map(sig => ({ ...sig, pageIndex: slot }))];
+      signaturesRef.current = back;
+      setSignatures(back);
+    } catch (e) {
+      setError(actionErrorMessage('Couldn\'t bring the page back', e));
+    }
+  }, [doc, refreshAfterPageOp]);
+
+  /** Finish what is being typed or drawn on this page before pages move. */
+  const settlePage = async () => {
+    await settleEdits();
+    await commitDrawingsToPdf();
+  };
 
   const handleRotatePage = useCallback((index: number) => {
     if (!doc || !engineRef.current) return;
@@ -6064,7 +6206,7 @@ export default function EditorPage() {
     if (!doc || doc.pages.length <= 1) return;
     const ok = await confirmDialog({
       title: `Remove page ${currentPage + 1}?`,
-      description: 'The page and everything on it will be removed from this document.',
+      description: 'You can bring it back from the recycle bin.',
       confirmLabel: 'Remove page',
       destructive: true,
     });
@@ -6267,7 +6409,7 @@ export default function EditorPage() {
       },
       confirmDelete: pages => confirmDialog({
         title: pages.length === 1 ? `Delete page ${pages[0]}?` : `Delete ${pages.length} pages?`,
-        description: `The AI wants to delete ${pages.length === 1 ? 'this page' : `pages ${pages.join(', ')}`}. This can't be undone.`,
+        description: `The AI wants to delete ${pages.length === 1 ? 'this page' : `pages ${pages.join(', ')}`}. You can bring ${pages.length === 1 ? 'it' : 'them'} back from the recycle bin.`,
         confirmLabel: 'Delete',
         destructive: true,
       }),
@@ -6717,6 +6859,9 @@ export default function EditorPage() {
     );
   }
 
+  // Cleaning the document of hidden data takes deleted pages with it.
+  const binnedPages = pageBin.filter(b => doc?.objects.has(`${b.ref.objNum}_${b.ref.genNum}`));
+
   // ── Main editor UI ──
   return (
     <div className="flex flex-col h-screen font-sans bg-surface text-app selection:bg-primary/30 overflow-hidden">
@@ -6748,6 +6893,7 @@ export default function EditorPage() {
           replacingEmbeddedImageRef.current = null;
           fileInputRef.current?.click();
         }}
+        onNewPdf={() => { setNewPdfError(null); void settleEdits().then(() => setNewPdfOpen(true)); }}
         isPanelOpen={isPanelOpen}
         onTogglePanel={() => setIsPanelOpen(!isPanelOpen)}
         isMobile={isMobile}
@@ -6767,7 +6913,10 @@ export default function EditorPage() {
             onPageSelect={(i) => {
               void goToPage(i);
             }}
-            onDeletePage={(...args) => void settleEdits().then(() => handleDeletePage(...args))}
+            onDeletePage={(...args) => void settlePage().then(() => handleDeletePage(...args))}
+            bin={binnedPages}
+            onRestorePage={(id) => void settlePage().then(() => handleRestorePage(id))}
+            onEmptyBin={() => setPageBin([])}
             onInsertBlankPage={(...args) => void settleEdits().then(() => handleInsertBlankPage(...args))}
             onInsertPdf={(...args) => void settleEdits().then(() => handleInsertPdf(...args))}
             onRotatePage={(...args) => void settleEdits().then(() => handleRotatePage(...args))}
@@ -6775,7 +6924,7 @@ export default function EditorPage() {
             onMergePdf={(...args) => void settleEdits().then(() => handleMergePdf(...args))}
             onSplitCurrentPage={handleSplitCurrentPage}
             onSplitAllPages={handleSplitAllPages}
-            onRemoveCurrentPage={(...args) => void settleEdits().then(() => handleRemoveCurrentPage(...args))}
+            onRemoveCurrentPage={(...args) => void settlePage().then(() => handleRemoveCurrentPage(...args))}
           />
           </div>
         )}
@@ -6944,7 +7093,7 @@ export default function EditorPage() {
 
             {/* DOM overlays for FloatingText */}
             {/* Preview only on pages the watermark will be applied to (BE-314). */}
-            {activeTool === 'watermark' && watermarkLivePreview &&
+            {activeTool === 'watermark' && watermarkTab === 'add' && watermarkLivePreview && watermarkAddedTo === null &&
               currentPage + 1 >= watermarkPageFrom && currentPage + 1 <= watermarkPageTo && (
               <WatermarkPreview
                 doc={doc}
@@ -6968,7 +7117,7 @@ export default function EditorPage() {
             )}
 
             {/* Detected watermarks dotted boxes */}
-            {activeTool === 'watermark' && detectedWatermarks?.filter(d => d.pageIndex === currentPage).map(dw =>
+            {activeTool === 'watermark' && watermarkTab === 'remove' && detectedWatermarks?.filter(d => d.pageIndex === currentPage).map(dw =>
               dw.positions.map((pos, i) => {
                 const { cssX, cssY } = pdfToCanvas(
                   pos.x,
@@ -6985,7 +7134,8 @@ export default function EditorPage() {
                 return (
                   <div
                     key={`det-${dw.id}-${i}`}
-                    className="absolute border-2 border-red-500 border-dashed bg-red-500/20 rounded z-50 pointer-events-none animate-in fade-in zoom-in duration-200"
+                    data-testid="found-watermark"
+                    className={`absolute border-2 border-dashed ${selectedWatermarks.includes(watermarkKey(dw)) ? 'border-red-500 bg-red-500/20' : 'border-muted-foreground/60'} rounded z-50 pointer-events-none animate-in fade-in zoom-in duration-200`}
                     style={{
                       left: cssX,
                       top: cssY,
@@ -7998,47 +8148,38 @@ export default function EditorPage() {
           } : null}
           onAddTableRow={handleAddTableRow}
           onAddTableColumn={handleAddTableColumn}
-          watermarkType={watermarkType}
-          setWatermarkType={setWatermarkType}
-          watermarkShapeType={watermarkShapeType}
-          setWatermarkShapeType={setWatermarkShapeType}
-          watermarkShapeColor={watermarkShapeColor}
-          setWatermarkShapeColor={setWatermarkShapeColor}
-          watermarkImageFile={watermarkImageFile}
-          onWatermarkImageUpload={handleWatermarkImageUpload}
-          onWatermarkImageClear={handleWatermarkImageClear}
-          watermarkText={watermarkText}
-          setWatermarkText={setWatermarkText}
-          watermarkFontName={watermarkFontName}
-          setWatermarkFontName={setWatermarkFontName}
-          watermarkOpacity={watermarkOpacity}
-          setWatermarkOpacity={setWatermarkOpacity}
-          watermarkRotation={watermarkRotation}
-          setWatermarkRotation={setWatermarkRotation}
-          watermarkSize={watermarkSize}
-          setWatermarkSize={setWatermarkSize}
-          watermarkPosition={watermarkPosition}
-          setWatermarkPosition={setWatermarkPosition}
-          watermarkBlendMode={watermarkBlendMode}
-          setWatermarkBlendMode={setWatermarkBlendMode}
-          watermarkMosaic={watermarkMosaic}
-          setWatermarkMosaic={setWatermarkMosaic}
-          watermarkPageFrom={watermarkPageFrom}
-          setWatermarkPageFrom={setWatermarkPageFrom}
-          watermarkPageTo={watermarkPageTo}
-          setWatermarkPageTo={setWatermarkPageTo}
-          watermarkLayer={watermarkLayer}
-          setWatermarkLayer={setWatermarkLayer}
-          watermarkColor={watermarkColor}
-          setWatermarkColor={setWatermarkColor}
-          watermarkLivePreview={watermarkLivePreview}
-          setWatermarkLivePreview={setWatermarkLivePreview}
-          onApplyWatermark={handleApplyWatermark}
-          hasScannedWatermarks={detectedWatermarks !== null}
-          detectedWatermarksCount={detectedWatermarks?.length}
-          onScanWatermarks={handleScanWatermarks}
-          onRemoveWatermarks={handleConfirmRemoveWatermarks}
-          onCancelScan={handleCancelScan}
+          watermarkPanel={activeTool === 'watermark' && (
+            <WatermarkPanel
+              tab={watermarkTab}
+              onTabChange={(tab) => { setWatermarkTab(tab); setWatermarkAddedTo(null); setWatermarksRemoved(null); }}
+              totalPages={totalPages}
+              currentPage={currentPage}
+              settings={{
+                type: watermarkType, text: watermarkText, fontName: watermarkFontName, color: watermarkColor,
+                shape: watermarkShapeType, shapeColor: watermarkShapeColor, opacity: watermarkOpacity, rotation: watermarkRotation,
+                size: watermarkSize, position: watermarkPosition, tile: watermarkMosaic, layer: watermarkLayer, blendMode: watermarkBlendMode,
+                pageFrom: watermarkPageFrom, pageTo: watermarkPageTo,
+              }}
+              onChange={changeWatermark}
+              imageFile={watermarkImageFile}
+              onImageUpload={(e) => { setWatermarkAddedTo(null); handleWatermarkImageUpload(e); }}
+              onImageClear={handleWatermarkImageClear}
+              livePreview={watermarkLivePreview}
+              onLivePreviewChange={setWatermarkLivePreview}
+              addedTo={watermarkAddedTo}
+              onAdd={() => void handleApplyWatermark()}
+              onAddAnother={() => setWatermarkAddedTo(null)}
+              scanning={isScanningWatermarks}
+              found={foundWatermarks}
+              selected={selectedWatermarks}
+              onSelect={setSelectedWatermarks}
+              onScan={(scope) => void handleScanWatermarks(scope)}
+              onRemove={() => { if (undoableRemoval) executeRemoveWatermarks(); else setIsConfirmingRemoval(true); }}
+              removed={watermarksRemoved}
+              onGoToPage={setCurrentPage}
+              onPickByHand={() => setActiveTool('select')}
+            />
+          )}
           // Signature tool
           signatureLibraryEntries={signatureLibraryEntries}
           activeLibraryId={activeLibraryId}
@@ -8091,7 +8232,10 @@ export default function EditorPage() {
               void goToPage(i);
               setShowMobileThumbnails(false);
             }}
-            onDeletePage={(...args) => void settleEdits().then(() => handleDeletePage(...args))}
+            onDeletePage={(...args) => void settlePage().then(() => handleDeletePage(...args))}
+            bin={binnedPages}
+            onRestorePage={(id) => void settlePage().then(() => handleRestorePage(id))}
+            onEmptyBin={() => setPageBin([])}
             onInsertBlankPage={(...args) => void settleEdits().then(() => handleInsertBlankPage(...args))}
             onInsertPdf={(...args) => void settleEdits().then(() => handleInsertPdf(...args))}
             onRotatePage={(...args) => void settleEdits().then(() => handleRotatePage(...args))}
@@ -8099,7 +8243,7 @@ export default function EditorPage() {
             onMergePdf={(...args) => void settleEdits().then(() => handleMergePdf(...args))}
             onSplitCurrentPage={handleSplitCurrentPage}
             onSplitAllPages={handleSplitAllPages}
-            onRemoveCurrentPage={(...args) => void settleEdits().then(() => handleRemoveCurrentPage(...args))}
+            onRemoveCurrentPage={(...args) => void settlePage().then(() => handleRemoveCurrentPage(...args))}
             isMobile={true}
             onClose={() => setShowMobileThumbnails(false)}
           />
@@ -8120,7 +8264,7 @@ export default function EditorPage() {
           <div role="dialog" aria-label="Remove watermarks" className="bg-popover border border-border rounded-2xl p-6 shadow-2xl max-w-sm w-full animate-scale-in">
             <h3 className="text-foreground font-bold text-lg mb-2">Remove watermarks</h3>
             <p className="text-muted-foreground text-sm mb-6">
-              Do you really want to remove the detected watermarks from this document? {undoableRemoval ? 'You can bring them back with Undo.' : 'This action cannot be undone.'}
+              This also removes stamps that Undo can’t bring back. Your original file stays as it is.
             </p>
             <div className="flex gap-3 justify-end">
               <button
@@ -8140,23 +8284,18 @@ export default function EditorPage() {
         </div>
       )}
 
-      {showApplySuccessModal && (
-        <div className="fixed inset-0 z-50 bg-[var(--scrim)] backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
-          <div role="dialog" aria-label="Watermark applied" className="bg-popover border border-border rounded-2xl p-6 shadow-2xl max-w-sm w-full text-center animate-scale-in">
-            <h3 className="text-foreground font-bold text-lg mb-4">Watermark applied</h3>
-            <p className="text-muted-foreground text-sm mb-6 leading-relaxed">
-              The watermark has been applied and Live Preview is off. To add another watermark, turn Live Preview back on.
-            </p>
-            <button
-              onClick={() => setShowApplySuccessModal(false)}
-              className="w-full h-11 px-4 rounded-xl font-bold text-sm bg-primary hover:brightness-105 text-primary-foreground shadow-[0_6px_20px_-6px_rgba(232,96,122,0.6)] transition-all"
-            >
-              Okay
-            </button>
-          </div>
-        </div>
-      )}
-
+      <NewPdfDialog
+        open={newPdfOpen}
+        onOpenChange={setNewPdfOpen}
+        fileName={fileName}
+        isDirty={isDirty}
+        binnedPages={binnedPages.length}
+        isSaving={isSaving}
+        isOpening={newPdfBusy}
+        error={newPdfError}
+        onDownload={() => void handleDownload()}
+        onFile={(file) => void handleNewPdf(file)}
+      />
       <SignatureCreateDialog
         open={signatureCreateOpen}
         onOpenChange={setSignatureCreateOpen}

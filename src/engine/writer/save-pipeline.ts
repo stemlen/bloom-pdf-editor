@@ -6,6 +6,7 @@ import type { PDFDocumentData, PDFObject } from '../types';
 import { serializeDocument } from './serializer';
 import { saveIncremental } from './incremental-writer';
 import { garbageCollect, rootsFromTrailer, deduplicateStreams, applyRefMap } from '../optimize';
+import { withoutDeletedPages } from './page-operations';
 import { needsWriteEncryption } from '../security/encryption/write-encryption';
 
 /**
@@ -38,6 +39,7 @@ export async function saveQuick(
  * Optimized save: garbage-collect unreachable objects, dedupe streams, full serialize.
  */
 export async function saveOptimized(doc: PDFDocumentData): Promise<Uint8Array> {
+  doc = withoutDeletedPages(doc);
   let objectsToSerialize = doc.objects;
   try {
     const extraRoots: import('../types').PDFRef[] = [];

@@ -85,11 +85,11 @@ function gridTable(hs: HRule[], vs: VRule[], model: PageModel, earlier: FoundTab
   const slack = (a: number, b: number) => Math.min(1, (b - a) * 0.1);
   const hEdge = (r: number, c: number): Border | undefined => {
     const on = hs.filter(h => Math.abs(h.y - ys[r]) < TOL && h.x1 > xs[c] && h.x0 < xs[c + 1]);
-    return coverage(xs[c], xs[c + 1], on.map(h => [h.x0 - slack(xs[c], xs[c + 1]), h.x1 + slack(xs[c], xs[c + 1])])) > 0.6 ? strongest(on) : undefined;
+    return coverage(xs[c], xs[c + 1], on.map(h => [h.x0 - slack(xs[c], xs[c + 1]), h.x1 + slack(xs[c], xs[c + 1])])) > 0.6 ? strongest(on, dashes(on.map(h => [h.x0, h.x1]))) : undefined;
   };
   const vEdge = (r: number, c: number): Border | undefined => {
     const on = vs.filter(v => Math.abs(v.x - xs[c]) < TOL && v.y1 > ys[r] && v.y0 < ys[r + 1]);
-    return coverage(ys[r], ys[r + 1], on.map(v => [v.y0 - slack(ys[r], ys[r + 1]), v.y1 + slack(ys[r], ys[r + 1])])) > 0.6 ? strongest(on) : undefined;
+    return coverage(ys[r], ys[r + 1], on.map(v => [v.y0 - slack(ys[r], ys[r + 1]), v.y1 + slack(ys[r], ys[r + 1])])) > 0.6 ? strongest(on, dashes(on.map(v => [v.y0, v.y1]))) : undefined;
   };
   const H = Array.from({ length: ny + 1 }, (_, r) => Array.from({ length: nx }, (_, c) => hEdge(r, c)));
   const V = Array.from({ length: ny }, (_, r) => Array.from({ length: nx + 1 }, (_, c) => vEdge(r, c)));
@@ -169,10 +169,17 @@ function gridTable(hs: HRule[], vs: VRule[], model: PageModel, earlier: FoundTab
   return { table: { kind: 'table', xs, ys, cells }, rows: used };
 }
 
-const strongest = (rules: Array<{ w: number; color: string; id: number }>): Border | undefined => {
+/** Many short bits with gaps between them. */
+function dashes(parts: Array<[number, number]>): boolean {
+  if (parts.length < 6) return false;
+  const sorted = [...parts].sort((a, b) => a[0] - b[0]);
+  return sorted.filter(([a], i) => i > 0 && a - sorted[i - 1][1] > 0.2).length >= sorted.length * 0.8 - 1;
+}
+
+const strongest = (rules: Array<{ w: number; color: string; id: number }>, dashed = false): Border | undefined => {
   // Of lines equally thick, the one drawn last is the one you see.
   const r = [...rules].sort((a, b) => (Math.abs(a.w - b.w) > 0.1 ? b.w - a.w : b.id - a.id))[0];
-  return r && { w: r.w, color: r.color };
+  return r && { w: r.w, color: r.color, ...(dashed ? { dashed } : {}) };
 };
 
 /** Settle doubtful cells by the way their column is set. */

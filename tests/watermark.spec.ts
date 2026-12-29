@@ -1,15 +1,21 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import type { PDFRawStream } from "pdf-lib";
 import { downloadPdf, fx, openInEditor, pageContent, pageImages, pdfDoc, pdfText, pickTool, trackErrors } from "./helpers";
 import { inkIn, renderWithPdfJs } from "./pdfjs-render";
+
+const addButton = (page: Page) => page.getByRole("button", { name: /^Add to (the page|\d+ pages?)$/ });
+async function scan(page: Page) {
+  await page.getByRole("tab", { name: "Remove watermark" }).click();
+  await page.getByRole("button", { name: "Scan for watermarks" }).click();
+}
 
 test("a Hindi text watermark is drawn shaped, not as mojibake", async ({ page }) => {
   const errors = trackErrors(page);
   await openInEditor(page, fx("hindi-letter.pdf"));
   await pickTool(page, "watermark");
   await page.getByLabel("Watermark text").fill("गोपनीय");
-  await page.getByRole("button", { name: "Add watermark" }).click();
-  await page.getByRole("button", { name: "Okay" }).click();
+  await addButton(page).click();
+  await expect(page.getByRole("status").filter({ hasText: "Watermark added to" })).toBeVisible();
   const { bytes } = await downloadPdf(page);
   const content = await pageContent(bytes, 0);
   // UTF-8 bytes of "गोपनीय" read as WinAnsi.
@@ -22,9 +28,9 @@ test("a Hindi text watermark is drawn shaped, not as mojibake", async ({ page })
   expect(inkIn(rendered, c)).toBeGreaterThan(0.01);
 
   // It can be found and removed like any other watermark.
-  await page.getByRole("button", { name: "Scan for Watermarks" }).click();
-  await page.getByRole("button", { name: "Remove Selected" }).click();
-  await page.getByRole("button", { name: "Yes, Remove" }).click();
+  await scan(page);
+  await page.getByRole("button", { name: "Remove 1 watermark" }).click();
+  await expect(page.getByText("1 watermark removed.")).toBeVisible();
   const removed = await downloadPdf(page);
   expect(await pageContent(removed.bytes, 0)).not.toMatch(/\/ImWM_\S+ Do/);
   expect(errors).toEqual([]);
@@ -39,24 +45,24 @@ test("apply a text watermark to every page, then scan and remove it", async ({ p
   const plain = await next();
   await pickTool(page, "watermark");
   await page.getByLabel("Watermark text").fill("CONFIDENTIAL");
+  await page.getByText("More options").click();
   const preview = page.getByRole("switch", { name: "Live preview" });
   await expect(preview).toHaveAttribute("aria-checked", "true");
   await expect(page.getByTestId("page-canvas").getByText("CONFIDENTIAL").first()).toBeVisible();
   await preview.click();
   await expect(page.getByTestId("page-canvas").getByText("CONFIDENTIAL")).toHaveCount(0);
-  await page.getByRole("button", { name: "Add watermark" }).click();
-  await expect(page.getByRole("dialog", { name: "Watermark applied" })).toBeVisible();
-  await page.getByRole("button", { name: "Okay" }).click();
+  await addButton(page).click();
+  await expect(page.getByRole("status").filter({ hasText: "Watermark added to" })).toBeVisible();
 
   let { bytes } = await downloadPdf(page);
   expect((await pdfText(bytes)).match(/CONFIDENTIAL/g)?.length).toBe(3);
   await expect.poll(next).not.toBe(plain);
 
-  await page.getByRole("button", { name: "Scan for Watermarks" }).click();
-  await page.getByRole("button", { name: "Remove Selected" }).click();
-  await page.getByRole("button", { name: "Yes, Remove" }).click();
+  await scan(page);
+  await page.getByRole("button", { name: "Remove 1 watermark" }).click();
+  await expect(page.getByText("1 watermark removed.")).toBeVisible();
   ({ bytes } = await downloadPdf(page));
-  expect((await pdfText(bytes)).match(/CONFIDENTIAL/g)?.length ?? 0).toBeLessThan(3);
+  expect((await pdfText(bytes)).match(/CONFIDENTIAL/g)?.length ?? 0).toBe(0);
   await expect.poll(next).toBe(plain);
   expect(errors).toEqual([]);
 });
@@ -64,13 +70,13 @@ test("apply a text watermark to every page, then scan and remove it", async ({ p
 test("apply an image watermark", async ({ page }) => {
   await openInEditor(page);
   await pickTool(page, "watermark");
-  await page.getByRole("button", { name: "Image", exact: true }).click();
+  await page.getByRole("radio", { name: "Image" }).click();
   const chooser = page.waitForEvent("filechooser");
-  await page.getByTestId("options-panel").getByRole("button", { name: "Add image" }).click();
+  await page.getByTestId("options-panel").getByRole("button", { name: "Choose an image" }).click();
   await (await chooser).setFiles(fx("small.png"));
-  await expect(page.getByText("Loaded: small.png")).toBeVisible();
-  await page.getByRole("button", { name: "Add watermark" }).click();
-  await page.getByRole("button", { name: "Okay" }).click();
+  await expect(page.getByTestId("options-panel").getByText("small.png")).toBeVisible();
+  await addButton(page).click();
+  await expect(page.getByRole("status").filter({ hasText: "Watermark added to" })).toBeVisible();
   const { bytes } = await downloadPdf(page);
   // Page 3 had no images before.
   expect((await pageImages(bytes, 2)).length).toBeGreaterThan(0);
@@ -79,13 +85,13 @@ test("apply an image watermark", async ({ page }) => {
 test("an image watermark keeps its pixel size and PNG transparency", async ({ page }) => {
   await openInEditor(page);
   await pickTool(page, "watermark");
-  await page.getByRole("button", { name: "Image", exact: true }).click();
+  await page.getByRole("radio", { name: "Image" }).click();
   const chooser = page.waitForEvent("filechooser");
-  await page.getByTestId("options-panel").getByRole("button", { name: "Add image" }).click();
+  await page.getByTestId("options-panel").getByRole("button", { name: "Choose an image" }).click();
   await (await chooser).setFiles(fx("signature.png"));
-  await expect(page.getByText("Loaded: signature.png")).toBeVisible();
-  await page.getByRole("button", { name: "Add watermark" }).click();
-  await page.getByRole("button", { name: "Okay" }).click();
+  await expect(page.getByTestId("options-panel").getByText("signature.png")).toBeVisible();
+  await addButton(page).click();
+  await expect(page.getByRole("status").filter({ hasText: "Watermark added to" })).toBeVisible();
   const { bytes } = await downloadPdf(page);
   const { PDFName, PDFDict } = await import("pdf-lib");
   const pdf = await pdfDoc(bytes);
@@ -112,10 +118,10 @@ test("a logo repeated behind the pages is found, removed and brought back by Und
   await expect.poll(() => colorAt(50, 790)).not.toBe("255,255,255");
   const dot = await colorAt(61, 601);
   await pickTool(page, "watermark");
-  await page.getByRole("button", { name: "Scan for Watermarks" }).click();
-  await page.getByRole("button", { name: "Remove Selected" }).click();
-  await expect(page.getByText("You can bring them back with Undo.")).toBeVisible();
-  await page.getByRole("button", { name: "Yes, Remove" }).click();
+  await scan(page);
+  await expect(page.getByTestId("found-watermark").first()).toBeVisible();
+  await page.getByRole("button", { name: "Remove 1 watermark" }).click();
+  await expect(page.getByText("You can bring it back with Undo.")).toBeVisible();
   await expect.poll(() => colorAt(50, 790)).toBe("255,255,255");
   expect(await colorAt(61, 601)).toBe(dot);
   expect(await colorAt(80, 520)).toBe("0,0,0");
@@ -132,4 +138,62 @@ test("a logo repeated behind the pages is found, removed and brought back by Und
   expect(await pageContent(undone, 0)).toMatch(/535 782 re f Q/);
   expect(await pageContent(undone, 1)).toMatch(/535 782 re B Q/);
   expect(errors).toEqual([]);
+});
+
+test("the two tabs keep to themselves, and only the ticked watermark goes", async ({ page }) => {
+  const errors = trackErrors(page);
+  await openInEditor(page);
+  await pickTool(page, "watermark");
+  const panel = page.getByTestId("options-panel");
+  const canvas = page.getByTestId("page-canvas");
+  await expect(page.getByRole("tab", { name: "Add watermark" })).toHaveAttribute("aria-selected", "true");
+
+  // One on page 2 only, one on every page.
+  await panel.getByLabel("Watermark text").fill("OLD DRAFT");
+  await expect(canvas.getByText("OLD DRAFT").first()).toBeVisible();
+  await panel.getByRole("radio", { name: "One page" }).click();
+  await panel.getByRole("spinbutton", { name: "Page" }).fill("2");
+  await panel.getByRole("button", { name: "Add to 1 page" }).click();
+  await panel.getByRole("button", { name: "Add another" }).click();
+  await panel.getByLabel("Watermark text").fill("KEEP ME");
+  await panel.getByRole("radio", { name: "Top center" }).click();
+  await panel.getByRole("radio", { name: "All 3" }).click();
+  await panel.getByRole("button", { name: "Add to 3 pages" }).click();
+  await panel.getByRole("button", { name: "Add another" }).click();
+  await expect(canvas.getByText("KEEP ME").first()).toBeVisible();
+
+  // The other tab has its own controls and no preview over the page.
+  await page.getByRole("tab", { name: "Remove watermark" }).click();
+  await expect(canvas.getByText("KEEP ME")).toHaveCount(0);
+  await expect(panel.getByLabel("Watermark text")).toHaveCount(0);
+  await panel.getByRole("button", { name: "Scan for watermarks" }).click();
+  await expect(panel.getByText("2 watermarks found")).toBeVisible();
+  await expect(panel.getByText("Text · All 3 pages")).toBeVisible();
+  await expect(panel.getByText("Text · Page 2")).toBeVisible();
+  await panel.getByRole("button", { name: "Show on page 2" }).click();
+  await expect(page.getByTestId("found-watermark")).toHaveCount(2);
+
+  await panel.getByRole("button", { name: "Select none" }).click();
+  await expect(panel.getByRole("button", { name: "Tick what to remove" })).toBeDisabled();
+  await panel.getByRole("checkbox", { name: /OLD DRAFT/ }).check();
+  await panel.getByRole("button", { name: "Remove 1 watermark" }).click();
+  await expect(panel.getByText("1 watermark found")).toBeVisible();
+  let text = await pdfText((await downloadPdf(page)).bytes);
+  expect(text).not.toContain("OLD DRAFT");
+  expect(text.match(/KEEP ME/g)?.length).toBe(3);
+
+  await page.getByRole("button", { name: "Undo" }).first().click();
+  await expect.poll(async () => pdfText((await downloadPdf(page)).bytes)).toContain("OLD DRAFT");
+  text = await pdfText((await downloadPdf(page)).bytes);
+  expect(text.match(/KEEP ME/g)?.length).toBe(3);
+  expect(errors).toEqual([]);
+});
+
+test("a page without a watermark says so and offers picking by hand", async ({ page }) => {
+  await openInEditor(page);
+  await pickTool(page, "watermark");
+  await scan(page);
+  await expect(page.getByText("No watermark found")).toBeVisible();
+  await page.getByRole("button", { name: "Select it on the page" }).click();
+  await expect(page.locator('button[data-tool="select"]').first()).toHaveAttribute("aria-pressed", "true");
 });

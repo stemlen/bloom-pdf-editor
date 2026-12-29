@@ -8,6 +8,8 @@
 
 import type { PDFDocumentData } from '../../types';
 import { collectPage, makeRow } from './collect';
+import { otherName } from './fonts';
+import { boxedLabels, dashedLines, drawnFrames, picturesInCells } from './labels';
 import { layoutPage } from './layout';
 import type {
   Align, Block, Box, Drawing, ListInfo, Media, PageModel, Para, Picture, Region, Row, Shape, Table,
@@ -75,7 +77,10 @@ function writeDocx(models: PageModel[], title: string): Uint8Array {
   const laid = models.map((model, i) => {
     const m = margins[i];
     const box = { left: m.left, right: model.width - m.right };
-    const regions = layoutPage(model, ruledTables(model), box);
+    const tables = ruledTables(model);
+    picturesInCells(model, tables.map(t => t.table));
+    boxedLabels(model);
+    const regions = layoutPage(model, tables, box);
     openLastRow(model, regions, model.height - m.bottom);
     if (regions.length === 0) regions.push({ columns: [{ box, blocks: [] }], top: m.top, bottom: m.top });
     return regions;
@@ -158,7 +163,7 @@ function writeDocx(models: PageModel[], title: string): Uint8Array {
     if (nodes.length === from) nodes.push(spacer(1, breakPage));
     const host = nodes.slice(from).find((n): n is Extract<Node, { kind: 'p' }> => n.kind === 'p');
     if (drawings.length === 0) return;
-    const lead = drawings.map((d, z) => drawingRun(d, z + 1, ctx)).join('');
+    const lead = drawings.map((d, z) => drawingRun(d, z + 1, ctx, boxText(d, ctx, lists))).join('');
     if (host) host.extras.lead = lead + (host.extras.lead ?? '');
     else {
       const p = spacer(1);
@@ -212,7 +217,7 @@ function openLastRow(model: PageModel, regions: Region[], bottom: number): void 
   const { xs, ys, cells } = block;
   const row = ys.length - 2;
   const last = cells.filter(c => c.row + c.rowSpan - 1 >= row);
-  if (row < 1 || ys[row + 1] <= bottom - 1 || ys[row] > bottom || last.some(c => c.row !== row || c.paras.length > 0)) return;
+  if (row < 1 || ys[row + 1] <= bottom - 1 || ys[row] > bottom || last.some(c => c.row !== row || c.paras.length > 0 || c.pictures)) return;
   const id = Math.max(0, ...model.fills.map(f => f.id), ...model.hRules.map(r => r.id), ...model.vRules.map(r => r.id)) + 1;
   for (const c of last) {
     const [x0, x1, y0, y1] = [xs[c.col], xs[c.col + c.colSpan], ys[row], ys[row + 1]];
@@ -293,6 +298,17 @@ function writeBlocks(
   return cursor;
 }
 
+/** Paragraphs of a shape's own text, measured from its top. */
+function boxText(d: Drawing, ctx: PartContext, lists: Numbering): string {
+  if (d.kind !== 'shape' || !d.text) return '';
+  let cursor = d.y;
+  return d.text.map((p) => {
+    const { line, before } = fitLine(p, cursor, d.y + d.h);
+    cursor += before + line * p.lines;
+    return paraXml(p, { before, after: 0, line, numId: p.list && lists.idFor(p.list) }, ctx);
+  }).join('');
+}
+
 function picturePara(p: Picture, box: Box): Para {
   const off = (p.x + p.w / 2) - (box.left + box.right) / 2;
   const align: Align = Math.abs(off) < 2 && p.x - box.left > 4 ? 'center' : 'left';
@@ -325,11 +341,22 @@ function tableXml(t: Table, box: Box, ctx: PartContext, lists: Numbering): strin
       if (first) {
         let cursor = t.ys[r] + (b.top ? b.top.w / 2 : 0);
         const bottom = t.ys[cell.row + cell.rowSpan] - (b.bottom ? b.bottom.w / 2 : 0);
+        const pictures = [...(cell.pictures ?? [])].sort((p, q) => p.y - q.y);
+        const place = (above: number) => {
+          while (pictures.length && pictures[0].y < above) {
+            const p = pictures.shift()!;
+            const before = Math.max(0, p.y - cursor);
+            content += paraXml(picturePara(p, { left: t.xs[c], right: t.xs[c + cell.colSpan] }), { before, after: 0, line: 0 }, ctx, inlinePicture(p, ctx));
+            cursor += before + p.h + 0.3;
+          }
+        };
         for (const p of cell.paras) {
+          place(p.first);
           const { line, before } = fitLine(p, cursor, bottom);
           content += paraXml(p, { before, after: 0, line, numId: p.list && lists.idFor(p.list) }, ctx);
           cursor += before + line * p.lines;
         }
+        place(Infinity);
       }
       out += `<w:tc><w:tcPr>${pr}</w:tcPr>${content || paraXml(null, { before: 0, after: 0, line: 1 }, ctx)}</w:tc>`;
       c += cell.colSpan;
@@ -356,21 +383,19 @@ function freeDrawings(m: Running & { sideTexts?: PageModel['sideTexts']; width?:
     const [y0, y1] = [touch(f.y, hs, f.x, f.x + f.w), touch(f.y + f.h, hs, f.x, f.x + f.w)];
     rect(x0, y0, x1 - x0, y1 - y0, f.color, f.alpha, f.id);
   }
-  // Four lines drawn as one box stay one box.
   const boxed = new Set<unknown>();
-  for (const id of new Set(m.hRules.map(h => h.id))) {
-    const [hs, vs] = [m.hRules.filter(h => h.id === id), m.vRules.filter(v => v.id === id)];
-    if (hs.length !== 2 || vs.length !== 2) continue;
-    const [top, bottom] = hs.sort((a, b) => a.y - b.y);
-    const [left, right] = vs.sort((a, b) => a.x - b.x);
-    const same = (a: number, b: number) => Math.abs(a - b) < 0.5;
-    if (![top, bottom].every(h => same(h.x0, left.x) && same(h.x1, right.x)) || ![left, right].every(v => same(v.y0, top.y) && same(v.y1, bottom.y))) continue;
-    if ([bottom, left, right].some(r => r.color !== top.color || !same(r.w, top.w))) continue;
-    [top, bottom, left, right].forEach(r => boxed.add(r));
-    items.push({ id, d: { kind: 'shape', x: left.x, y: top.y, w: right.x - left.x, h: bottom.y - top.y, fillAlpha: 1, stroke: top.color, strokeWidth: top.w, id } });
+  for (const { x, y, w, h, rules, stroke, strokeWidth, id } of drawnFrames(m)) {
+    rules.forEach(r => boxed.add(r));
+    items.push({ id, d: { kind: 'shape', x, y, w, h, fillAlpha: 1, stroke, strokeWidth, id } });
   }
-  for (const h of m.hRules) if (!boxed.has(h)) rect(h.x0, h.y - h.w / 2, h.x1 - h.x0, h.w, h.color, 1, h.id);
-  for (const v of m.vRules) if (!boxed.has(v)) rect(v.x - v.w / 2, v.y0, v.w, v.y1 - v.y0, v.color, 1, v.id);
+  const across = dashedLines(m.hRules.filter(h => !boxed.has(h)), h => h.x0, h => h.x1, h => h.y);
+  const down = dashedLines(m.vRules.filter(v => !boxed.has(v)), v => v.y0, v => v.y1, v => v.x);
+  const dashed = (r: { w: number; color: string; id: number }, dash: [number, number], x: number, y: number, w: number, h: number) =>
+    items.push({ id: r.id, d: { kind: 'shape', x, y, w, h, fillAlpha: 1, stroke: r.color, strokeWidth: r.w, dash, id: r.id } });
+  for (const { first, from, to, dash } of across.lines) dashed(first, dash, from, first.y, to - from, 0);
+  for (const { first, from, to, dash } of down.lines) dashed(first, dash, first.x, from, 0, to - from);
+  for (const h of across.rest) rect(h.x0, h.y - h.w / 2, h.x1 - h.x0, h.w, h.color, 1, h.id);
+  for (const v of down.rest) rect(v.x - v.w / 2, v.y0, v.w, v.y1 - v.y0, v.color, 1, v.id);
   for (const d of [...m.shapes, ...m.pictures]) items.push({ id: d.id, d });
   items.sort((a, b) => a.id - b.id);
   const bounds = (d: Drawing) => [d.x, d.y, d.x + d.w, d.y + d.h];
@@ -396,7 +421,7 @@ function runningXml(
   const paras = rows.flatMap(r => toParas([r], box));
   writeBlocks(paras, box, paras.length ? topOf(paras[0]) : 0, nodes, ctx, lists, false, 0);
   if (nodes.length === 0) nodes.push(spacer(1));
-  const lead = freeDrawings(running).map((d, z) => drawingRun(d, z + 1, ctx)).join('');
+  const lead = freeDrawings(running).map((d, z) => drawingRun(d, z + 1, ctx, boxText(d, ctx, lists))).join('');
   if (nodes[0].kind === 'p') nodes[0].extras.lead = lead;
   void page;
   const tag = type === 'header' ? 'hdr' : 'ftr';
@@ -542,5 +567,8 @@ const SETTINGS = `${HEAD}<w:settings ${NS}><w:zoom w:percent="100"/><w:defaultTa
 
 function fontTableXml(documentXml: string, d: Defaults): string {
   const names = new Set([esc(d.font), ...[...documentXml.matchAll(/w:ascii="([^"]+)"/g)].map(m => m[1])]);
-  return `${HEAD}<w:fonts ${NS}>${[...names].map(n => `<w:font w:name="${n}"/>`).join('')}</w:fonts>`;
+  return `${HEAD}<w:fonts ${NS}>${[...names].map(n => {
+    const other = otherName(n);
+    return other ? `<w:font w:name="${n}"><w:altName w:val="${other}"/></w:font>` : `<w:font w:name="${n}"/>`;
+  }).join('')}</w:fonts>`;
 }

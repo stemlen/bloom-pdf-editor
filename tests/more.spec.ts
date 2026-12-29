@@ -236,11 +236,11 @@ test.describe("watermark & security extras", () => {
   test("shape watermark below the content", async ({ page }) => {
     await openInEditor(page);
     await pickTool(page, "watermark");
-    await page.getByRole("button", { name: "Shape", exact: true }).click();
+    await page.getByRole("radio", { name: "Shape" }).click();
     await page.getByLabel("Watermark text").fill("DRAFT");
-    await page.getByRole("button", { name: "Below the PDF content" }).click();
-    await page.getByRole("button", { name: "Add watermark" }).click();
-    await page.getByRole("button", { name: "Okay" }).click();
+    await page.getByRole("radio", { name: "Behind the text" }).click();
+    await page.getByRole("button", { name: "Add to 3 pages" }).click();
+    await expect(page.getByText("Watermark added to 3 pages.")).toBeVisible();
     const { bytes } = await downloadPdf(page);
     expect((await pdfText(bytes)).match(/DRAFT/g)?.length).toBe(3);
   });

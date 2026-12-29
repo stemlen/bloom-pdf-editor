@@ -128,7 +128,7 @@ const tabsXml = (tabs: TabStop[]) => [...tabs].sort((a, b) => a.pos - b.pos)
   .map(t => `<w:tab w:val="${t.align}"${t.dots ? ' w:leader="dot"' : ''} w:pos="${Math.max(1, tw(t.pos))}"/>`).join('');
 
 export const borderXml = (side: string, b: Border | undefined) => (b
-  ? `<w:${side} w:val="single" w:sz="${Math.max(2, Math.min(96, Math.round(b.w * 8)))}" w:space="0" w:color="${b.color}"/>`
+  ? `<w:${side} w:val="${b.dashed ? 'dashSmallGap' : 'single'}" w:sz="${Math.max(2, Math.min(96, Math.round(b.w * 8)))}" w:space="0" w:color="${b.color}"/>`
   : `<w:${side} w:val="nil"/>`);
 
 // ─── Drawings ───────────────────────────────────────────────────────────────
@@ -142,15 +142,15 @@ function anchor(x: number, y: number, w: number, h: number, behind: boolean, z: 
 }
 
 /** An anchored drawing as a run, placed from the page corner. */
-export function drawingRun(d: Drawing, z: number, ctx: PartContext): string {
+export function drawingRun(d: Drawing, z: number, ctx: PartContext, text = ''): string {
   const id = ctx.nextId();
   if (d.kind === 'picture') {
     return `<w:r>${anchor(d.x, d.y, d.w, d.h, d.behind, z, id, 'Picture', pictureGraphic(d, id, ctx))}</w:r>`;
   }
   if (d.kind === 'side-text' && !rightAngle(d)) return wordArt(d, id);
-  const inner = d.kind === 'shape' ? shapeGraphic(d) : sideTextGraphic(d, ctx);
+  const inner = d.kind === 'shape' ? shapeGraphic(d, text) : sideTextGraphic(d, ctx);
   const { x, y, w, h } = d;
-  return `<w:r><mc:AlternateContent><mc:Choice Requires="wps">${anchor(x, y, w, h, d.kind === 'shape', z, id, d.kind === 'shape' ? 'Shape' : 'Text', inner)}</mc:Choice></mc:AlternateContent></w:r>`;
+  return `<w:r><mc:AlternateContent><mc:Choice Requires="wps">${anchor(x, y, w, h, d.kind === 'shape' && !text, z, id, d.kind === 'shape' ? 'Shape' : 'Text', inner)}</mc:Choice></mc:AlternateContent></w:r>`;
 }
 
 /** A picture that flows with the text. */
@@ -173,17 +173,26 @@ function pictureGraphic(p: Picture, id: number, ctx: PartContext): string {
 const wsp = (body: string) => '<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">'
   + `<wps:wsp>${body}</wps:wsp></a:graphicData></a:graphic>`;
 
-function shapeGraphic(s: Shape): string {
+function shapeGraphic(s: Shape, text: string): string {
   const [cx, cy] = [Math.max(1, emu(s.w)), Math.max(1, emu(s.h))];
   const alpha = s.fillAlpha < 0.99 ? `<a:alpha val="${Math.round(s.fillAlpha * 100000)}"/>` : '';
   const fill = s.gradient ? `<a:gradFill rotWithShape="1"><a:gsLst>${s.gradient.stops.map(g => `<a:gs pos="${Math.round(g.at * 100000)}"><a:srgbClr val="${g.color}"/></a:gs>`).join('')}</a:gsLst>${s.gradient.angle === null
     ? '<a:path path="circle"><a:fillToRect l="50000" t="50000" r="50000" b="50000"/></a:path>'
     : `<a:lin ang="${Math.round((((s.gradient.angle % 360) + 360) % 360) * 60000) % 21600000}" scaled="0"/>`}</a:gradFill>` : s.fill ? `<a:solidFill><a:srgbClr val="${s.fill}">${alpha}</a:srgbClr></a:solidFill>` : '<a:noFill/>';
-  const line = s.stroke ? `<a:ln w="${emu(s.strokeWidth)}"><a:solidFill><a:srgbClr val="${s.stroke}"/></a:solidFill>${s.path ? '' : '<a:miter lim="800000"/>'}</a:ln>` : '<a:ln><a:noFill/></a:ln>';
+  const line = s.stroke ? `<a:ln w="${emu(s.strokeWidth)}"><a:solidFill><a:srgbClr val="${s.stroke}"/></a:solidFill>${s.dash ? dashXml(s.dash, s.strokeWidth) : ''}${s.path || s.dash ? '' : '<a:miter lim="800000"/>'}</a:ln>` : '<a:ln><a:noFill/></a:ln>';
   const geometry = s.path
     ? `<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="0" t="0" r="r" b="b"/><a:pathLst><a:path w="${cx}" h="${cy}">${pathXml(s.path, s.x, s.y)}</a:path></a:pathLst></a:custGeom>`
-    : '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>';
-  return wsp(`<wps:cNvSpPr/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm>${geometry}${fill}${line}</wps:spPr><wps:bodyPr/>`);
+    : `<a:prstGeom prst="${s.dash ? 'line' : 'rect'}"><a:avLst/></a:prstGeom>`;
+  return wsp(`<wps:cNvSpPr${text ? ' txBox="1"' : ''}/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm>${geometry}${fill}${line}</wps:spPr>${text
+    ? `<wps:txbx><w:txbxContent>${text}</w:txbxContent></wps:txbx><wps:bodyPr wrap="square" lIns="0" tIns="0" rIns="0" bIns="0" anchor="t"><a:noAutofit/></wps:bodyPr>` : '<wps:bodyPr/>'}`);
+}
+
+/** The named pattern closest to these dashes: every reader draws those. */
+function dashXml([on, off]: [number, number], width: number): string {
+  const patterns: Array<[string, number, number]> = [['sysDot', 1, 1], ['sysDash', 3, 1], ['dot', 1, 3], ['dash', 4, 3], ['lgDash', 8, 3]];
+  const w = Math.max(0.1, width);
+  const far = ([, a, b]: [string, number, number]) => Math.abs(Math.log(a * w / on)) + Math.abs(Math.log(b * w / off));
+  return `<a:prstDash val="${patterns.sort((a, b) => far(a) - far(b))[0][0]}"/>`;
 }
 
 function pathXml(path: Segment[], x: number, y: number): string {

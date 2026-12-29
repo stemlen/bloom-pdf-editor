@@ -1,20 +1,22 @@
 'use client';
 
 import React from 'react';
-import { ImagePlus, SlidersHorizontal } from 'lucide-react';
+import { FilePlus2, ImagePlus, SlidersHorizontal } from 'lucide-react';
 import { TOOL_GROUPS, type EditorTool } from '../types';
 
 interface ToolBarProps {
   activeTool: EditorTool;
   setActiveTool: (tool: EditorTool) => void;
   onAddImage: () => void;
+  /** Swap the open document for another one. On phones the back arrow does this. */
+  onNewPdf: () => void;
   isPanelOpen: boolean;
   onTogglePanel: () => void;
   isMobile?: boolean;
 }
 
 /** The labelled tools: a row under the header, or a strip at the bottom on phones. */
-export function ToolBar({ activeTool, setActiveTool, onAddImage, isPanelOpen, onTogglePanel, isMobile = false }: ToolBarProps) {
+export function ToolBar({ activeTool, setActiveTool, onAddImage, onNewPdf, isPanelOpen, onTogglePanel, isMobile = false }: ToolBarProps) {
   const base = 'relative flex flex-col items-center justify-center gap-1 rounded-lg shrink-0 transition-colors font-medium '
     + (isMobile ? 'h-[52px] min-w-[64px] px-2 text-[11.5px]' : 'h-[50px] min-w-[68px] px-2.5 text-[12px]');
   const idle = 'text-muted-foreground hover:text-foreground hover:bg-muted';
@@ -28,7 +30,15 @@ export function ToolBar({ activeTool, setActiveTool, onAddImage, isPanelOpen, on
         : 'shrink-0 bg-card border-b border-border z-30'}
     >
       <div className={`flex items-center overflow-x-auto scrollbar-hide px-2 py-1 ${isMobile ? 'gap-0.5' : 'gap-0.5 md:px-3'}`}>
-        {!isMobile && <div className="flex-1" />}
+        {!isMobile && (
+          <>
+            <button type="button" onClick={onNewPdf} title="Close this file and edit another PDF" className={`${base} text-foreground hover:bg-muted`}>
+              <FilePlus2 size={size} strokeWidth={1.9} />
+              <span className="leading-none whitespace-nowrap">Edit new PDF</span>
+            </button>
+            <div className="flex-1" />
+          </>
+        )}
         {TOOL_GROUPS.map((group, g) => (
           <React.Fragment key={g}>
             {g > 0 && <span aria-hidden className="w-px h-7 bg-border mx-1.5 shrink-0" />}

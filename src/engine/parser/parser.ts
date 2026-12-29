@@ -648,6 +648,53 @@ function buildPageTree(
   return pages;
 }
 
+/** What the editor knows about a page, read from its dictionary. */
+export function readPageInfo(
+  node: PDFDict,
+  ref: PDFRef,
+  index: number,
+  resolve: (obj: PDFObject) => PDFObject,
+  inherited: Record<string, PDFObject> = {},
+): PDFPageInfo {
+  // MediaBox (required, but might be inherited)
+  const mediaBoxObj = node.get('MediaBox')
+    ? resolve(node.get('MediaBox')!)
+    : inherited['MediaBox'];
+  const mediaBox = parseRectangle(mediaBoxObj);
+
+  // CropBox (defaults to MediaBox)
+  const cropBoxObj = node.get('CropBox')
+    ? resolve(node.get('CropBox')!)
+    : inherited['CropBox'];
+  const cropBox = cropBoxObj ? parseRectangle(cropBoxObj) : mediaBox;
+
+  // Rotate
+  const rotateObj = node.get('Rotate')
+    ?? inherited['Rotate'];
+  const rotate = rotateObj instanceof PDFNumber ? rotateObj.value : 0;
+
+  // Resources
+  const resourcesObj = node.get('Resources')
+    ? resolve(node.get('Resources')!)
+    : inherited['Resources'];
+  const resources = resourcesObj instanceof PDFDict ? resourcesObj : new PDFDict();
+
+  // Content streams
+  const contentsObj = node.get('Contents');
+  const contentRefs = extractContentRefs(contentsObj, resolve);
+
+  return {
+    index,
+    dict: node,
+    mediaBox,
+    cropBox,
+    rotate,
+    ref,
+    resources,
+    contentRefs,
+  };
+}
+
 /**
  * Recursively collect page dictionaries from the page tree.
  * Inherited properties (MediaBox, CropBox, Rotate, Resources) are propagated
@@ -673,46 +720,7 @@ function collectPages(
   }
 
   if (type === 'Page') {
-    // Leaf node — this is an actual page
-    const pageIndex = pages.length;
-
-    // MediaBox (required, but might be inherited)
-    const mediaBoxObj = node.get('MediaBox')
-      ? resolve(node.get('MediaBox')!)
-      : currentInherited['MediaBox'];
-    const mediaBox = parseRectangle(mediaBoxObj);
-
-    // CropBox (defaults to MediaBox)
-    const cropBoxObj = node.get('CropBox')
-      ? resolve(node.get('CropBox')!)
-      : currentInherited['CropBox'];
-    const cropBox = cropBoxObj ? parseRectangle(cropBoxObj) : mediaBox;
-
-    // Rotate
-    const rotateObj = node.get('Rotate')
-      ?? currentInherited['Rotate'];
-    const rotate = rotateObj instanceof PDFNumber ? rotateObj.value : 0;
-
-    // Resources
-    const resourcesObj = node.get('Resources')
-      ? resolve(node.get('Resources')!)
-      : currentInherited['Resources'];
-    const resources = resourcesObj instanceof PDFDict ? resourcesObj : new PDFDict();
-
-    // Content streams
-    const contentsObj = node.get('Contents');
-    const contentRefs = extractContentRefs(contentsObj, resolve);
-
-    pages.push({
-      index: pageIndex,
-      dict: node,
-      mediaBox,
-      cropBox,
-      rotate,
-      ref: nodeRef,
-      resources,
-      contentRefs,
-    });
+    pages.push(readPageInfo(node, nodeRef, pages.length, resolve, currentInherited));
   } else if (type === 'Pages') {
     // Intermediate node — recurse into Kids
     const kidsObj = node.get('Kids');

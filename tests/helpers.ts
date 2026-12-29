@@ -198,3 +198,13 @@ export async function downloadSmaller(page: Page, level: "High quality" | "Balan
   await expect(dialog.getByTestId("compress-result")).toBeVisible({ timeout: 40_000 });
   return download(page, dialog.getByRole("button", { name: "Download" }));
 }
+
+/** Makes a typed signature from the Sign panel. */
+export async function createTypedSignature(page: Page, name = "Asha Gardener") {
+  await page.getByRole("button", { name: "Create signature" }).click();
+  const dialog = page.getByRole("dialog", { name: "Create signature" });
+  await dialog.getByRole("tab", { name: "Type" }).or(dialog.getByRole("button", { name: "Type", exact: true })).first().click();
+  await dialog.getByPlaceholder("Type your name").fill(name);
+  await dialog.getByRole("button", { name: "Save to library" }).click();
+  await expect(dialog).toBeHidden();
+}
