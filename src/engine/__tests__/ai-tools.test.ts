@@ -44,7 +44,7 @@ async function open(file: string | Uint8Array, confirm = true) {
     return { text: r.text, bad: !!r.failed };
   };
   const lines = (p = 0) => engine.buildDocumentFlow(engine.interpretPage(engine.getPageContentBytes(doc.pages[p], doc.objects), doc.pages[p], doc.objects).textRuns).lines.filter(l => l.text.trim());
-  return { doc, run, lines, touched, shown };
+  return { doc, run, lines, touched, shown, tools };
 }
 
 describe('the assistant\'s tools', () => {
@@ -503,5 +503,91 @@ describe('pictures and drawings', () => {
     const dict = (o: engine.PDFObject | undefined) => engine.resolveRef(o!, doc.objects) as engine.PDFDict;
     const states = dict(dict(doc.pages[0].dict.get('Resources')).get('ExtGState'));
     for (const w of engine.listOwnWatermarks(engine.getPageContentBytes(doc.pages[0], doc.objects))) expect(engine.resolveRef(states.get(`GS_wm_${w.id}`)!, doc.objects)).toBeInstanceOf(engine.PDFDict);
+  });
+});
+
+describe('writing whole documents', () => {
+  const letter = [
+    { kind: 'text', text: 'To\nThe Principal\nGreen Valley School\nSubject: Leave for one day\n\nRespected Sir or Madam,\n\nI have a fever and cannot come to school today. Please grant me leave for one day.\n\nYours obediently,\nAsha Rao' },
+    { kind: 'text', text: '' },
+  ];
+  async function blank() {
+    const o = await open('sample.pdf');
+    engine.insertBlankPage(o.doc, 0);
+    return o;
+  }
+
+  it('tells an empty page from a scan', async () => {
+    const { run } = await blank();
+    expect((await run('read_pages', { from: 1, to: 1 })).text).toContain('This page is empty');
+  });
+
+  it('sets a letter with a readable size, margins, space between its parts and a bold subject', async () => {
+    const { run, lines, doc } = await blank();
+    const r = await run('write_document', { page: 1, layout: 'letter', blocks: letter });
+    expect(r.bad, r.text).toBe(false);
+    const now = lines();
+    const { width, height } = doc.pages[0].mediaBox;
+    expect(Math.min(...now.map(l => l.fontSize))).toBeGreaterThanOrEqual(12);
+    expect(Math.min(...now.map(l => l.x))).toBeGreaterThan(50);
+    expect(Math.max(...now.map(l => l.rightEdge))).toBeLessThan(width - 50);
+    expect(now[0].baseline).toBeGreaterThan(height * 0.85);
+    expect(now[now.length - 1].baseline).toBeLessThan(height * 0.6);
+    const at = now.findIndex(l => l.text.startsWith('Subject'));
+    expect(now[at].runs[0].fontName).not.toBe(now[0].runs[0].fontName);
+    expect(now[at - 1].baseline - now[at].baseline).toBeGreaterThan((now[0].baseline - now[1].baseline) * 1.5);
+  });
+
+  it('makes long text smaller, but never drops any of it', async () => {
+    const { run, lines } = await blank();
+    const part = 'Trees give shade and clean air to every street they grow in, and birds live in them. ';
+    const blocks = (n: number) => Array.from({ length: n }, (_, i) => ({ kind: 'text', text: `Part ${i + 1}. ${part.repeat(4)}` }));
+    expect((await run('write_document', { page: 1, layout: 'letter', blocks: blocks(9) })).bad).toBe(false);
+    expect(lines()[0].fontSize).toBeLessThan(14);
+    expect(lines().map(l => l.text).join(' ')).toContain('Part 9.');
+    const more = await run('write_document', { page: 1, layout: 'letter', redo: true, size: 16, blocks: blocks(9) });
+    expect(more.bad).toBe(true);
+    expect(more.text).toMatch(/only the part before "Part \d\./);
+    expect(lines().map(l => l.text).join(' ')).toContain('Part 9.');
+    // After a refusal it can still be replaced.
+    expect((await run('write_document', { page: 1, layout: 'letter', redo: true, blocks: letter })).bad).toBe(false);
+    expect(lines().map(l => l.text).join(' ')).not.toContain('Part');
+  });
+
+  it('replaces only what it wrote, and keeps clear of what is on the page', async () => {
+    const { run, lines } = await open('sample.pdf');
+    const before = lines().map(l => l.text);
+    expect((await run('write_document', { page: 1, layout: 'letter', redo: true, blocks: letter })).bad).toBe(true);
+    const r = await run('write_document', { page: 1, layout: 'document', blocks: [{ kind: 'text', text: 'A closing note.' }] });
+    expect(r.bad, r.text).toBe(false);
+    expect((await run('write_document', { page: 1, layout: 'document', redo: true, blocks: [{ kind: 'text', text: 'Another note.' }] })).bad).toBe(false);
+    const now = lines();
+    expect(now.map(l => l.text).filter(t => t !== 'Another note.')).toEqual(before);
+    const note = now.find(l => l.text === 'Another note.')!;
+    for (const l of now) if (l !== note) expect(Math.abs(l.baseline - note.baseline)).toBeGreaterThan(12);
+  });
+
+  it('asks for details instead of leaving blanks', async () => {
+    const { run, lines, tools } = await blank();
+    const blocks = [{ kind: 'text', text: 'Yours obediently,\n[Your Name]' }];
+    const r = await run('write_document', { page: 1, layout: 'letter', blocks });
+    expect(r.bad).toBe(true);
+    expect(r.text).toContain('ask_person');
+    expect(lines()).toHaveLength(0);
+    tools.askPerson = async () => ['Asha Rao', ''];
+    const said = await run('ask_person', { intro: 'For the letter:', questions: [{ label: 'Your name' }, { label: 'Roll number' }] });
+    expect(said.text).toContain('Your name: Asha Rao');
+    expect(said.text).toContain('Roll number: (no answer');
+    // What stays blank now is the person's choice.
+    expect((await run('write_document', { page: 1, layout: 'letter', blocks })).bad).toBe(false);
+  });
+
+  it('writes Hindi letters and large posters', async () => {
+    const { run, lines } = await blank();
+    const r = await run('write_document', { page: 1, layout: 'letter', blocks: [{ kind: 'text', text: 'सेवा में,\nप्रधानाचार्य महोदय\n\nविषय: एक दिन का अवकाश' }] });
+    expect(r.bad, r.text).toBe(false);
+    expect((await run('write_document', { page: 1, layout: 'poster', redo: true, blocks: [{ kind: 'title', text: 'SPORTS DAY' }, { kind: 'text', text: '12 January at 9 am\nAll parents welcome' }] })).bad).toBe(false);
+    expect(lines().map(l => l.text)).toEqual(['SPORTS DAY', '12 January at 9 am', 'All parents welcome']);
+    expect(Math.min(...lines().map(l => l.fontSize))).toBeGreaterThan(28);
   });
 });

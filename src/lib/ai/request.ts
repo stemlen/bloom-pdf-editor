@@ -41,6 +41,26 @@ export const TOOL_INPUTS = {
     size: z.number().min(4).max(144).optional().describe('Text size in points.'),
     color: color.optional(),
   }),
+  ask_person: z.strictObject({
+    intro: z.string().min(1).max(300).describe('One short sentence in the person\'s language on what you need these for.'),
+    questions: z.array(z.strictObject({
+      label: z.string().min(1).max(80).describe('What you need, in a few words, e.g. "Your name", "Class and section".'),
+      example: z.string().max(80).optional().describe('An example answer, e.g. "Class 8 B".'),
+    })).min(1).max(8),
+  }),
+  write_document: z.strictObject({
+    page,
+    layout: z.enum(['letter', 'document', 'poster']).describe('letter: letters, applications, emails, certificates. document: reports, essays, notes, agreements. poster: notices, invitations and signs with few, large words.'),
+    blocks: z.array(z.strictObject({
+      kind: z.enum(['title', 'heading', 'text', 'list', 'numbered']),
+      text: z.string().max(6000).describe('One paragraph, or lines that belong together, such as an address or the closing with the name, with a line break between them. For list and numbered: one item per line, without bullets or numbers.'),
+      align: z.enum(['left', 'center', 'right']).optional(),
+      bold: z.boolean().optional().describe('For a subject line, for example.'),
+    })).min(1).max(80).describe('The parts from top to bottom. The space between them is added for you: no empty lines.'),
+    serif: z.boolean().optional().describe('A formal typeface like Times.'),
+    size: z.number().min(6).max(60).optional().describe('Only if the person named a size in points. Otherwise leave it out: the size that suits the page is chosen for you.'),
+    redo: z.boolean().optional().describe('true to replace what you last wrote on this page with write_document, for example to change the wording or size.'),
+  }),
   add_text: z.strictObject({
     pages: pages.min(1),
     text: z.string().min(1).max(5000).describe('{page} and {pages} become the page number and the number of pages, e.g. "Page {page} of {pages}".'),
@@ -48,7 +68,7 @@ export const TOOL_INPUTS = {
     x: z.number().optional().describe('Left edge of the text, in points from the left of the page.'),
     y: z.number().optional().describe('Top edge of the text, in points from the top of the page.'),
     width: z.number().min(10).optional().describe('Wrap to this width, in points. Needed for centre and right alignment.'),
-    size: z.number().min(4).max(144),
+    size: z.number().min(4).max(144).optional().describe('Text size in points. Leave it out to match the text on the page.'),
     align: z.enum(['left', 'center', 'right']).optional(),
     bold: z.boolean().optional(), italic: z.boolean().optional(),
     serif: z.boolean().optional(),
@@ -156,7 +176,9 @@ const DESCRIPTIONS: Record<ToolName, string> = {
   replace_lines: 'Rewrite lines of a page. first_line to last_line are the numbers from read_pages and stay valid after earlier changes to the page. For a small change to one line, give that line alone with its whole new text: font and spacing are kept. For a paragraph (a line and those that continue it), give all its lines as one change with the whole new text: it is laid out again in the same space, with its own font, size and indent; write it without line breaks, and keep its number or bullet. An empty text removes the lines. The answer says how many lines it takes now. If the person wants it in one line or in fewer lines, set max_lines and shorten the wording so that it fits: a line holds about as many letters as the longest line of the paragraph. Keep separate paragraphs, headings, table cells and columns as separate changes.',
   find_and_replace: 'Replace a word or phrase everywhere in the document, keeping its look. Best when the same text occurs many times.',
   style_lines: 'Change how whole lines look: bold, italic, underline, size, colour.',
-  add_text: 'Write new text on one or more pages, over what is there. For page numbers, headers and footers use place, with all pages in one call. Elsewhere, read or look at the page first to find an empty spot for x and y.',
+  ask_person: 'Ask the person for details you need and don\'t have, all in one go. They get a small form in the chat, and you get their answers back. Use it before you write a letter, application, form or other text that needs names, dates, places or reasons that nobody told you.',
+  write_document: 'Write a whole letter, application, notice, report, list or other document on a page. The text size, margins and spacing are chosen so that it fills the empty part of the page well. Use this, not add_text, for anything longer than a line or two. Never leave blanks like [Name]: use ask_person first.',
+  add_text: 'Add a short piece of text, such as a note, label or page number, to one or more pages, over what is there. For whole letters and documents use write_document. For page numbers, headers and footers use place, with all pages in one call. Elsewhere, read or look at the page first to find an empty spot for x and y.',
   change_object: 'Remove, move or resize a picture or a drawing, or change the colour and thickness of a drawing. Read the page first: it lists them with their numbers, position and size.',
   draw_shape: 'Draw a circle, rectangle, line, arrow, tick or cross. Say where in one way: on a picture, around words (always give the words themselves as text, never guess their x and y), or for an empty spot by x and y (with width and height, or to_x and to_y for lines and arrows). Never use it to hide something: that does not remove it.',
   write_by_hand: 'Write words with a pen, so that they look handwritten by a person: names, notes, dates, remarks. Use it whenever the person wants something written by hand, with a pen, pencil or the draw tool. Say where in one way: on a picture, inside a drawing, near words, or x and y. It is a general handwriting, not the person\'s own.',
@@ -174,10 +196,12 @@ const system = (images: boolean) => `You are the assistant inside Bloom, a PDF e
 How to work:
 - When asked to translate or rewrite something, change it on the page, not only in your answer.
 - Do what was asked, and nothing beyond it. If a request could mean quite different things, ask one short question before changing anything.
-- Read the pages you need before you answer or change them; the page in view may already be in <editor_state>. Never guess what a page says. ${images ? 'If a page has no readable text, look at it.' : 'You cannot see pictures, but read_pages lists them with their place, size, shape and the words next to them, and you can remove, move, resize and draw on them. Tell from that which one is meant: in a form or an admit card, an upright picture is usually the photo of the person, a wide one near "Signature" the signature, and one at the top a logo. If two could be meant, ask. If a page has no readable text, say that it looks like a scan, and that Search > Recognise text in the editor can make it readable first.'}
+- Read the pages you need before you answer or change them; the page in view may already be in <editor_state>. Never guess what a page says. ${images ? 'If a page has no readable text, look at it.' : 'You cannot see pictures, but read_pages lists them with their place, size, shape and the words next to them, and you can remove, move, resize and draw on them. Tell from that which one is meant: in a form or an admit card, an upright picture is usually the photo of the person, a wide one near "Signature" the signature, and one at the top a logo. If two could be meant, ask. If a page has a picture but no readable text, say that it looks like a scan, and that Search > Recognise text in the editor can make it readable first.'}
 - Keep names, numbers, dates and amounts exactly as they are unless asked to change them. When you rewrite or translate, keep the meaning, and keep each paragraph, heading and table cell in its place.
 - Only fill in or write facts the person gave you or that are in the document. Ask for what is missing instead of inventing it.
-${images ? '- After rewriting paragraphs or adding text, look at the page once and correct anything that overlaps or runs off the page.' : '- To add text, choose a place from the line positions where nothing is written yet.'}
+- To write a letter, application, notice or other document, think like a careful human assistant. First: which details does this kind of text need (who writes it, to whom, class or job, school or company, dates, the reason)? Take those that the person or the document already gave; today's date is in <editor_state>, and a one-day leave without another date is for today. Then ask for all the others at once with ask_person, never in your answer. Then write it with write_document, complete and in the format that is usual for it, with a few natural sentences in the body and not just one. Add polite wording, but no made-up details: for sick leave, for example, name an illness only if the person did, and ask for it if not. Don't repeat the labels of your questions, and give the name and class under the closing once. Follow the format of an example in the document if there is one. If the person leaves an answer empty, leave that part out if the text works without it, else put a blank such as [School name]. When the person asks for larger text, keep all the wording and go on to a new page if it no longer fits.
+- To change something you wrote with write_document (wording, size, longer, shorter, another language), call it again with redo and the whole new text.
+${images ? '- After rewriting paragraphs or adding text, look at the page once and correct anything that overlaps or runs off the page.' : '- To add a short text, choose a place from the line positions where nothing is written yet.'}
 - Never make up facts, names, numbers or topics that are not in the document or in what the person wrote. If a request doesn't say what to change, such as "make it better", ask what they want and change nothing yet.
 - Say only what the tool's answer confirms. If it reports more lines or another size than was asked for, correct that first.
 - If a tool reports a problem, correct the input once or twice, then say plainly what could not be done. Never delete, replace or cover something the person didn't ask you to, not even to get around a problem.

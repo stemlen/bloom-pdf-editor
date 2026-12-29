@@ -99,6 +99,46 @@ test.describe("ask AI", () => {
     await page.reload();
   });
 
+  test("asks for missing details in a form, then writes the letter with them", async ({ page }) => {
+    const questions = [{ label: "Your name", example: "Rahul Sharma" }, { label: "Class" }, { label: "Roll number" }];
+    const seen = await playAi(page, [
+      () => [use("ask_person", { intro: "I need these for the letter.", questions })],
+      () => [use("change_pages", { action: "insert_blank", pages: [1] })],
+      () => [use("write_document", { page: 1, layout: "letter", blocks: [{ kind: "text", text: "To\nThe Principal\n\nSubject: Leave\n\nPlease grant me leave.\n\nAsha Rao\nClass 8 B" }] })],
+      () => [say("The letter is on page 1.")],
+      () => [use("ask_person", { intro: "Which day?", questions: [{ label: "Date" }] })],
+      () => [say("Noted.")],
+      () => [use("ask_person", { intro: "One more thing.", questions: [{ label: "Reason" }] })],
+    ]);
+    await openInEditor(page);
+    await start(page);
+    await ask(page, "write a leave letter to the principal");
+    const form = page.getByRole("form", { name: "Details needed" });
+    await expect(form.getByLabel("Your name")).toBeFocused();
+    await page.keyboard.type("Asha Rao");
+    await page.keyboard.press("Tab");
+    await page.keyboard.type("8 B");
+    await page.keyboard.press("Enter");
+    await finished(page);
+    await expect(form).toHaveCount(0);
+    await expect(chat(page)).toContainText("Your name: Asha Rao");
+    expect(resultsOf(seen[1])[0]).toMatch(/Your name: Asha Rao\nClass: 8 B\nRoll number: \(no answer/);
+    expect(await textOf(page)).toContain("Please grant me leave.");
+    // An answer can also be written in the message box.
+    await ask(page, "change the date");
+    await expect(form).toBeVisible();
+    await ask(page, "tomorrow");
+    await finished(page);
+    expect(resultsOf(seen[5])[0]).toContain("wrote instead: tomorrow");
+    // Stop ends the wait.
+    await ask(page, "and the reason");
+    await expect(form).toBeVisible();
+    await page.getByRole("button", { name: "Stop" }).click();
+    await finished(page);
+    await expect(form).toHaveCount(0);
+    expect(seen).toHaveLength(7);
+  });
+
   test("answers a question, with pages to click and nothing the document could sneak in", async ({ page }) => {
     const seen = await playAi(page, [() => [say("**Total** is on page 1.\n- one\n- two\n<img src=x onerror=alert(1)> [click](https://evil.example)")]]);
     await openInEditor(page);

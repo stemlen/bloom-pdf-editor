@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { ArrowUp, Check, KeyRound, Loader2, RotateCcw, Sparkles, Square, Undo2, X } from 'lucide-react';
 import { BadKey, cleanUrl, listModels, SERVICES, serviceOf, type Model, type OwnAi, type ServiceId } from '@/lib/ai/services';
 import type { AiAssistant, AiEntry } from '../hooks/useAiAssistant';
@@ -8,6 +8,8 @@ import type { AiAssistant, AiEntry } from '../hooks/useAiAssistant';
 interface AiPanelProps {
   ai: AiAssistant;
   hasFields: boolean;
+  /** Nothing is written on the page in view. */
+  isEmpty: boolean;
   totalPages: number;
   /** The newest change in the document is this request's. */
   canUndo: (runId: string) => boolean;
@@ -23,8 +25,8 @@ interface AiPanelProps {
 const secondary = 'inline-flex items-center justify-center gap-1.5 rounded-lg border border-app bg-panel-elevated hover:bg-muted px-3 py-1.5 text-[13px] font-medium transition-colors';
 const primary = 'flex items-center justify-center gap-2 rounded-lg bg-primary text-primary-foreground px-4 py-2.5 text-[13.5px] font-semibold hover:brightness-105 transition disabled:opacity-50';
 
-export function AiPanel({ ai, hasFields, totalPages, canUndo, onUndo, marks, onRemoveMarked, onGoToPage, onClose, isMobile }: AiPanelProps) {
-  const { agreedToSite, own, free, refreshFree, entries, busy } = ai;
+export function AiPanel({ ai, hasFields, isEmpty, totalPages, canUndo, onUndo, marks, onRemoveMarked, onGoToPage, onClose, isMobile }: AiPanelProps) {
+  const { agreedToSite, own, free, refreshFree, entries, busy, waiting } = ai;
   const [draft, setDraft] = useState('');
   const [width, setWidth] = useState(startWidth);
   const [editingKey, setEditingKey] = useState(false);
@@ -41,11 +43,14 @@ export function AiPanel({ ai, hasFields, totalPages, canUndo, onUndo, marks, onR
   }, [entries, busy]);
 
   const send = (text: string) => {
-    if (busy || !text.trim()) return;
+    if ((busy && !waiting) || !text.trim()) return;
     setDraft('');
     void ai.send(text);
   };
-  const ideas = [
+  const ideas = isEmpty ? [
+    'Write a sick leave application', 'Write a formal letter', 'Make a notice for an event',
+    ...(totalPages > 1 ? ['Summarise this PDF'] : []),
+  ] : [
     totalPages > 1 ? 'Summarise this PDF' : 'Summarise this page',
     'Find and fix spelling mistakes on this page',
     'Translate this page into Hindi',
@@ -116,7 +121,7 @@ export function AiPanel({ ai, hasFields, totalPages, canUndo, onUndo, marks, onR
                   ))}
                 </div>
               )}
-              {entries.map((e, i) => (
+              {entries.map((e, i) => e.from === 'questions' ? <Questions key={e.id} entry={e} isMobile={isMobile} onAnswer={ai.answer} /> : (
                 <Entry key={e.id} entry={e} active={busy && i === entries.length - 1} totalPages={totalPages} onGoToPage={onGoToPage}
                   onKey={() => setEditingKey(true)}
                   changes={e.from === 'changes' && (
@@ -128,7 +133,7 @@ export function AiPanel({ ai, hasFields, totalPages, canUndo, onUndo, marks, onR
                   )}
                 />
               ))}
-              {busy && entries[entries.length - 1]?.from !== 'step' && (
+              {busy && !waiting && entries[entries.length - 1]?.from !== 'step' && (
                 <p className="flex items-center gap-2 text-[13px] text-muted-foreground"><Loader2 size={14} className="animate-spin" /> Thinking</p>
               )}
             </div>
@@ -139,7 +144,7 @@ export function AiPanel({ ai, hasFields, totalPages, canUndo, onUndo, marks, onR
               <div className="flex items-end gap-2 rounded-xl border border-app bg-panel-elevated focus-within:border-primary p-1.5 pl-3">
                 <textarea
                   ref={inputRef} rows={Math.min(5, Math.max(1, draft.split('\n').length, Math.ceil(draft.length / 38)))}
-                  aria-label="Ask or say what to change" placeholder="Ask or say what to change" value={draft} maxLength={8000}
+                  aria-label="Ask or say what to change" placeholder={waiting ? 'Or answer in your own words' : 'Ask or say what to change'} value={draft} maxLength={8000}
                   disabled={noFree}
                   onChange={e => setDraft(e.target.value)}
                   onKeyDown={(e) => {
@@ -147,7 +152,7 @@ export function AiPanel({ ai, hasFields, totalPages, canUndo, onUndo, marks, onR
                   }}
                   className="flex-1 resize-none bg-transparent py-1.5 text-[14px] leading-snug text-app outline-none disabled:opacity-60"
                 />
-                {busy
+                {busy && !(waiting && draft.trim())
                   ? <button type="button" onClick={ai.stop} aria-label="Stop" title="Stop" className="w-9 h-9 shrink-0 flex items-center justify-center rounded-lg bg-foreground text-background"><Square size={13} fill="currentColor" /></button>
                   : <button type="submit" disabled={!draft.trim() || noFree} aria-label="Send" title="Send" className="w-9 h-9 shrink-0 flex items-center justify-center rounded-lg bg-primary text-primary-foreground disabled:opacity-40"><ArrowUp size={17} /></button>}
               </div>
@@ -301,7 +306,7 @@ function KeyForm({ ai, onDone }: { ai: AiAssistant; onDone: () => void }) {
 }
 
 function Entry({ entry: e, active, changes, totalPages, onGoToPage, onKey }: {
-  entry: AiEntry; active: boolean; changes: React.ReactNode; totalPages: number; onGoToPage: (index: number) => void; onKey: () => void;
+  entry: Exclude<AiEntry, { from: 'questions' }>; active: boolean; changes: React.ReactNode; totalPages: number; onGoToPage: (index: number) => void; onKey: () => void;
 }) {
   switch (e.from) {
     case 'person':
@@ -319,6 +324,42 @@ function Entry({ entry: e, active, changes, totalPages, onGoToPage, onKey }: {
       );
     case 'changes': return changes;
   }
+}
+
+/** The details it needs, as a small form. Afterwards: what was answered. */
+function Questions({ entry: { intro, questions, answers }, isMobile, onAnswer }: { entry: Extract<AiEntry, { from: 'questions' }>; isMobile: boolean; onAnswer: (answers: string[]) => void }) {
+  const [values, setValues] = useState<string[]>(() => questions.map(() => ''));
+  const id = useId();
+  if (answers) {
+    const given = questions.flatMap((q, i) => (answers[i]?.trim() ? [[q.label, answers[i].trim()]] : []));
+    return given.length ? (
+      <dl className="w-fit max-w-[88%] ml-auto rounded-2xl rounded-br-md bg-primary/10 px-3.5 py-2 text-[13.5px] leading-relaxed break-words">
+        {given.map(([label, value], i) => <div key={i}><dt className="inline text-muted-foreground">{label}: </dt><dd className="inline">{value}</dd></div>)}
+      </dl>
+    ) : null;
+  }
+  return (
+    <form
+      aria-label="Details needed"
+      className="rounded-xl border border-primary/40 bg-panel-elevated p-3.5 space-y-3"
+      onSubmit={(e) => { e.preventDefault(); onAnswer(values); }}
+    >
+      <p className="text-[13.5px] font-medium leading-relaxed">{intro}</p>
+      {questions.map((q, i) => (
+        <div key={i} className="space-y-1">
+          <label htmlFor={`${id}-${i}`} className="block text-[12.5px] font-medium">{q.label}</label>
+          <input
+            id={`${id}-${i}`} type="text" autoFocus={i === 0 && !isMobile} autoComplete="off" maxLength={1000} value={values[i]}
+            placeholder={q.example ? `For example, ${q.example.replace(/^(e\.?g\.?|for example),?\s*/i, '')}` : undefined}
+            onChange={e => setValues(prev => prev.map((v, j) => (j === i ? e.target.value : v)))}
+            className="w-full rounded-lg border border-app bg-card px-3 py-2 text-[13.5px] text-app outline-none focus:border-primary"
+          />
+        </div>
+      ))}
+      <button type="submit" className={`${primary} w-full py-2`}>Continue</button>
+      <p className="text-[12px] text-muted-foreground">You can leave out what you don&apos;t want to say.</p>
+    </form>
+  );
 }
 
 /** Plain text with bold, lists and "page 3" to click. Never links or pictures: the text can echo the document. */

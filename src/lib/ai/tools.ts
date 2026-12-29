@@ -9,6 +9,7 @@ import { loadPageFonts } from '@/engine/fonts/font-parser';
 import { rasterizeTextLine } from '@/lib/complexTextRaster';
 import { plural } from '@/lib/format';
 import { watermarkFitScale, watermarkNaturalSize } from '@/lib/watermarkFit';
+import { blanksIn, freeArea, planPage, tidyBlocks } from './page-writer';
 import { TOOL_INPUTS, type ToolInput, type ToolName } from './request';
 
 type Engine = typeof import('@/engine');
@@ -41,6 +42,7 @@ export interface AiHost {
 
 /** `image` is a JPEG, base64. */
 type ToolResult = string | { image: string };
+export type Question = ToolInput<'ask_person'>['questions'][number];
 export interface ToolReply { text: string; image?: string; failed?: boolean }
 
 /** A problem the assistant should hear about and work around. */
@@ -56,7 +58,16 @@ export class AiTools {
   /** Pages were deleted, moved, turned or added; the editor can't undo that. */
   pagesChanged = false;
 
+  /** Set by the chat: shows the questions, and gives an answer to each, what the person wrote instead, or null if they stopped. */
+  askPerson?: (intro: string, questions: Question[]) => Promise<string[] | string | null>;
+  /** Details were asked for in this conversation, so a blank that is left is the person's choice. */
+  private asked = false;
+  private blanksRefused = false;
+  /** What write_document wrote last on a page, and the page before that. */
+  private written = new Map<number, { before: Uint8Array; after: Uint8Array }>();
+
   constructor(private host: () => AiHost) {}
+
 
   async run(name: string, raw: unknown): Promise<ToolReply> {
     if (!Object.hasOwn(TOOL_INPUTS, name)) return { text: `There is no tool called ${name}.`, failed: true };
@@ -73,7 +84,7 @@ export class AiTools {
       if (!(err instanceof ToolProblem)) console.error(`[AI] ${name} failed:`, err);
       return { text: err instanceof ToolProblem ? err.message : `That didn't work: ${err instanceof Error ? err.message : 'unknown problem'}`, failed: true };
     } finally {
-      if (!['read_pages', 'look_at_page', 'go_to_page'].includes(name)) this.host().changed();
+      if (!['read_pages', 'look_at_page', 'go_to_page', 'ask_person'].includes(name)) this.host().changed();
     }
   }
 
@@ -112,7 +123,7 @@ export class AiTools {
       const more = i > 0 && continues(lines[i - 1], l, lines) ? `, continues line ${i}` : '';
       out.push(`${i + 1}. (${Math.round(l.x - box.x)}, ${Math.round(top)}) ${Number(l.fontSize.toFixed(1))}pt${more}: ${l.text}`);
     });
-    if (!lines.length) out.push('No readable text. It may be a scan or a picture: use look_at_page.');
+    if (!lines.length) out.push(this.occupied(p).length ? 'No readable text. It may be a scan or a picture.' : 'This page is empty: there is nothing on it yet.');
     const place = (r: PDFRectangle) => `at (${Math.round(r.x - box.x)}, ${Math.round(box.y + box.height - r.y - r.height)}), ${Math.round(r.width)} by ${Math.round(r.height)} points`;
     const pictures = this.pictures(p);
     this.seenPictures.set(p, pictures);
@@ -790,10 +801,100 @@ export class AiTools {
     return `Changed the look of ${plural(done, 'line')}.`;
   }
 
-  private async add_text({ pages, text, place, x: givenX, y: givenY, width: givenWidth, size, align, bold, italic, serif, color }: ToolInput<'add_text'>) {
+  /** Blanks for details nobody was asked about are refused, once: people want them asked. */
+  private noBlanks(text: string) {
+    const blanks = blanksIn(text);
+    if (!blanks.length || this.asked || this.blanksRefused) return;
+    this.blanksRefused = true;
+    throw new ToolProblem(`Nothing was written, because it has blanks: ${blanks.slice(0, 12).join(', ')}. Use ask_person now to ask for these details, then write it with the answers. Only if the person wants the blanks, send it again as it is.`);
+  }
+
+  private async ask_person({ intro, questions }: ToolInput<'ask_person'>) {
+    if (!this.askPerson) throw new ToolProblem('Ask in your answer instead, and wait for what the person says.');
+    const answers = await this.askPerson(intro, questions);
+    if (answers === null) throw new ToolProblem('The person pressed Stop.');
+    this.asked = true;
+    if (typeof answers === 'string') return `The person wrote instead: ${answers}`;
+    return `The person answered:\n${questions.map((q, i) => `${q.label}: ${answers[i]?.trim() || '(no answer: leave this out of the text)'}`).join('\n')}`;
+  }
+
+  /** Where something is on a page, as from-to heights from the top. */
+  private occupied(p: number): Array<[number, number]> {
+    const { engine, doc } = this.host();
+    const { x, y, width, height } = doc().pages[p].mediaBox;
+    const own = new Set(this.watermarks(p).map(w => w.text?.trim()));
+    const boxes: PDFRectangle[] = this.flow(p).lines.filter(l => l.text.trim() && !own.has(l.text.trim())).map(l => ({ x: l.x, y: l.baseline - l.fontSize * 0.25, width: l.rightEdge - l.x, height: l.fontSize * 1.1 }));
+    for (const d of this.items(p).displayList) {
+      if (d.type === 'image') boxes.push(d);
+      if (d.type !== 'path' || d.paintType === 'none') continue;
+      // White paper, a tinted page and a frame around it leave room to write.
+      const paper = d.paintType === 'fill' && d.fillColor && Math.min(...d.fillColor) > 0.97;
+      if (!paper && !(d.width > width * 0.8 && d.height > height * 0.8)) boxes.push(d);
+    }
+    boxes.push(...engine.listMarkups(doc(), p).map(m => m.box), ...engine.detectFormFieldsOnPage(doc(), p).map(f => f.rect));
+    return boxes
+      .filter(b => b.x < x + width && b.x + b.width > x && b.y < y + height && b.y + b.height > y)
+      .map(b => [y + height - b.y - b.height, y + height - b.y]);
+  }
+
+  private async write_document({ page, redo, blocks, ...rest }: ToolInput<'write_document'>) {
+    const { engine, doc } = this.host();
+    const p = this.index(page);
+    const input = { ...rest, blocks: tidyBlocks(blocks) };
+    if (!input.blocks.length) throw new ToolProblem('There is no text in it.');
+    this.noBlanks(input.blocks.map(b => b.text).join('\n'));
+    for (const b of input.blocks) {
+      const lost = await cannotWrite(b.text, { bold: b.bold ?? /title|heading/.test(b.kind), fontFamily: input.serif ? 'Times New Roman' : 'Helvetica' });
+      if (lost) throw new ToolProblem(lost);
+    }
+    await this.host().upright(p);
+    const content = () => new Uint8Array(engine.getPageContentBytes(doc().pages[p], doc().objects));
+    const now = content();
+    const last = this.written.get(p);
+    if (redo && !(last && same(last.after, now))) {
+      throw new ToolProblem(last ? 'The page was changed since you wrote on it, so that can\'t be replaced as a whole. Read the page and change its lines, with replace_lines or style_lines.' : `You have not written on page ${page} with write_document yet. Leave redo out.`);
+    }
+    const start = redo ? last!.before : now;
+    const put = async (bytes: Uint8Array) => { const at = doc().pages[p]; await engine.updatePageContent(at.contentRefs, bytes, doc().objects, true, at); };
+    if (redo) { await this.host().touch(p); await put(start); }
+    const back = async (why: string): Promise<never> => {
+      if (redo) { await put(now); this.written.set(p, { ...last!, after: content() }); }
+      throw new ToolProblem(why);
+    };
+
+    const shown = this.shown(p);
+    const area = freeArea(shown, this.occupied(p));
+    const plan = area.height > 40 ? planPage(input, area) : null;
+    if (!plan) {
+      let fits = input.blocks.length - 1;
+      while (fits > 0 && !(area.height > 40 && planPage({ ...input, blocks: input.blocks.slice(0, fits) }, area))) fits--;
+      await back(`Nothing was written: ${fits ? `only the part before "${input.blocks[fits].text.slice(0, 60)}" fits on page ${page}${input.size ? ` at ${input.size} points` : ''}. Keep the whole text: write that part here${redo ? ' with redo' : ''}, then add an empty page after it (change_pages, insert_blank) and write the rest there. Shorten it only if the person wants one page.` : `there is no room for it on page ${page}. Add an empty page first (change_pages, insert_blank) and write it there.`}`);
+    }
+    await this.host().touch(p);
+    for (const b of plan!.blocks) {
+      const at = doc().pages[p];
+      const { mediaBox: m } = at;
+      await put(insertTextBox(engine.isolateGraphicsState(content()), at, doc().objects, b.text, b.style, m.x + b.x, m.y + m.height - b.y, b.width));
+    }
+    this.written.set(p, { before: start, after: content() });
+    this.seen.delete(p);
+    return `Wrote it on page ${page} in ${plan!.size} point text. It fills ${Math.round(plan!.height / area.height * 100)}% of the space that was free.`;
+  }
+
+  /** The text size most of the page has. */
+  private usualSize(p: number): number {
+    const letters = new Map<number, number>();
+    for (const l of this.flow(p).lines) letters.set(Math.round(l.fontSize * 2) / 2, (letters.get(Math.round(l.fontSize * 2) / 2) ?? 0) + l.text.length);
+    const [most] = [...letters].sort((a, b) => b[1] - a[1]);
+    return most && most[0] >= 6 ? Math.min(most[0], 24) : 12;
+  }
+
+  private async add_text({ pages, text, place, x: givenX, y: givenY, width: givenWidth, size: givenSize, align, bold, italic, serif, color }: ToolInput<'add_text'>) {
     const { engine, doc } = this.host();
     const total = doc().pages.length;
     const list = [...new Set(pages.map(n => this.index(n)))];
+    this.noBlanks(text);
+    const size = givenSize ?? (place ? 10 : this.usualSize(list[0]));
     const style: Partial<TextBoxStyle> = {
       fontSize: size, align: align ?? 'left', bold: !!bold, italic: !!italic, color: color ?? '#000000', fontFamily: serif ? 'Times New Roman' : 'Helvetica',
     };
@@ -1014,6 +1115,8 @@ export class AiTools {
     this.seen.clear();
     this.seenPictures.clear();
     this.seenDrawings.clear();
+    if (action === 'insert_blank') this.written = new Map([...this.written].map(([p, w]) => [p >= pages[0] - 1 ? p + 1 : p, w]));
+    else this.written.clear();
     const now = this.host().doc().pages.length;
     if ((action === 'insert_blank' && now <= total) || (action === 'delete' && now >= total)) throw new Error('the pages could not be changed.');
     this.pagesChanged = true;
@@ -1118,6 +1221,7 @@ async function cannotWrite(text: string, style: Partial<TextBoxStyle>): Promise<
   return lost.length ? `these characters can't be written with the available fonts: ${lost.slice(0, 20).join(' ')}` : null;
 }
 
+const same = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((v, i) => v === b[i]);
 const flat = (s: string) => s.normalize('NFC').replace(/\s+/g, '');
 const hex = (rgb: number[]) => `#${rgb.slice(0, 3).map(v => Math.round(Math.min(1, Math.max(0, v || 0)) * 255).toString(16).padStart(2, '0')).join('')}`;
 const rgbOf = (c: string) => [1, 3, 5].map(i => parseInt(c.slice(i, i + 2), 16) / 255) as [number, number, number];
