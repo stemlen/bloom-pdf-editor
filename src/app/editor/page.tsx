@@ -5693,11 +5693,20 @@ export default function EditorPage() {
     setIsConfirmingRemoval(true);
   }, []);
 
+  /** Repeated backgrounds are taken out of the page content alone, which Undo brings back. */
+  const undoableRemoval = !!detectedWatermarks?.length && detectedWatermarks.every(d => d.metadata.patternName);
+
   const executeRemoveWatermarks = useCallback(() => {
     if (!doc || !engineRef.current || !detectedWatermarks) return;
     try {
-      const removal = engineRef.current.removeWatermarks(doc, detectedWatermarks);
-      console.log('[Editor] Removed watermarks:', removal);
+      if (!undoableRemoval) engineRef.current.removeWatermarks(doc, detectedWatermarks);
+      else {
+        const pages = [...new Set(detectedWatermarks.map(d => d.pageIndex))].filter(p => doc.pages[p]);
+        for (const p of pages) if (!historyRef.current.hasPage(p)) pushEditorHistory('baseline', undefined, p);
+        engineRef.current.removeWatermarks(doc, detectedWatermarks);
+        const batchId = `remove-watermark-${Date.now()}`;
+        for (const p of pages) pushEditorHistory('remove-watermark', undefined, p, batchId);
+      }
       setDoc({ ...doc });
       setRenderKey(k => k + 1);
       setDetectedWatermarks(null);
@@ -5707,7 +5716,7 @@ export default function EditorPage() {
       console.error('[Editor] Remove watermarks failed:', e);
       setError(actionErrorMessage('Couldn\'t remove the watermarks', e));
     }
-  }, [doc, detectedWatermarks]);
+  }, [doc, detectedWatermarks, undoableRemoval, pushEditorHistory]);
 
   const handleCancelScan = useCallback(() => {
     setDetectedWatermarks(null);
@@ -8111,7 +8120,7 @@ export default function EditorPage() {
           <div role="dialog" aria-label="Remove watermarks" className="bg-popover border border-border rounded-2xl p-6 shadow-2xl max-w-sm w-full animate-scale-in">
             <h3 className="text-foreground font-bold text-lg mb-2">Remove watermarks</h3>
             <p className="text-muted-foreground text-sm mb-6">
-              Do you really want to remove the detected watermarks from this document? This action cannot be undone.
+              Do you really want to remove the detected watermarks from this document? {undoableRemoval ? 'You can bring them back with Undo.' : 'This action cannot be undone.'}
             </p>
             <div className="flex gap-3 justify-end">
               <button

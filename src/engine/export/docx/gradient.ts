@@ -1,64 +1,12 @@
 /** Smooth shadings as gradient-filled shapes. */
 
 import type { ShadingItem } from '../../content/interpreter';
-import { getResource, resolveRef } from '../../parser/parser';
-import { PDFArray, PDFDict, PDFNumber, PDFStream, type PDFObject, type PDFPageInfo, type PDFRef } from '../../types';
+import { evaluateFunction, numbersIn } from '../../color/pdf-function';
+import { getResource } from '../../parser/parser';
+import { PDFDict, PDFStream, type PDFObject, type PDFPageInfo } from '../../types';
 import type { Gradient, Segment, Shape } from './model';
 
 type Objects = Map<string, PDFObject>;
-
-const numbers = (d: PDFDict, key: string, objects: Objects): number[] | null => {
-  const a = resolveRef(d.get(key) as PDFRef, objects);
-  return a instanceof PDFArray ? a.items.map(i => { const v = resolveRef(i as PDFRef, objects); return v instanceof PDFNumber ? v.value : 0; }) : null;
-};
-
-/** Value of a one-input PDF function. */
-function evaluate(raw: PDFObject | undefined, t: number, objects: Objects): number[] | null {
-  const fn = resolveRef(raw as PDFRef, objects);
-  if (fn instanceof PDFArray) {
-    const parts = fn.items.map(f => evaluate(f, t, objects));
-    return parts.every(p => p !== null) ? parts.flat() as number[] : null;
-  }
-  const dict = fn instanceof PDFStream ? fn.dict : fn instanceof PDFDict ? fn : null;
-  if (!dict) return null;
-  const [d0, d1] = numbers(dict, 'Domain', objects) ?? [0, 1];
-  const x = Math.max(d0, Math.min(d1, t));
-  switch (dict.getNumber('FunctionType')) {
-    case 0: {
-      const bits = dict.getNumber('BitsPerSample') ?? 8;
-      const range = numbers(dict, 'Range', objects);
-      const size = numbers(dict, 'Size', objects)?.[0] ?? 0;
-      if (!(fn instanceof PDFStream) || (bits !== 8 && bits !== 16) || !range || size < 1) return null;
-      const data = fn.getBytes();
-      const n = range.length / 2;
-      const at = ((x - d0) / (d1 - d0 || 1)) * (size - 1);
-      const lo = Math.floor(at);
-      const hi = Math.min(size - 1, lo + 1);
-      const sample = (i: number, c: number) => (bits === 8 ? (data[i * n + c] ?? 0) / 255 : (((data[(i * n + c) * 2] ?? 0) << 8) | (data[(i * n + c) * 2 + 1] ?? 0)) / 65535);
-      return Array.from({ length: n }, (_, c) => {
-        const v = sample(lo, c) * (1 - at + lo) + sample(hi, c) * (at - lo);
-        return range[c * 2] + v * (range[c * 2 + 1] - range[c * 2]);
-      });
-    }
-    case 2: {
-      const c0 = numbers(dict, 'C0', objects) ?? [0];
-      const c1 = numbers(dict, 'C1', objects) ?? [1];
-      const p = x ** (dict.getNumber('N') ?? 1);
-      return c0.map((c, i) => c + p * (c1[i] - c));
-    }
-    case 3: {
-      const fns = resolveRef(dict.get('Functions') as PDFRef, objects);
-      const bounds = numbers(dict, 'Bounds', objects) ?? [];
-      const encode = numbers(dict, 'Encode', objects) ?? [];
-      if (!(fns instanceof PDFArray)) return null;
-      const k = bounds.filter(b => x >= b).length;
-      const [lo, hi] = [bounds[k - 1] ?? d0, bounds[k] ?? d1];
-      const [e0, e1] = [encode[k * 2] ?? 0, encode[k * 2 + 1] ?? 1];
-      return evaluate(fns.items[Math.min(k, fns.items.length - 1)], e0 + ((x - lo) / (hi - lo || 1)) * (e1 - e0), objects);
-    }
-    default: return null;
-  }
-}
 
 function toHex(c: number[]): string {
   const rgb = c.length === 1 ? [c[0], c[0], c[0]] : c.length === 4 ? [0, 1, 2].map(i => (1 - c[i]) * (1 - c[3])) : c;
@@ -71,7 +19,7 @@ export function gradientShape(
 ): Shape | null {
   const raw = getResource(page.resources, 'Shading', item.name, objects);
   const dict = raw instanceof PDFStream ? raw.dict : raw instanceof PDFDict ? raw : null;
-  const coords = dict && numbers(dict, 'Coords', objects);
+  const coords = dict && numbersIn(dict, 'Coords', objects);
   const type = dict?.getNumber('ShadingType');
   if (!dict || !coords || (type !== 2 && type !== 3)) return null;
   // Without a clip the shading covers the whole page.
@@ -80,8 +28,8 @@ export function gradientShape(
   const y1 = Math.min(clip[3], page.mediaBox.height);
   if (x1 - x0 < 0.5 || y1 - y0 < 0.5) return null;
 
-  const [d0, d1] = numbers(dict, 'Domain', objects) ?? [0, 1];
-  const color = (t: number) => evaluate(dict.get('Function'), d0 + Math.max(0, Math.min(1, t)) * (d1 - d0), objects);
+  const [d0, d1] = numbersIn(dict, 'Domain', objects) ?? [0, 1];
+  const color = (t: number) => evaluateFunction(dict.get('Function'), d0 + Math.max(0, Math.min(1, t)) * (d1 - d0), objects);
   const { a, b, c, d, e, f } = item.ctm;
   const place = (x: number, y: number) => point(x * a + y * c + e, x * b + y * d + f);
   let from = 0;

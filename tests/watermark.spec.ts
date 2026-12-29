@@ -99,3 +99,37 @@ test("an image watermark keeps its pixel size and PNG transparency", async ({ pa
   // pdf.js draws it (a wrong /Width made it throw).
   await renderWithPdfJs(bytes, 3, 0.5);
 });
+
+test("a logo repeated behind the pages is found, removed and brought back by Undo", async ({ page }) => {
+  const errors = trackErrors(page);
+  await openInEditor(page, fx("tiled-logo.pdf"));
+  const colorAt = (x: number, y: number) => page.evaluate(([x, y]) => {
+    const canvas = document.querySelector("[data-testid=page-canvas] canvas.pdf-canvas") as HTMLCanvasElement;
+    const k = canvas.width / 595;
+    return [...canvas.getContext("2d")!.getImageData(Math.round(x * k), Math.round((842 - y) * k), 1, 1).data.slice(0, 3)].join();
+  }, [x, y]);
+  // The middle of a logo; one of the dots of a texture that isn't a watermark; a black square.
+  await expect.poll(() => colorAt(50, 790)).not.toBe("255,255,255");
+  const dot = await colorAt(61, 601);
+  await pickTool(page, "watermark");
+  await page.getByRole("button", { name: "Scan for Watermarks" }).click();
+  await page.getByRole("button", { name: "Remove Selected" }).click();
+  await expect(page.getByText("You can bring them back with Undo.")).toBeVisible();
+  await page.getByRole("button", { name: "Yes, Remove" }).click();
+  await expect.poll(() => colorAt(50, 790)).toBe("255,255,255");
+  expect(await colorAt(61, 601)).toBe(dot);
+  expect(await colorAt(80, 520)).toBe("0,0,0");
+
+  const { bytes } = await downloadPdf(page);
+  expect((await pdfText(bytes)).match(/Garden club entry pass/g)?.length).toBe(2);
+  expect(await pageContent(bytes, 0)).toMatch(/\/P7 scn 30 30 535 782 re n Q/);
+  // The blue frame around the second page's background stays.
+  expect(await pageContent(bytes, 1)).toMatch(/30 30 535 782 re S Q[\s\S]*\/P8 scn 60 600 300 60 re f/);
+
+  await page.getByRole("button", { name: "Undo" }).first().click();
+  await expect.poll(() => colorAt(50, 790)).not.toBe("255,255,255");
+  const undone = (await downloadPdf(page)).bytes;
+  expect(await pageContent(undone, 0)).toMatch(/535 782 re f Q/);
+  expect(await pageContent(undone, 1)).toMatch(/535 782 re B Q/);
+  expect(errors).toEqual([]);
+});

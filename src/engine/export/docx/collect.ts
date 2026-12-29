@@ -467,8 +467,9 @@ function clipBounds(clips: ClipPathNode[], point: (x: number, y: number) => [num
 
 function readPath(item: PathItem, point: (x: number, y: number) => [number, number], clip: Bounds, scale: number, model: PageModel, id: number): void {
   if (item.paintType === 'none') return;
-  const filled = item.paintType !== 'stroke' && item.fillAlpha > 0.02;
-  const stroked = item.paintType !== 'fill' && item.strokeAlpha > 0.02;
+  // Patterns have no colour of their own to take over; leaving them out keeps what lies on them readable.
+  const filled = item.paintType !== 'stroke' && item.fillColor !== null && item.fillAlpha > 0.02;
+  const stroked = item.paintType !== 'fill' && item.strokeColor !== null && item.strokeAlpha > 0.02;
   if (!filled && !stroked) return;
   const fill = filled ? hex(item.fillColor) : undefined;
   const stroke = stroked ? hex(item.strokeColor) : undefined;
