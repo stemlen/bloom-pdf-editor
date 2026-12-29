@@ -6,6 +6,7 @@ import { useRouter } from 'next/navigation';
 import {
   loadPdfFromStorage,
   clearPdfFromStorage,
+  savePdfToStorage,
   loadEditorSession,
   saveEditorSession,
   clearEditorSession,
@@ -33,7 +34,7 @@ import {
 } from './utils';
 import { changeMarkup, listMarkups, onMarkupInk, readMarkup, PDFRef, getPageContentBytes, interpretPage, findTextMatches, textMatchBounds, buildDisplayListIndex, hitTestDisplayList, isSelectableDisplayItem, EditorHistory, captureHistoryEntry, restoreAnnotSnapshot, parseOverlaySnapshot, deleteObject, visualFontSize, resolveRunStyleFlags, transformObject, applyObjectTransform, distributeTextChangeToSegments, segmentAtIndex, createVisualSignature, hitTestSignature, moveSignature, resizeSignature, rotateSignature, setSignatureOpacity, setSignatureLocked, deleteSignature, updateSignature, getSignatureLibrary, DEFAULT_SIGNATURE_SIZE, detectSignatureFieldsOnPage, hitTestSignatureField, createSignatureFieldAtPoint, applySignatureFieldAppearanceAsync, getCertificateManager, signDocumentCryptographic, validateDocumentSignatures, enableLongTermValidation, getLtvStatus, listManagedSignatures, buildRevisionViewer, lockSignaturesAfterSigning, pushRecentSignatureId, orderLibraryByRecent, SIGNATURE_SHORTCUTS } from '@/engine';
 import { listRedactionMarks } from '@/engine/editor/redaction';
-import { restoreHistoryResources } from '@/engine/editing/editor-history';
+import { mapPageIndex, restoreHistoryResources } from '@/engine/editing/editor-history';
 import { uprightPage } from '@/engine/writer/upright-page';
 import type { QuadTree, SelectableItem, EditableObject } from '@/engine';
 import { DEFAULT_TEXT_BOX_STYLE, insertTextBox, layoutTextBox, loadTextBoxFonts, resolveTextBoxStyle, unsupportedTextBoxChars, textBoxCssFamily, unsupportedStandardFontChars, type TextBoxAlign, type TextBoxList, type TextBoxStyle } from '@/engine/editor/text-box';
@@ -60,12 +61,14 @@ import { WatermarkPreview } from './components/WatermarkPreview';
 import { hitTestDrawnPath, drawnPathBounds } from './drawingHitTest';
 import { watermarkFitScale, watermarkNaturalSize } from '@/lib/watermarkFit';
 import { groupWatermarks, isVisibleWatermark, watermarkKey } from '@/lib/watermarkGroups';
+import { addToBin, shiftBin, takeFromBin, type BinnedPage } from '@/lib/pageBin';
 import { rasterizeTextLine } from '@/lib/complexTextRaster';
 import pako from 'pako';
 import { ConfirmDialogHost, confirmDialog, noticeDialog } from './components/ConfirmDialog';
 import { CompressDialog, type CompressRequest } from './components/CompressDialog';
 import { SignedCompressDialog, type SignedCompressChoice } from './components/SignedCompressDialog';
 import { ThumbnailsSidebar } from './components/ThumbnailsSidebar';
+import { NewPdfDialog } from './components/NewPdfDialog';
 import { FindReplacePanel } from './components/FindReplacePanel';
 import { ExportPanel } from './components/ExportPanel';
 import { FormFieldsLayer } from './components/FormFieldsLayer';
@@ -83,7 +86,7 @@ import { useTextStyleActions, type TextStyleUI } from './hooks/useTextStyleActio
 import { useIsMobile } from './hooks/useIsMobile';
 import { Lotus } from '@/components/art/Doodles';
 import { LostPageIllustration } from '@/components/art/Illustrations';
-import { friendlyPdfError, actionErrorMessage } from '@/lib/pdfErrors';
+import { friendlyPdfError, actionErrorMessage, looksLikePdf } from '@/lib/pdfErrors';
 
 export interface SearchMatch {
   id: string;
@@ -387,6 +390,18 @@ export default function EditorPage() {
   /** The page being worked on; null for the moment it takes to get another page ready. */
   const renderResult = rendered?.page === currentPage ? rendered.result : null;
   const [thumbnails, setThumbnails] = useState<string[]>([]);
+  /** Deleted pages, in document order. The document keeps their objects; downloads leave them out. */
+  const [pageBin, setPageBinState] = useState<BinnedPage<VisualSignature>[]>([]);
+  const pageBinRef = useRef(pageBin);
+  const setPageBin = useCallback((next: BinnedPage<VisualSignature>[]) => {
+    pageBinRef.current = next;
+    setPageBinState(next);
+  }, []);
+  const [newPdfOpen, setNewPdfOpen] = useState(false);
+  const [newPdfBusy, setNewPdfBusy] = useState(false);
+  const [newPdfError, setNewPdfError] = useState<string | null>(null);
+  /** The document is being left: a save still on its way must not bring it back. */
+  const leavingRef = useRef(false);
   const [thumbnailKey, setThumbnailKey] = useState(0);
   const [isGeneratingThumbnails, setIsGeneratingThumbnails] = useState(false);
   /** Per page, the content streams its thumbnail was drawn from (see pageContentStreams). */
@@ -1210,35 +1225,45 @@ export default function EditorPage() {
     return () => window.removeEventListener('beforeunload', handler);
   }, [isDirty]);
 
-  // Debounced IndexedDB session autosave (PDF bytes + overlay JSON)
+  // Session autosave to IndexedDB (PDF bytes + overlay JSON), for a refresh
+  const saveSession = useCallback(async () => {
+    const engine = engineRef.current;
+    if (!doc || !engine || leavingRef.current) return;
+    try {
+      const bin = pageBinRef.current.filter(b => doc.objects.has(`${b.ref.objNum}_${b.ref.genNum}`));
+      const bytes = await getPdfBackend().save(engine.withDeletedPages(doc, bin.map(b => new engine.PDFRef(b.ref.objNum, b.ref.genNum))), 'quick');
+      if (leavingRef.current) return;
+      const copy = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+      await saveEditorSession({
+        bytes: copy,
+        fileName,
+        updatedAt: Date.now(),
+        overlays: {
+          drawnPathsJson: JSON.stringify(drawnPathsRef.current),
+          floatingTextsJson: JSON.stringify(floatingTextsRef.current),
+          floatingImagesJson: JSON.stringify(floatingImagesRef.current),
+          signaturesJson: JSON.stringify(signaturesRef.current),
+          removedImagesJson: JSON.stringify(removedImagesRef.current),
+          pageBinJson: JSON.stringify(bin),
+          currentPage,
+        },
+      });
+      if (!leavingRef.current) await saveRemovedImages(removedImagesRef.current);
+    } catch (e) {
+      console.warn('[Editor] Session autosave failed:', e);
+    }
+  }, [doc, fileName, currentPage]);
+  const savedBinRef = useRef(pageBin);
   useEffect(() => {
-    if (!isDirty || !doc || !engineRef.current || isLoading) return;
+    // A page that was just deleted, or put back, is worth saving right away, downloaded or not.
+    const binChanged = savedBinRef.current !== pageBin;
+    if ((!isDirty && !binChanged) || !doc || !engineRef.current || isLoading) return;
     const timer = setTimeout(() => {
-      void (async () => {
-        try {
-          const bytes = await getPdfBackend().save(doc, 'quick');
-          const copy = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
-          await saveEditorSession({
-            bytes: copy,
-            fileName,
-            updatedAt: Date.now(),
-            overlays: {
-              drawnPathsJson: JSON.stringify(drawnPathsRef.current),
-              floatingTextsJson: JSON.stringify(floatingTextsRef.current),
-              floatingImagesJson: JSON.stringify(floatingImagesRef.current),
-              signaturesJson: JSON.stringify(signaturesRef.current),
-              removedImagesJson: JSON.stringify(removedImagesRef.current),
-              currentPage,
-            },
-          });
-          await saveRemovedImages(removedImagesRef.current);
-        } catch (e) {
-          console.warn('[Editor] Session autosave failed:', e);
-        }
-      })();
-    }, 2500);
+      savedBinRef.current = pageBin;
+      void saveSession();
+    }, binChanged ? 200 : 2500);
     return () => clearTimeout(timer);
-  }, [isDirty, doc, fileName, currentPage, isLoading, drawnPaths, floatingTexts, floatingImages, signatures, removedImages, renderKey]);
+  }, [isDirty, doc, isLoading, saveSession, pageBin, drawnPaths, floatingTexts, floatingImages, signatures, removedImages, renderKey]);
 
   // Caret blinking
   const caretVisibleRef = useRef(true);
@@ -1331,6 +1356,12 @@ export default function EditorPage() {
             const parsed = await getPdfBackend().parse(new Uint8Array(session.bytes));
             if (cancelled) return;
             if (!engine.securityEngine.isEncrypted(parsed)) {
+              // Saving may have renumbered the pages in the bin: the file lists them in the same order.
+              const kept = engine.takeDeletedPages(parsed);
+              const bin = parseOverlaySnapshot<BinnedPage<VisualSignature>[]>(session.overlays?.pageBinJson || '[]');
+              const restored = bin.length === kept.length ? bin.map((b, i) => ({ ...b, ref: { objNum: kept[i].objNum, genNum: kept[i].genNum } })) : [];
+              savedBinRef.current = restored;
+              setPageBin(restored);
               await finishLoad(parsed, engine, {
                 pageIndex: session.overlays?.currentPage ?? 0,
                 overlays: {
@@ -1353,6 +1384,8 @@ export default function EditorPage() {
         await clearRemovedImages();
         setRemovedImages([]);
         removedImagesRef.current = [];
+        savedBinRef.current = [];
+        setPageBin(savedBinRef.current);
         setDrawnPaths([]);
         drawnPathsRef.current = [];
         setFloatingTexts([]);
@@ -1387,7 +1420,7 @@ export default function EditorPage() {
 
     init();
     return () => { cancelled = true; };
-  }, [router]);
+  }, [router, setPageBin]);
 
   const handlePasswordSubmit = useCallback(async (password: string) => {
     const engine = engineRef.current;
@@ -5919,7 +5952,7 @@ export default function EditorPage() {
       const edited = editedRef.current || drawnPathsRef.current.length + floatingTextsRef.current.length
         + floatingImagesRef.current.length + signaturesRef.current.length > 0;
       const size = doc.rawBytes?.length || (await getPdfBackend().save(exportDoc, 'optimized')).length;
-      setCompressRequest({ doc: exportDoc, original: edited || !doc.rawBytes?.length ? null : doc.rawBytes, currentSize: size });
+      setCompressRequest({ doc: engineRef.current.withoutDeletedPages(exportDoc), original: edited || !doc.rawBytes?.length ? null : doc.rawBytes, currentSize: size });
     } catch (e) {
       console.error('[Editor] Compression could not start:', e);
       setError(actionErrorMessage('Couldn\'t compress the PDF', e));
@@ -5938,7 +5971,30 @@ export default function EditorPage() {
     setIsDirty(false);
   }, [fileName, compressRequest]);
 
+  /** Another PDF takes this one's place. Reloading starts the editor clean, as from the home page. */
+  const handleNewPdf = useCallback(async (file: File) => {
+    setNewPdfError(null);
+    setNewPdfBusy(true);
+    try {
+      const buffer = await file.arrayBuffer();
+      if (!looksLikePdf(new Uint8Array(buffer, 0, Math.min(1029, buffer.byteLength)))) {
+        setNewPdfError(`"${file.name}" isn't a PDF. Please choose a PDF file.`);
+        setNewPdfBusy(false);
+        return;
+      }
+      leavingRef.current = true;
+      await savePdfToStorage(buffer, file.name);
+      flushSync(() => setIsDirty(false));
+      window.location.reload();
+    } catch (e) {
+      leavingRef.current = false;
+      setNewPdfError(actionErrorMessage('Couldn\'t open the file', e));
+      setNewPdfBusy(false);
+    }
+  }, [setIsDirty]);
+
   const handleClose = useCallback(async () => {
+    leavingRef.current = true;
     await clearEditorSession();
     await clearPdfFromStorage();
     router.push('/');
@@ -5949,11 +6005,22 @@ export default function EditorPage() {
     nextDoc: PDFDocumentData,
     nextCurrentPage?: number,
     pageChange?: Parameters<EditorHistory['applyPageChange']>[0],
+    /** When the page went to the bin, or came out of it. */
+    nextBin?: BinnedPage<VisualSignature>[],
   ) => {
     // Undo entries are keyed by page index: renumber them with the pages.
     if (pageChange) {
       historyRef.current.applyPageChange(pageChange);
       syncTxState();
+      // Signatures lie over a page by number, and go or move with it.
+      const moved = signaturesRef.current.flatMap((sig) => {
+        const pageIndex = mapPageIndex(pageChange, sig.pageIndex);
+        return pageIndex == null ? [] : [{ ...sig, pageIndex }];
+      });
+      signaturesRef.current = moved;
+      setSignatures(moved);
+      setPageBin(nextBin ?? shiftBin(pageBinRef.current, pageChange));
+      setDetectedWatermarks(null);
     }
     setDoc({ ...nextDoc });
     setTotalPages(nextDoc.pages.length);
@@ -5965,7 +6032,7 @@ export default function EditorPage() {
     setIsDirty(true);
     setRenderKey((k) => k + 1);
     setThumbnailKey((k) => k + 1);
-  }, [currentPage, syncTxState]);
+  }, [currentPage, syncTxState, setPageBin]);
 
   const downloadPdfBytes = useCallback((bytes: Uint8Array, name: string) => {
     const blob = new Blob([bytes as unknown as BlobPart], { type: 'application/pdf' });
@@ -5980,18 +6047,52 @@ export default function EditorPage() {
   const handleDeletePage = useCallback((index: number) => {
     if (!doc || !engineRef.current) return;
     try {
+      const { ref } = doc.pages[index];
       engineRef.current.deletePage(doc, index);
+      const bin = addToBin(pageBinRef.current, {
+        id: crypto.randomUUID(),
+        ref: { objNum: ref.objNum, genNum: ref.genNum },
+        number: index + 1,
+        slot: index,
+        thumbnail: thumbnails[index],
+        signatures: signaturesRef.current.filter(sig => sig.pageIndex === index),
+      });
+      // Until they are drawn again, thumbnails must still match their pages.
+      setThumbnails(prev => prev.filter((_, i) => i !== index));
       let nextPage = currentPage;
       if (currentPage === index) {
         nextPage = Math.min(index, doc.pages.length - 1);
       } else if (currentPage > index) {
         nextPage = currentPage - 1;
       }
-      refreshAfterPageOp(doc, nextPage, { kind: 'delete', index });
+      refreshAfterPageOp(doc, nextPage, { kind: 'delete', index }, bin);
     } catch (e) {
       setError(actionErrorMessage('Couldn\'t delete the page', e));
     }
-  }, [doc, currentPage, refreshAfterPageOp]);
+  }, [doc, currentPage, thumbnails, refreshAfterPageOp]);
+
+  const handleRestorePage = useCallback((id: string) => {
+    const engine = engineRef.current;
+    const item = pageBinRef.current.find(b => b.id === id);
+    if (!doc || !engine || !item) return;
+    try {
+      const { slot } = item;
+      engine.restorePage(doc, new engine.PDFRef(item.ref.objNum, item.ref.genNum), slot);
+      setThumbnails(prev => (item.thumbnail ? [...prev.slice(0, slot), item.thumbnail, ...prev.slice(slot)] : prev));
+      refreshAfterPageOp(doc, slot, { kind: 'insert', index: slot, count: 1 }, takeFromBin(pageBinRef.current, id));
+      const back = [...signaturesRef.current, ...item.signatures.map(sig => ({ ...sig, pageIndex: slot }))];
+      signaturesRef.current = back;
+      setSignatures(back);
+    } catch (e) {
+      setError(actionErrorMessage('Couldn\'t bring the page back', e));
+    }
+  }, [doc, refreshAfterPageOp]);
+
+  /** Finish what is being typed or drawn on this page before pages move. */
+  const settlePage = async () => {
+    await settleEdits();
+    await commitDrawingsToPdf();
+  };
 
   const handleRotatePage = useCallback((index: number) => {
     if (!doc || !engineRef.current) return;
@@ -6105,7 +6206,7 @@ export default function EditorPage() {
     if (!doc || doc.pages.length <= 1) return;
     const ok = await confirmDialog({
       title: `Remove page ${currentPage + 1}?`,
-      description: 'The page and everything on it will be removed from this document.',
+      description: 'You can bring it back from the recycle bin.',
       confirmLabel: 'Remove page',
       destructive: true,
     });
@@ -6308,7 +6409,7 @@ export default function EditorPage() {
       },
       confirmDelete: pages => confirmDialog({
         title: pages.length === 1 ? `Delete page ${pages[0]}?` : `Delete ${pages.length} pages?`,
-        description: `The AI wants to delete ${pages.length === 1 ? 'this page' : `pages ${pages.join(', ')}`}. This can't be undone.`,
+        description: `The AI wants to delete ${pages.length === 1 ? 'this page' : `pages ${pages.join(', ')}`}. You can bring ${pages.length === 1 ? 'it' : 'them'} back from the recycle bin.`,
         confirmLabel: 'Delete',
         destructive: true,
       }),
@@ -6758,6 +6859,9 @@ export default function EditorPage() {
     );
   }
 
+  // Cleaning the document of hidden data takes deleted pages with it.
+  const binnedPages = pageBin.filter(b => doc?.objects.has(`${b.ref.objNum}_${b.ref.genNum}`));
+
   // ── Main editor UI ──
   return (
     <div className="flex flex-col h-screen font-sans bg-surface text-app selection:bg-primary/30 overflow-hidden">
@@ -6789,6 +6893,7 @@ export default function EditorPage() {
           replacingEmbeddedImageRef.current = null;
           fileInputRef.current?.click();
         }}
+        onNewPdf={() => { setNewPdfError(null); void settleEdits().then(() => setNewPdfOpen(true)); }}
         isPanelOpen={isPanelOpen}
         onTogglePanel={() => setIsPanelOpen(!isPanelOpen)}
         isMobile={isMobile}
@@ -6808,7 +6913,10 @@ export default function EditorPage() {
             onPageSelect={(i) => {
               void goToPage(i);
             }}
-            onDeletePage={(...args) => void settleEdits().then(() => handleDeletePage(...args))}
+            onDeletePage={(...args) => void settlePage().then(() => handleDeletePage(...args))}
+            bin={binnedPages}
+            onRestorePage={(id) => void settlePage().then(() => handleRestorePage(id))}
+            onEmptyBin={() => setPageBin([])}
             onInsertBlankPage={(...args) => void settleEdits().then(() => handleInsertBlankPage(...args))}
             onInsertPdf={(...args) => void settleEdits().then(() => handleInsertPdf(...args))}
             onRotatePage={(...args) => void settleEdits().then(() => handleRotatePage(...args))}
@@ -6816,7 +6924,7 @@ export default function EditorPage() {
             onMergePdf={(...args) => void settleEdits().then(() => handleMergePdf(...args))}
             onSplitCurrentPage={handleSplitCurrentPage}
             onSplitAllPages={handleSplitAllPages}
-            onRemoveCurrentPage={(...args) => void settleEdits().then(() => handleRemoveCurrentPage(...args))}
+            onRemoveCurrentPage={(...args) => void settlePage().then(() => handleRemoveCurrentPage(...args))}
           />
           </div>
         )}
@@ -8124,7 +8232,10 @@ export default function EditorPage() {
               void goToPage(i);
               setShowMobileThumbnails(false);
             }}
-            onDeletePage={(...args) => void settleEdits().then(() => handleDeletePage(...args))}
+            onDeletePage={(...args) => void settlePage().then(() => handleDeletePage(...args))}
+            bin={binnedPages}
+            onRestorePage={(id) => void settlePage().then(() => handleRestorePage(id))}
+            onEmptyBin={() => setPageBin([])}
             onInsertBlankPage={(...args) => void settleEdits().then(() => handleInsertBlankPage(...args))}
             onInsertPdf={(...args) => void settleEdits().then(() => handleInsertPdf(...args))}
             onRotatePage={(...args) => void settleEdits().then(() => handleRotatePage(...args))}
@@ -8132,7 +8243,7 @@ export default function EditorPage() {
             onMergePdf={(...args) => void settleEdits().then(() => handleMergePdf(...args))}
             onSplitCurrentPage={handleSplitCurrentPage}
             onSplitAllPages={handleSplitAllPages}
-            onRemoveCurrentPage={(...args) => void settleEdits().then(() => handleRemoveCurrentPage(...args))}
+            onRemoveCurrentPage={(...args) => void settlePage().then(() => handleRemoveCurrentPage(...args))}
             isMobile={true}
             onClose={() => setShowMobileThumbnails(false)}
           />
@@ -8173,6 +8284,18 @@ export default function EditorPage() {
         </div>
       )}
 
+      <NewPdfDialog
+        open={newPdfOpen}
+        onOpenChange={setNewPdfOpen}
+        fileName={fileName}
+        isDirty={isDirty}
+        binnedPages={binnedPages.length}
+        isSaving={isSaving}
+        isOpening={newPdfBusy}
+        error={newPdfError}
+        onDownload={() => void handleDownload()}
+        onFile={(file) => void handleNewPdf(file)}
+      />
       <SignatureCreateDialog
         open={signatureCreateOpen}
         onOpenChange={setSignatureCreateOpen}

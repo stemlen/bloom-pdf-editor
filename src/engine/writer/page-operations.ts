@@ -25,7 +25,7 @@ import {
   type PDFPageInfo,
   type PDFRectangle,
 } from '../types';
-import { resolveRef } from '../parser/parser';
+import { readPageInfo, resolveRef } from '../parser/parser';
 import { getNextObjNum } from './serializer';
 
 // ─── Page deletion ──────────────────────────────────────────────────────────
@@ -43,7 +43,11 @@ export function deletePage(doc: PDFDocumentData, pageIndex: number): void {
   }
 
   // Remove from our pages array
-  doc.pages.splice(pageIndex, 1);
+  const [gone] = doc.pages.splice(pageIndex, 1);
+  // Its object stays, complete in itself, for restorePage. Saved files leave it out.
+  materializeInheritedAttributes(gone, doc.objects);
+  const root = doc.catalog.getRef('Pages');
+  if (root) gone.dict.set('Parent', root);
 
   // Re-index remaining pages
   for (let i = pageIndex; i < doc.pages.length; i++) {
@@ -65,6 +69,99 @@ export function deletePages(doc: PDFDocumentData, indices: number[]): void {
   for (const idx of sorted) {
     deletePage(doc, idx);
   }
+}
+
+/** Put a page deleted earlier back at `atIndex`: the same object, so its fields and links still work. */
+export function restorePage(doc: PDFDocumentData, ref: PDFRef, atIndex: number): void {
+  const dict = doc.objects.get(ref.toKey());
+  if (!(dict instanceof PDFDict)) throw new Error('This page is no longer in the document');
+  if (doc.pages.some(p => p.ref.equals(ref))) throw new Error('This page is already in the document');
+  const index = Math.max(0, Math.min(atIndex, doc.pages.length));
+  doc.pages.splice(index, 0, readPageInfo(dict, ref, index, obj => resolveRef(obj, doc.objects)));
+  doc.pages.forEach((p, i) => { p.index = i; });
+  rebuildKidsArray(doc);
+}
+
+const KEPT_PAGES = 'BloomDeletedPages';
+
+/**
+ * A copy of the document that, once saved, still holds deleted pages. Only for the copy the
+ * browser keeps between visits: a file for the person must not contain pages they deleted.
+ */
+export function withDeletedPages(doc: PDFDocumentData, refs: PDFRef[]): PDFDocumentData {
+  const root = doc.xref.trailerDict.getRef('Root');
+  if (!refs.length || !root) return doc;
+  const catalog = new PDFDict([...doc.catalog.entries()]);
+  catalog.set(KEPT_PAGES, new PDFArray(refs));
+  return { ...doc, catalog, objects: new Map(doc.objects).set(root.toKey(), catalog) };
+}
+
+/** The deleted pages such a copy holds, in the order given. The document itself no longer lists them. */
+export function takeDeletedPages(doc: PDFDocumentData): PDFRef[] {
+  const list = doc.catalog.get(KEPT_PAGES);
+  doc.catalog.delete(KEPT_PAGES);
+  const root = doc.xref.trailerDict.getRef('Root');
+  const stored = root && doc.objects.get(root.toKey());
+  if (stored instanceof PDFDict) stored.delete(KEPT_PAGES);
+  return list instanceof PDFArray ? list.items.filter((r): r is PDFRef => r instanceof PDFRef) : [];
+}
+
+/**
+ * The document without what is left of deleted pages. Their form fields still point at them,
+ * so removing unused objects alone would leave the whole page hidden in the saved file.
+ */
+export function withoutDeletedPages(doc: PDFDocumentData): PDFDocumentData {
+  const keep = new Set(doc.pages.map(p => p.ref.toKey()));
+  const kept = doc.catalog.get(KEPT_PAGES);
+  if (kept instanceof PDFArray) for (const ref of kept.items) if (ref instanceof PDFRef) keep.add(ref.toKey());
+
+  const pages = [...doc.objects].filter(([key, obj]) => obj instanceof PDFDict && obj.getName('Type') === 'Page' && !keep.has(key));
+  if (!pages.length) return doc;
+  const objects = new Map(doc.objects);
+  const follow = (obj: PDFObject | undefined) => (obj instanceof PDFRef ? objects.get(obj.toKey()) : obj);
+  const gone = new Set<string>();
+  for (const [key, page] of pages) {
+    const annots = follow((page as PDFDict).get('Annots'));
+    if (annots instanceof PDFArray) for (const ref of annots.items) if (ref instanceof PDFRef) gone.add(ref.toKey());
+    gone.add(key);
+  }
+  // An annotation that a page still in the document shows too stays.
+  for (const page of doc.pages) {
+    const annots = follow(page.dict.get('Annots'));
+    if (annots instanceof PDFArray) for (const ref of annots.items) if (ref instanceof PDFRef) gone.delete(ref.toKey());
+  }
+
+  /** The list without fields that were only on deleted pages. Changes copies: the open document may restore them. */
+  const prune = (list: PDFArray, depth: number): PDFArray => new PDFArray(list.items.filter((ref) => {
+    if (!(ref instanceof PDFRef)) return true;
+    if (gone.has(ref.toKey())) return false;
+    const field = objects.get(ref.toKey());
+    const kids = field instanceof PDFDict ? follow(field.get('Kids')) : undefined;
+    if (!(field instanceof PDFDict) || !(kids instanceof PDFArray) || depth > 30) return true;
+    const left = prune(kids, depth + 1);
+    if (left.length === kids.length) return true;
+    const copy = new PDFDict([...field.entries()]);
+    copy.set('Kids', left);
+    objects.set(ref.toKey(), copy);
+    return left.length > 0;
+  }));
+  let { catalog } = doc;
+  const form = follow(catalog.get('AcroForm'));
+  const fields = form instanceof PDFDict ? follow(form.get('Fields')) : undefined;
+  if (form instanceof PDFDict && fields instanceof PDFArray) {
+    const copy = new PDFDict([...form.entries()]);
+    copy.set('Fields', prune(fields, 0));
+    const at = catalog.get('AcroForm');
+    if (at instanceof PDFRef) objects.set(at.toKey(), copy);
+    else {
+      catalog = new PDFDict([...catalog.entries()]);
+      catalog.set('AcroForm', copy);
+      const root = doc.xref.trailerDict.getRef('Root');
+      if (root) objects.set(root.toKey(), catalog);
+    }
+  }
+  for (const key of gone) objects.delete(key);
+  return { ...doc, catalog, objects };
 }
 
 // ─── Page reordering ────────────────────────────────────────────────────────

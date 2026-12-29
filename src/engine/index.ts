@@ -323,6 +323,10 @@ export {
   insertBlankPage,
   extractPages,
   insertPagesFromDocument,
+  restorePage,
+  withDeletedPages,
+  takeDeletedPages,
+  withoutDeletedPages,
 } from './writer/page-operations';
 
 export { measureTextLine, measureTextRange, shapedGlyphsToPositions } from './fonts/measurement';

@@ -2,10 +2,12 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  Combine, FilePlus, Files, FileText, LayoutGrid, Loader2, Minimize2, MoreHorizontal, Plus, RotateCw, Scissors, Trash2, X,
+  ArrowLeft, Combine, FilePlus, Files, FileText, LayoutGrid, Loader2, Minimize2, MoreHorizontal, Plus, RotateCw, Scissors, Trash2, Undo2, X,
   type LucideIcon,
 } from 'lucide-react';
 import * as Tooltip from '@radix-ui/react-tooltip';
+import { plural } from '@/lib/format';
+import type { BinnedPage } from '@/lib/pageBin';
 import { confirmDialog } from './ConfirmDialog';
 
 interface ThumbnailsSidebarProps {
@@ -23,6 +25,10 @@ interface ThumbnailsSidebarProps {
   onSplitCurrentPage?: () => void;
   onSplitAllPages?: () => void;
   onRemoveCurrentPage?: () => void;
+  /** Deleted pages, in document order. */
+  bin: BinnedPage[];
+  onRestorePage: (id: string) => void;
+  onEmptyBin: () => void;
   isMobile?: boolean;
   onClose?: () => void;
 }
@@ -117,6 +123,9 @@ export function ThumbnailsSidebar({
   onSplitCurrentPage,
   onSplitAllPages,
   onRemoveCurrentPage,
+  bin,
+  onRestorePage,
+  onEmptyBin,
   isMobile = false,
   onClose,
 }: ThumbnailsSidebarProps) {
@@ -127,6 +136,7 @@ export function ThumbnailsSidebar({
   const [dropTarget, setDropTarget] = useState<number | null>(null);
   const dragIndexRef = useRef<number | null>(null);
   const [isExpanded, setIsExpanded] = useState(false);
+  const [showBin, setShowBin] = useState(false);
 
   useEffect(() => {
     dragIndexRef.current = dragIndex;
@@ -230,7 +240,7 @@ export function ThumbnailsSidebar({
           ? 'fixed left-0 top-0 bottom-0 w-[75vw] max-w-[300px] z-50 mobile-drawer-left overflow-y-auto'
           : isExpanded
             ? 'absolute inset-0 z-30 overflow-hidden'
-            : 'relative w-[190px] z-10 overflow-hidden'
+            : 'relative w-[236px] z-10 overflow-hidden'
       }`}>
         <input
           type="file"
@@ -260,6 +270,19 @@ export function ThumbnailsSidebar({
               {isExpanded ? <Minimize2 size={16} /> : <LayoutGrid size={16} />}
             </button>
           )}
+          <button
+            type="button"
+            aria-label={bin.length ? `Recycle bin, ${plural(bin.length, 'page')}` : 'Recycle bin'}
+            title="Recycle bin: deleted pages"
+            aria-pressed={showBin}
+            className={`${HEADER_BUTTON} relative ${showBin ? 'bg-primary/10 text-primary' : ''}`}
+            onClick={() => setShowBin(!showBin)}
+          >
+            <Trash2 size={16} />
+            {bin.length > 0 && (
+              <span aria-hidden className="absolute -top-0.5 -right-0.5 min-w-4 h-4 px-1 rounded-full bg-primary text-primary-foreground text-[10px] font-semibold leading-4 text-center tabular-nums">{bin.length}</span>
+            )}
+          </button>
           <PageMenu
             label="Add pages"
             icon={<Plus size={18} />}
@@ -282,7 +305,56 @@ export function ThumbnailsSidebar({
           )}
         </div>
 
-        <div className={`flex-1 min-h-0 overflow-y-auto px-3 pt-1 pb-3 flex ${isExpanded ? 'flex-row flex-wrap gap-x-2 gap-y-6 items-stretch content-start' : 'flex-col gap-3'}`}>
+        {showBin && (
+          <div data-testid="page-bin" className="flex-1 min-h-0 flex flex-col">
+            <div className="flex items-center gap-1 px-3 pt-1 pb-2">
+              <button type="button" onClick={() => setShowBin(false)} aria-label="Back to pages" title="Back to pages" className={HEADER_BUTTON}><ArrowLeft size={16} /></button>
+              <h3 className="flex-1 text-[13px] font-semibold">Recycle bin</h3>
+              {bin.length > 0 && (
+                <button
+                  type="button"
+                  className="rounded-md px-2 py-1 text-[12.5px] font-medium text-destructive hover:bg-destructive/10"
+                  onClick={() => {
+                    void confirmDialog({
+                      title: 'Empty the recycle bin?',
+                      description: `${plural(bin.length, 'deleted page')} will be gone for good.`,
+                      confirmLabel: 'Empty bin',
+                      destructive: true,
+                    }).then((ok) => { if (ok) onEmptyBin(); });
+                  }}
+                >
+                  Empty
+                </button>
+              )}
+            </div>
+            {bin.length === 0 ? (
+              <div className="px-5 py-10 text-center text-muted-foreground">
+                <Trash2 size={24} className="mx-auto mb-2 opacity-60" />
+                <p className="text-[13px] font-medium text-foreground">No deleted pages</p>
+                <p className="mt-1 text-[12.5px] leading-snug">Pages you delete wait here until you open another PDF.</p>
+              </div>
+            ) : (
+              <ul className={`flex-1 min-h-0 overflow-y-auto px-3 pb-3 ${isExpanded ? 'flex flex-wrap content-start gap-4' : 'space-y-3'}`}>
+                {bin.map(item => (
+                  <li key={item.id} data-testid="binned-page" className={`rounded-xl border border-border p-2 ${isExpanded ? 'w-48' : ''}`}>
+                    <div className="overflow-hidden rounded-md bg-white ring-1 ring-border">
+                      {item.thumbnail
+                        // eslint-disable-next-line @next/next/no-img-element
+                        ? <img src={item.thumbnail} alt={`Deleted page ${item.number}`} className="w-full opacity-75" draggable={false} />
+                        : <div className="flex aspect-[1/1.4] items-center justify-center text-neutral-400"><FileText size={24} /></div>}
+                    </div>
+                    <p className="mt-2 text-[12.5px] text-muted-foreground"><span className="font-semibold text-foreground">Page {item.number}</span> when deleted</p>
+                    <button type="button" onClick={() => onRestorePage(item.id)} className="mt-1.5 flex h-8 w-full items-center justify-center gap-1.5 rounded-lg bg-primary/10 text-[12.5px] font-semibold text-primary transition-colors hover:bg-primary/20">
+                      <Undo2 size={14} /> Put back as page {item.slot + 1}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+
+        <div className={`${showBin ? 'hidden' : 'flex'} flex-1 min-h-0 overflow-y-auto px-3 pt-1 pb-3 ${isExpanded ? 'flex-row flex-wrap gap-x-2 gap-y-6 items-stretch content-start' : 'flex-col gap-3'}`}>
           {!isGeneratingThumbnails && thumbnails.length > 0 && (
             renderInsertBar(0)
           )}
@@ -362,7 +434,7 @@ export function ThumbnailsSidebar({
                             e.stopPropagation();
                             void confirmDialog({
                               title: `Delete page ${i + 1}?`,
-                              description: 'The page and everything on it will be removed from this document.',
+                              description: 'You can bring it back from the recycle bin.',
                               confirmLabel: 'Delete page',
                               destructive: true,
                             }).then((ok) => {

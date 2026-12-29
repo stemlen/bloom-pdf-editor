@@ -398,7 +398,7 @@ export async function pdfBytesForConversion(
   const objects = new Map(doc.objects);
   const encryptRef = trailer.getRef('Encrypt');
   if (encryptRef) objects.delete(encryptRef.toKey());
-  return engine.serializeDocument({ ...doc, objects, xref: { ...doc.xref, trailerDict: plainTrailer } });
+  return engine.serializeDocument(engine.withoutDeletedPages({ ...doc, objects, xref: { ...doc.xref, trailerDict: plainTrailer } }));
 }
 
 /** True when the file was encrypted (the editor holds it decrypted in memory). */

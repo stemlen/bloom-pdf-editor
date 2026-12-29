@@ -1,16 +1,7 @@
 import { readFileSync } from "node:fs";
 import { expect, test, type Page } from "@playwright/test";
-import { download, downloadPdf, fx, openInEditor, pageImages, pdfDoc, pickTool, trackErrors } from "./helpers";
+import { createTypedSignature, download, downloadPdf, fx, openInEditor, pageImages, pdfDoc, pickTool, trackErrors } from "./helpers";
 import { inkIn, renderWithPdfJs } from "./pdfjs-render";
-
-async function createTypedSignature(page: Page, name = "Asha Gardener") {
-  await page.getByRole("button", { name: "Create signature" }).click();
-  const dialog = page.getByRole("dialog", { name: "Create signature" });
-  await dialog.getByRole("tab", { name: "Type" }).or(dialog.getByRole("button", { name: "Type", exact: true })).first().click();
-  await dialog.getByPlaceholder("Type your name").fill(name);
-  await dialog.getByRole("button", { name: "Save to library" }).click();
-  await expect(dialog).toBeHidden();
-}
 
 test("create a typed signature, place it on the page and download it", async ({ page }) => {
   const errors = trackErrors(page);
