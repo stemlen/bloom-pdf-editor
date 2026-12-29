@@ -30,6 +30,7 @@ import {
   type PDFPageInfo,
 } from '../types';
 import { getPageContentBytes } from '../parser/parser';
+import { listOwnWatermarks, withoutOwnWatermarks } from './own-watermarks';
 import { removePatternWatermarks } from './pattern-watermarks';
 import { detectWatermarks, type DetectedWatermark } from './watermark-detector';
 
@@ -118,7 +119,7 @@ export function removeWatermarks(
 
     // 2. Remove content-stream watermarks
     if (contentDetections.length > 0) {
-      const contentResults = removeContentStreamWatermarks(page, doc.objects, contentDetections, pageIndex);
+      const contentResults = removeContentStreamWatermarks(page, doc.objects, contentDetections, pageIndex, keepResources);
       results.push(...contentResults);
     }
 
@@ -314,6 +315,7 @@ function removeContentStreamWatermarks(
   objects: Map<string, PDFObject>,
   detections: DetectedWatermark[],
   pageIndex: number,
+  keepResources = false,
 ): RemovalResult[] {
   const results: RemovalResult[] = [];
 
@@ -356,27 +358,25 @@ function removeContentStreamWatermarks(
     return results;
   }
 
-  // Collect all watermark indicators from detections
+  // Collect all watermark indicators from detections. The ones Bloom added are known
+  // by name and taken out one by one, so that the others on the page stay.
   const wmTexts = new Set<string>();
   const wmGSNames = new Set<string>();
   const wmImageNames = new Set<string>();
+  const own: Array<{ id: string; text?: string }> = [];
 
   for (const det of detections) {
-    if (det.text && det.text.trim().length > 0) {
-      wmTexts.add(det.text.trim());
+    const names = [det.metadata?.gsName, det.metadata?.extGStateName, det.metadata?.imageName].filter((n): n is string => typeof n === 'string');
+    const ownName = names.find(n => /^(GS_wm_|ImWM_)/.test(n));
+    if (ownName) {
+      own.push({ id: ownName.replace(/^(GS_wm_|ImWM_)/, '').replace(/_tx$/, ''), text: det.text?.trim() });
+      continue;
     }
-    // Collect ExtGState names from detection metadata
-    const gsName = det.metadata?.gsName as string | undefined;
-    if (gsName) wmGSNames.add(gsName);
-    const extGStateName = det.metadata?.extGStateName as string | undefined;
-    if (extGStateName) wmGSNames.add(extGStateName);
-    // Collect image names
-    const imgName = det.metadata?.imageName as string | undefined;
-    if (imgName) wmImageNames.add(imgName);
+    if (det.text && det.text.trim().length > 0) wmTexts.add(det.text.trim());
+    if (typeof det.metadata?.gsName === 'string') wmGSNames.add(det.metadata.gsName);
+    if (typeof det.metadata?.extGStateName === 'string') wmGSNames.add(det.metadata.extGStateName);
+    if (typeof det.metadata?.imageName === 'string') wmImageNames.add(det.metadata.imageName);
   }
-
-  // Also include our engine's naming conventions
-  // (GS_wm_* and ImWM_* are always watermark-related)
 
   // For each content stream, attempt watermark removal
   for (const ref of contentRefs) {
@@ -389,6 +389,19 @@ function removeContentStreamWatermarks(
     let modifiedStr = contentStr;
     let modifications = 0;
 
+    const added = own.length ? listOwnWatermarks(rawBytes) : [];
+    const mine = new Set(own.flatMap(({ id, text }) => {
+      const named = added.filter(w => w.id === id);
+      // Files from before names were unique: tell them apart by their words.
+      const same = named.filter(w => !!text && w.text?.trim() === text);
+      return same.length ? same : named;
+    }));
+    if (mine.size) {
+      modifiedStr = bytesToString(withoutOwnWatermarks(rawBytes, [...mine]));
+      modifications += mine.size;
+    }
+    const before = modifications;
+
     // ── PRIMARY STRATEGY: Remove entire q...Q blocks that contain
     //    watermark indicators (GS names, watermark text, or watermark images).
     //    This removes both the transparency AND the content in one shot.
@@ -400,7 +413,7 @@ function removeContentStreamWatermarks(
 
     // ── FALLBACK: If block removal didn't find anything, try removing
     //    individual BT...ET text blocks containing watermark text
-    if (modifications === 0) {
+    if (modifications === before) {
       const { result: afterBTRemoval, count: btCount } = removeWatermarkBTBlocks(
         modifiedStr, wmTexts,
       );
@@ -409,7 +422,7 @@ function removeContentStreamWatermarks(
     }
 
     // ── FALLBACK: Remove individual text operations (Tj/TJ) with watermark text
-    if (modifications === 0) {
+    if (modifications === before) {
       const { result: afterTextRemoval, count: textCount } = removeWatermarkTextOps(
         modifiedStr, wmTexts,
       );
@@ -417,17 +430,13 @@ function removeContentStreamWatermarks(
       modifications += textCount;
     }
 
-    // ── CLEANUP: Remove any remaining orphaned GS_wm_*/ImWM_* references
-    //    (only our engine's naming convention — safe to remove)
-    const { result: afterGSCleanup, count: gsCleanupCount } = removeOrphanedWatermarkOps(modifiedStr);
-    modifiedStr = afterGSCleanup;
-    modifications += gsCleanupCount;
-
     // ── FORM XOBJECT SCAN: Also process form XObjects that may contain watermarks
-    const formModCount = removeWatermarksFromFormXObjects(
-      page, objects, wmTexts, wmGSNames, wmImageNames,
-    );
-    modifications += formModCount;
+    const forms = removeWatermarksFromFormXObjects(page, objects, wmTexts, wmGSNames, keepResources);
+    // Undo puts the page content back, but not a deleted form: leave that, and stop drawing it.
+    if (keepResources) for (const name of forms) {
+      const drawn = new RegExp(`/${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s+Do\\b`, 'g');
+      modifiedStr = modifiedStr.replace(drawn, () => { modifications++; return ''; });
+    } else modifications += forms.length;
 
     // A new object in place of the old one, so that pages drawn earlier are known to be
     // out of date (also when only a form they draw is gone), and the old one can be put back.
@@ -524,11 +533,6 @@ function removeWatermarkQBlocks(
         }
       }
 
-      // Check for our engine's GS naming convention
-      if (!isWatermarkBlock && /\/GS_wm_[\w-]+\s+gs/.test(blockContent)) {
-        isWatermarkBlock = true;
-      }
-
       // Check for watermark text
       if (!isWatermarkBlock) {
         for (const text of wmTexts) {
@@ -549,10 +553,6 @@ function removeWatermarkQBlocks(
             isWatermarkBlock = true;
             break;
           }
-        }
-        // Also check our engine naming
-        if (/\/ImWM_\w+\s+Do/.test(blockContent)) {
-          isWatermarkBlock = true;
         }
       }
 
@@ -645,37 +645,6 @@ function removeWatermarkTextOps(
 }
 
 /**
- * CLEANUP: Remove orphaned watermark-engine-specific operators.
- * Only removes operators with our engine's naming convention (GS_wm_*, ImWM_*).
- * These are safe to remove because they were created by our watermark engine.
- */
-function removeOrphanedWatermarkOps(
-  contentStr: string,
-): { result: string; count: number } {
-  let result = contentStr;
-  let count = 0;
-
-  // Remove /GS_wm_* gs operations
-  const gsRegex = /\/GS_wm_[\w-]+\s+gs/g;
-  let match: RegExpExecArray | null;
-  while ((match = gsRegex.exec(result)) !== null) {
-    result = result.substring(0, match.index) + result.substring(match.index + match[0].length);
-    count++;
-    gsRegex.lastIndex = match.index;
-  }
-
-  // Remove /ImWM_* Do operations
-  const imgRegex = /\/ImWM_[\w-]+\s+Do/g;
-  while ((match = imgRegex.exec(result)) !== null) {
-    result = result.substring(0, match.index) + result.substring(match.index + match[0].length);
-    count++;
-    imgRegex.lastIndex = match.index;
-  }
-
-  return { result, count };
-}
-
-/**
  * Remove watermark content from form XObjects referenced by the page.
  * Watermarks are often placed in separate form XObjects.
  */
@@ -684,9 +653,10 @@ function removeWatermarksFromFormXObjects(
   objects: Map<string, PDFObject>,
   wmTexts: Set<string>,
   wmGSNames: Set<string>,
-  wmImageNames: Set<string>,
-): number {
-  let modifications = 0;
+  /** Only name them, and leave them in place. */
+  keep: boolean,
+): string[] {
+  const modifications: string[] = [];
 
   const resources = page.dict.get('Resources');
   if (!resources) return modifications;
@@ -757,17 +727,13 @@ function removeWatermarksFromFormXObjects(
       }
     }
 
-    // Check engine naming conventions
-    if (!isWatermarkForm && /\/GS_wm_[\w-]+\s+gs/.test(formStr)) {
-      isWatermarkForm = true;
-    }
-
     if (isWatermarkForm) {
       // Option 1: Remove the form XObject reference from the page
+      modifications.push(name);
+      if (keep) continue;
       keysToRemove.push(name);
       // Also delete the object from the object map
       if (streamRef) objects.delete(streamRef.toKey());
-      modifications++;
     }
   }
 

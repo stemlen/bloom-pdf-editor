@@ -55,9 +55,11 @@ import { usePageCanvases } from './hooks/usePageCanvases';
 import { SignatureOverlay } from './components/signatures/SignatureOverlay';
 import { SignatureCreateDialog, type SignatureCreateResult } from './components/signatures/SignatureCreateDialog';
 import { CertificateImportDialog } from './components/signatures/CertificateImportDialog';
+import { WatermarkPanel, type WatermarkSettings } from './components/WatermarkPanel';
 import { WatermarkPreview } from './components/WatermarkPreview';
 import { hitTestDrawnPath, drawnPathBounds } from './drawingHitTest';
 import { watermarkFitScale, watermarkNaturalSize } from '@/lib/watermarkFit';
+import { groupWatermarks, isVisibleWatermark, watermarkKey } from '@/lib/watermarkGroups';
 import { rasterizeTextLine } from '@/lib/complexTextRaster';
 import pako from 'pako';
 import { ConfirmDialogHost, confirmDialog, noticeDialog } from './components/ConfirmDialog';
@@ -529,15 +531,22 @@ export default function EditorPage() {
   const [watermarkPosition, setWatermarkPosition] = useState<WatermarkPosition>('center');
   const [watermarkMosaic, setWatermarkMosaic] = useState(false);
   const [watermarkLivePreview, setWatermarkLivePreview] = useState(true);
-  const [showApplySuccessModal, setShowApplySuccessModal] = useState(false);
   const [watermarkPageFrom, setWatermarkPageFrom] = useState(1);
   const [watermarkPageTo, setWatermarkPageTo] = useState(1);
+  const [watermarkTab, setWatermarkTab] = useState<'add' | 'remove'>('add');
+  /** Pages the watermark was just added to: its preview would cover the real one. */
+  const [watermarkAddedTo, setWatermarkAddedTo] = useState<number | null>(null);
+  const [detectedWatermarks, setDetectedWatermarks] = useState<DetectedWatermark[] | null>(null);
+  const [selectedWatermarks, setSelectedWatermarks] = useState<string[]>([]);
+  const [isScanningWatermarks, setIsScanningWatermarks] = useState(false);
+  const [watermarksRemoved, setWatermarksRemoved] = useState<{ count: number; undoable: boolean } | null>(null);
   // Watermark the whole document by default (the range follows the page count).
   const [watermarkRangeTotal, setWatermarkRangeTotal] = useState(totalPages);
   if (watermarkRangeTotal !== totalPages) {
     setWatermarkRangeTotal(totalPages);
     setWatermarkPageFrom(1);
     setWatermarkPageTo(Math.max(1, totalPages));
+    setDetectedWatermarks(null);
   }
   const [watermarkLayer, setWatermarkLayer] = useState<'above' | 'below'>('above');
   const [watermarkColor, setWatermarkColor] = useState('#000000');
@@ -547,7 +556,6 @@ export default function EditorPage() {
   const [watermarkImageAlpha, setWatermarkImageAlpha] = useState<{ widthPx: number; heightPx: number; data: Uint8Array; samples: Uint8Array } | null>(null);
   const [watermarkBlendMode, setWatermarkBlendMode] = useState('Normal');
 
-  const [detectedWatermarks, setDetectedWatermarks] = useState<DetectedWatermark[] | null>(null);
   const [isConfirmingRemoval, setIsConfirmingRemoval] = useState(false);
 
   // Display items (images/paths) for selection overlays
@@ -5459,6 +5467,25 @@ export default function EditorPage() {
     setWatermarkImageAlpha(null);
   }, []);
 
+  const changeWatermark = useCallback((c: Partial<WatermarkSettings>) => {
+    setWatermarkAddedTo(null);
+    if (c.type !== undefined) setWatermarkType(c.type);
+    if (c.text !== undefined) setWatermarkText(c.text);
+    if (c.fontName !== undefined) setWatermarkFontName(c.fontName);
+    if (c.color !== undefined) setWatermarkColor(c.color);
+    if (c.shape !== undefined) setWatermarkShapeType(c.shape);
+    if (c.shapeColor !== undefined) setWatermarkShapeColor(c.shapeColor);
+    if (c.opacity !== undefined) setWatermarkOpacity(c.opacity);
+    if (c.rotation !== undefined) setWatermarkRotation(c.rotation);
+    if (c.size !== undefined) setWatermarkSize(c.size);
+    if (c.position !== undefined) setWatermarkPosition(c.position);
+    if (c.tile !== undefined) setWatermarkMosaic(c.tile);
+    if (c.layer !== undefined) setWatermarkLayer(c.layer);
+    if (c.blendMode !== undefined) setWatermarkBlendMode(c.blendMode);
+    if (c.pageFrom !== undefined) setWatermarkPageFrom(c.pageFrom);
+    if (c.pageTo !== undefined) setWatermarkPageTo(c.pageTo);
+  }, []);
+
   const handleApplyWatermark = useCallback(async () => {
     if (!doc || !engineRef.current) return;
     try {
@@ -5496,7 +5523,7 @@ export default function EditorPage() {
         const b = parseInt(watermarkColor.slice(5, 7), 16) / 255;
 
         wm = {
-          id: `wm-${Date.now()}`,
+          id: Date.now().toString(36),
           type: 'text',
           text: watermarkText,
           opacity: watermarkOpacity / 100,
@@ -5535,7 +5562,7 @@ export default function EditorPage() {
         }
 
         wm = {
-          id: `wm-${Date.now()}`,
+          id: Date.now().toString(36),
           type: 'shape',
           shape: watermarkShapeType,
           text: watermarkText,
@@ -5563,7 +5590,7 @@ export default function EditorPage() {
         }
 
         wm = {
-          id: `wm-${Date.now()}`,
+          id: Date.now().toString(36),
           type: 'image',
           // The upload handler always re-encodes the image as JPEG.
           imageBytes: watermarkImageBytes,
@@ -5594,9 +5621,9 @@ export default function EditorPage() {
       }
       setDoc({ ...doc });
       setRenderKey(k => k + 1);
-      setWatermarkLivePreview(false);
+      setWatermarkAddedTo(targets.length);
+      setDetectedWatermarks(null);
       setIsDirty(true);
-      setShowApplySuccessModal(true);
     } catch (e) {
       console.error('[Editor] Apply watermark failed:', e);
       setError(actionErrorMessage('Couldn\'t apply the watermark', e));
@@ -5678,50 +5705,64 @@ export default function EditorPage() {
     refreshSignatureLibrary();
   }, [refreshSignatureLibrary]);
 
-  const handleScanWatermarks = useCallback(() => {
+  const handleScanWatermarks = useCallback(async (scope: 'all' | 'page') => {
     if (!doc || !engineRef.current) return;
+    setIsScanningWatermarks(true);
+    setWatermarksRemoved(null);
+    // Long documents take a moment: let "Looking…" show first.
+    await new Promise(resolve => setTimeout(resolve, 30));
     try {
-      const detections = engineRef.current.detectWatermarks(doc);
-      setDetectedWatermarks(detections);
+      const found = engineRef.current.detectWatermarks(doc)
+        .filter(d => isVisibleWatermark(d) && (scope === 'all' || d.pageIndex === currentPage));
+      const groups = groupWatermarks(found);
+      setDetectedWatermarks(found);
+      setSelectedWatermarks(groups.filter(g => g.sure).map(g => g.key));
+      // Show the first one if there is none on this page.
+      const first = (groups.find(g => g.sure) ?? groups[0])?.pages;
+      if (first && !groups.some(g => g.pages.includes(currentPage))) setCurrentPage(first[0]);
     } catch (e) {
       console.error('[Editor] Scan watermarks failed:', e);
       setError(actionErrorMessage('Couldn\'t look for watermarks', e));
+    } finally {
+      setIsScanningWatermarks(false);
     }
-  }, [doc]);
+  }, [doc, currentPage]);
 
-  const handleConfirmRemoveWatermarks = useCallback(() => {
-    setIsConfirmingRemoval(true);
-  }, []);
+  const foundWatermarks = useMemo(() => detectedWatermarks && groupWatermarks(detectedWatermarks), [detectedWatermarks]);
+  const chosenWatermarks = foundWatermarks?.filter(g => selectedWatermarks.includes(g.key)) ?? [];
+  /** Watermarks in the page content come back with Undo; annotations don't. */
+  const undoableRemoval = chosenWatermarks.length > 0 && chosenWatermarks.every(g => g.undoable);
 
-  /** Repeated backgrounds are taken out of the page content alone, which Undo brings back. */
-  const undoableRemoval = !!detectedWatermarks?.length && detectedWatermarks.every(d => d.metadata.patternName);
-
-  const executeRemoveWatermarks = useCallback(() => {
-    if (!doc || !engineRef.current || !detectedWatermarks) return;
+  const executeRemoveWatermarks = () => {
+    if (!doc || !engineRef.current || chosenWatermarks.length === 0) return;
+    setIsConfirmingRemoval(false);
     try {
-      if (!undoableRemoval) engineRef.current.removeWatermarks(doc, detectedWatermarks);
-      else {
-        const pages = [...new Set(detectedWatermarks.map(d => d.pageIndex))].filter(p => doc.pages[p]);
-        for (const p of pages) if (!historyRef.current.hasPage(p)) pushEditorHistory('baseline', undefined, p);
-        engineRef.current.removeWatermarks(doc, detectedWatermarks);
+      // Looked up again: the pages may have changed since the scan.
+      const targets = engineRef.current.detectWatermarks(doc)
+        .filter(d => isVisibleWatermark(d) && chosenWatermarks.some(g => g.key === watermarkKey(d) && g.pages.includes(d.pageIndex)));
+      const pages = [...new Set(targets.map(d => d.pageIndex))];
+      if (undoableRemoval) for (const p of pages) if (!historyRef.current.hasPage(p)) pushEditorHistory('baseline', undefined, p);
+      const result = engineRef.current.removeWatermarks(doc, targets, { keepResources: undoableRemoval });
+      if (result.removed === 0) {
+        setError('Couldn\'t take that watermark off. Try selecting it on the page and pressing Delete.');
+        return;
+      }
+      if (undoableRemoval) {
         const batchId = `remove-watermark-${Date.now()}`;
         for (const p of pages) pushEditorHistory('remove-watermark', undefined, p, batchId);
       }
       setDoc({ ...doc });
       setRenderKey(k => k + 1);
-      setDetectedWatermarks(null);
-      setIsConfirmingRemoval(false);
+      const rest = detectedWatermarks?.filter(d => !selectedWatermarks.includes(watermarkKey(d))) ?? [];
+      setDetectedWatermarks(rest.length ? rest : null);
+      setSelectedWatermarks([]);
+      setWatermarksRemoved({ count: chosenWatermarks.length, undoable: undoableRemoval });
       setIsDirty(true);
     } catch (e) {
       console.error('[Editor] Remove watermarks failed:', e);
       setError(actionErrorMessage('Couldn\'t remove the watermarks', e));
     }
-  }, [doc, detectedWatermarks, undoableRemoval, pushEditorHistory]);
-
-  const handleCancelScan = useCallback(() => {
-    setDetectedWatermarks(null);
-  }, []);
-
+  };
 
   /** Current edited PDF for Bloom structure conversion (Export → Document convert). */
   const getPdfBytesForConvert = useCallback(async (): Promise<Uint8Array> => {
@@ -6944,7 +6985,7 @@ export default function EditorPage() {
 
             {/* DOM overlays for FloatingText */}
             {/* Preview only on pages the watermark will be applied to (BE-314). */}
-            {activeTool === 'watermark' && watermarkLivePreview &&
+            {activeTool === 'watermark' && watermarkTab === 'add' && watermarkLivePreview && watermarkAddedTo === null &&
               currentPage + 1 >= watermarkPageFrom && currentPage + 1 <= watermarkPageTo && (
               <WatermarkPreview
                 doc={doc}
@@ -6968,7 +7009,7 @@ export default function EditorPage() {
             )}
 
             {/* Detected watermarks dotted boxes */}
-            {activeTool === 'watermark' && detectedWatermarks?.filter(d => d.pageIndex === currentPage).map(dw =>
+            {activeTool === 'watermark' && watermarkTab === 'remove' && detectedWatermarks?.filter(d => d.pageIndex === currentPage).map(dw =>
               dw.positions.map((pos, i) => {
                 const { cssX, cssY } = pdfToCanvas(
                   pos.x,
@@ -6985,7 +7026,8 @@ export default function EditorPage() {
                 return (
                   <div
                     key={`det-${dw.id}-${i}`}
-                    className="absolute border-2 border-red-500 border-dashed bg-red-500/20 rounded z-50 pointer-events-none animate-in fade-in zoom-in duration-200"
+                    data-testid="found-watermark"
+                    className={`absolute border-2 border-dashed ${selectedWatermarks.includes(watermarkKey(dw)) ? 'border-red-500 bg-red-500/20' : 'border-muted-foreground/60'} rounded z-50 pointer-events-none animate-in fade-in zoom-in duration-200`}
                     style={{
                       left: cssX,
                       top: cssY,
@@ -7998,47 +8040,38 @@ export default function EditorPage() {
           } : null}
           onAddTableRow={handleAddTableRow}
           onAddTableColumn={handleAddTableColumn}
-          watermarkType={watermarkType}
-          setWatermarkType={setWatermarkType}
-          watermarkShapeType={watermarkShapeType}
-          setWatermarkShapeType={setWatermarkShapeType}
-          watermarkShapeColor={watermarkShapeColor}
-          setWatermarkShapeColor={setWatermarkShapeColor}
-          watermarkImageFile={watermarkImageFile}
-          onWatermarkImageUpload={handleWatermarkImageUpload}
-          onWatermarkImageClear={handleWatermarkImageClear}
-          watermarkText={watermarkText}
-          setWatermarkText={setWatermarkText}
-          watermarkFontName={watermarkFontName}
-          setWatermarkFontName={setWatermarkFontName}
-          watermarkOpacity={watermarkOpacity}
-          setWatermarkOpacity={setWatermarkOpacity}
-          watermarkRotation={watermarkRotation}
-          setWatermarkRotation={setWatermarkRotation}
-          watermarkSize={watermarkSize}
-          setWatermarkSize={setWatermarkSize}
-          watermarkPosition={watermarkPosition}
-          setWatermarkPosition={setWatermarkPosition}
-          watermarkBlendMode={watermarkBlendMode}
-          setWatermarkBlendMode={setWatermarkBlendMode}
-          watermarkMosaic={watermarkMosaic}
-          setWatermarkMosaic={setWatermarkMosaic}
-          watermarkPageFrom={watermarkPageFrom}
-          setWatermarkPageFrom={setWatermarkPageFrom}
-          watermarkPageTo={watermarkPageTo}
-          setWatermarkPageTo={setWatermarkPageTo}
-          watermarkLayer={watermarkLayer}
-          setWatermarkLayer={setWatermarkLayer}
-          watermarkColor={watermarkColor}
-          setWatermarkColor={setWatermarkColor}
-          watermarkLivePreview={watermarkLivePreview}
-          setWatermarkLivePreview={setWatermarkLivePreview}
-          onApplyWatermark={handleApplyWatermark}
-          hasScannedWatermarks={detectedWatermarks !== null}
-          detectedWatermarksCount={detectedWatermarks?.length}
-          onScanWatermarks={handleScanWatermarks}
-          onRemoveWatermarks={handleConfirmRemoveWatermarks}
-          onCancelScan={handleCancelScan}
+          watermarkPanel={activeTool === 'watermark' && (
+            <WatermarkPanel
+              tab={watermarkTab}
+              onTabChange={(tab) => { setWatermarkTab(tab); setWatermarkAddedTo(null); setWatermarksRemoved(null); }}
+              totalPages={totalPages}
+              currentPage={currentPage}
+              settings={{
+                type: watermarkType, text: watermarkText, fontName: watermarkFontName, color: watermarkColor,
+                shape: watermarkShapeType, shapeColor: watermarkShapeColor, opacity: watermarkOpacity, rotation: watermarkRotation,
+                size: watermarkSize, position: watermarkPosition, tile: watermarkMosaic, layer: watermarkLayer, blendMode: watermarkBlendMode,
+                pageFrom: watermarkPageFrom, pageTo: watermarkPageTo,
+              }}
+              onChange={changeWatermark}
+              imageFile={watermarkImageFile}
+              onImageUpload={(e) => { setWatermarkAddedTo(null); handleWatermarkImageUpload(e); }}
+              onImageClear={handleWatermarkImageClear}
+              livePreview={watermarkLivePreview}
+              onLivePreviewChange={setWatermarkLivePreview}
+              addedTo={watermarkAddedTo}
+              onAdd={() => void handleApplyWatermark()}
+              onAddAnother={() => setWatermarkAddedTo(null)}
+              scanning={isScanningWatermarks}
+              found={foundWatermarks}
+              selected={selectedWatermarks}
+              onSelect={setSelectedWatermarks}
+              onScan={(scope) => void handleScanWatermarks(scope)}
+              onRemove={() => { if (undoableRemoval) executeRemoveWatermarks(); else setIsConfirmingRemoval(true); }}
+              removed={watermarksRemoved}
+              onGoToPage={setCurrentPage}
+              onPickByHand={() => setActiveTool('select')}
+            />
+          )}
           // Signature tool
           signatureLibraryEntries={signatureLibraryEntries}
           activeLibraryId={activeLibraryId}
@@ -8120,7 +8153,7 @@ export default function EditorPage() {
           <div role="dialog" aria-label="Remove watermarks" className="bg-popover border border-border rounded-2xl p-6 shadow-2xl max-w-sm w-full animate-scale-in">
             <h3 className="text-foreground font-bold text-lg mb-2">Remove watermarks</h3>
             <p className="text-muted-foreground text-sm mb-6">
-              Do you really want to remove the detected watermarks from this document? {undoableRemoval ? 'You can bring them back with Undo.' : 'This action cannot be undone.'}
+              This also removes stamps that Undo can’t bring back. Your original file stays as it is.
             </p>
             <div className="flex gap-3 justify-end">
               <button
@@ -8136,23 +8169,6 @@ export default function EditorPage() {
                 Yes, Remove
               </button>
             </div>
-          </div>
-        </div>
-      )}
-
-      {showApplySuccessModal && (
-        <div className="fixed inset-0 z-50 bg-[var(--scrim)] backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
-          <div role="dialog" aria-label="Watermark applied" className="bg-popover border border-border rounded-2xl p-6 shadow-2xl max-w-sm w-full text-center animate-scale-in">
-            <h3 className="text-foreground font-bold text-lg mb-4">Watermark applied</h3>
-            <p className="text-muted-foreground text-sm mb-6 leading-relaxed">
-              The watermark has been applied and Live Preview is off. To add another watermark, turn Live Preview back on.
-            </p>
-            <button
-              onClick={() => setShowApplySuccessModal(false)}
-              className="w-full h-11 px-4 rounded-xl font-bold text-sm bg-primary hover:brightness-105 text-primary-foreground shadow-[0_6px_20px_-6px_rgba(232,96,122,0.6)] transition-all"
-            >
-              Okay
-            </button>
           </div>
         </div>
       )}
