@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import type { AiErrorKind, Turn } from '@/lib/ai/chat';
 import type { OwnAi } from '@/lib/ai/services';
-import type { AiHost, AiTools } from '@/lib/ai/tools';
+import type { AiHost, AiTools, Question } from '@/lib/ai/tools';
 
 const AGREED = 'bloom-ai-agreed';
 const OWN = 'bloom-ai-own';
@@ -13,6 +13,8 @@ export type AiEntry =
   | { id: number; from: 'ai'; text: string }
   /** What it is doing, in a few words. */
   | { id: number; from: 'step'; text: string }
+  /** Details it needs. `answers` is set once the person is done. */
+  | { id: number; from: 'questions'; intro: string; questions: Question[]; answers: string[] | null }
   | { id: number; from: 'problem'; kind: AiErrorKind; text: string }
   | { id: number; from: 'changes'; runId: string; canUndo: boolean; redactions: boolean };
 
@@ -66,6 +68,7 @@ function stepText(name: string, input: unknown): string {
     case 'find_and_replace': return 'Replacing text';
     case 'style_lines': return `Changing how text looks on page ${i.page}`;
     case 'add_text': return 'Adding text';
+    case 'write_document': return `Writing on page ${i.page}`;
     case 'mark_text': return i.style === 'redact' ? 'Marking text to remove' : 'Marking text';
     case 'fill_form': return 'Filling in the form';
     case 'add_form_fields': return 'Making form fields';
@@ -88,6 +91,9 @@ export function useAiAssistant({ hostRef, currentPage, prepare, finish }: Option
   const turnsRef = useRef<Turn[]>([]);
   const toolsRef = useRef<AiTools | null>(null);
   const nextId = useRef(1);
+  /** Set while it waits for details: gives it the answers, what the person wrote instead, or null to stop. */
+  const replyRef = useRef<((answers: string[] | string | null) => void) | null>(null);
+  const [waiting, setWaiting] = useState(false);
 
   useEffect(() => {
     // Only the browser knows these, so they come after the first render.
@@ -110,7 +116,7 @@ export function useAiAssistant({ hostRef, currentPage, prepare, finish }: Option
   const agree = useCallback(() => { write(AGREED, 'yes'); setAgreed(true); }, []);
   const setOwn = useCallback((next: OwnAi | null) => { write(OWN, next && JSON.stringify(next)); setOwnState(next); }, []);
 
-  const push = useCallback((entry: Omit<Extract<AiEntry, { from: 'person' | 'ai' | 'step' }>, 'id'> | Omit<Extract<AiEntry, { from: 'problem' }>, 'id'> | Omit<Extract<AiEntry, { from: 'changes' }>, 'id'>) => {
+  const push = useCallback((entry: Omit<Extract<AiEntry, { from: 'questions' }>, 'id'> | Omit<Extract<AiEntry, { from: 'person' | 'ai' | 'step' }>, 'id'> | Omit<Extract<AiEntry, { from: 'problem' }>, 'id'> | Omit<Extract<AiEntry, { from: 'changes' }>, 'id'>) => {
     const id = nextId.current++;
     setEntries(prev => [...prev, { ...entry, id } as AiEntry]);
     return id;
@@ -118,6 +124,8 @@ export function useAiAssistant({ hostRef, currentPage, prepare, finish }: Option
 
   const send = useCallback(async (text: string) => {
     const words = text.trim();
+    // An answer in the person's own words, instead of in the form.
+    if (words && replyRef.current) { push({ from: 'person', text: words }); replyRef.current(words); return; }
     if (!words || stopRef.current || !hostRef.current) return;
     const stop = new AbortController();
     stopRef.current = stop;
@@ -132,9 +140,24 @@ export function useAiAssistant({ hostRef, currentPage, prepare, finish }: Option
         await prepare(runId);
         const tools = toolsRef.current ??= new AiTools(() => hostRef.current!);
         tools.pagesChanged = false;
+        tools.askPerson = (intro, questions) => new Promise((resolve) => {
+          if (stop.signal.aborted) return resolve(null);
+          const id = push({ from: 'questions', intro, questions, answers: null });
+          const done = (answers: string[] | string | null) => {
+            replyRef.current = null;
+            setWaiting(false);
+            stop.signal.removeEventListener('abort', leave);
+            setEntries(prev => prev.map(e => (e.id === id && e.from === 'questions' ? { ...e, answers: Array.isArray(answers) ? answers : [] } : e)));
+            resolve(answers);
+          };
+          const leave = () => done(null);
+          stop.signal.addEventListener('abort', leave);
+          replyRef.current = done;
+          setWaiting(true);
+        });
         const turns = turnsRef.current;
         const total = hostRef.current.doc().pages.length;
-        const state = `The document has ${total} page${total === 1 ? '' : 's'}. The person is looking at page ${currentPage + 1}.`;
+        const state = `The document has ${total} page${total === 1 ? '' : 's'}. The person is looking at page ${currentPage + 1}. Today is ${new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}.`;
         // The page in view comes along with the first question, which is mostly about it.
         const view = turns.length ? '' : `\nIt says now:\n${await tools.describe(currentPage + 1)}`;
         turns.push({ from: 'person', text: `<editor_state>${state}${view}</editor_state>\n${words}` });
@@ -149,7 +172,7 @@ export function useAiAssistant({ hostRef, currentPage, prepare, finish }: Option
           onTool: (name, input) => {
             writing = null;
             if (name === 'mark_text' && (input as { style?: string }).style === 'redact') redactions = true;
-            push({ from: 'step', text: stepText(name, input) });
+            if (name !== 'ask_person') push({ from: 'step', text: stepText(name, input) });
           },
         });
         if (stop.signal.aborted) push({ from: 'step', text: 'Stopped' });
@@ -171,6 +194,7 @@ export function useAiAssistant({ hostRef, currentPage, prepare, finish }: Option
     }
   }, [hostRef, own, free, currentPage, prepare, finish, push, refreshFree]);
 
+  const answer = useCallback((answers: string[]) => replyRef.current?.(answers), []);
   const stop = useCallback(() => stopRef.current?.abort(), []);
   const startOver = useCallback(() => {
     stopRef.current?.abort();
@@ -179,7 +203,7 @@ export function useAiAssistant({ hostRef, currentPage, prepare, finish }: Option
     setEntries([]);
   }, []);
 
-  return { agreed: agreedToSite || own !== null, agreedToSite, agree, own, setOwn, free, refreshFree, entries, busy, send, stop, startOver };
+  return { agreed: agreedToSite || own !== null, agreedToSite, agree, own, setOwn, free, refreshFree, entries, busy, waiting, answer, send, stop, startOver };
 }
 
 export type AiAssistant = ReturnType<typeof useAiAssistant>;

@@ -574,6 +574,7 @@ export default function EditorPage() {
   const [isConfirmingRemoval, setIsConfirmingRemoval] = useState(false);
 
   // Display items (images/paths) for selection overlays
+  const [pageEmpty, setPageEmpty] = useState(false);
   const [displayItems, setDisplayItems] = useState<(ImageItem | PathItem)[]>([]);
   /** Thin stroke paths (underlines) excluded from selection but needed for edit overlay. */
   const [strokePaths, setStrokePaths] = useState<PathItem[]>([]);
@@ -1658,6 +1659,7 @@ export default function EditorPage() {
           const pageData = doc!.pages[currentPage];
           const cBytes = engine.getPageContentBytes(pageData, doc!.objects);
           const interpreted = engine.interpretPage(cBytes, pageData, doc!.objects);
+          if (!cancelled) setPageEmpty(!interpreted.displayList.length && !interpreted.textRuns.some(r => r.text.trim()));
           const pageBounds = {
             x: pageData.mediaBox.x,
             y: pageData.mediaBox.y,
@@ -6446,7 +6448,7 @@ export default function EditorPage() {
     if (!aiBusy) return;
     const hold = (e: KeyboardEvent) => {
       const target = e.target instanceof Element ? e.target : null;
-      if (target?.closest('textarea')) return;
+      if (target?.closest('textarea, [data-testid="ai-panel"] input')) return;
       if (target?.closest('[data-testid="ai-panel"], [data-ai-status], [role="dialog"], [role="alertdialog"]') && ['Tab', 'Enter', ' ', 'Escape'].includes(e.key)) return;
       e.stopImmediatePropagation();
     };
@@ -7980,6 +7982,7 @@ export default function EditorPage() {
             <AiPanel
               ai={ai}
               hasFields={formFields.length > 0}
+              isEmpty={pageEmpty}
               totalPages={totalPages}
               canUndo={runId => historyRef.current.peek()?.batchId === runId}
               onUndo={() => void handleUndo()}
