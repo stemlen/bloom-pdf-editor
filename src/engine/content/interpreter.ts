@@ -25,6 +25,7 @@ import {
 } from '../types';
 import type { PDFPageInfo } from '../types';
 import { resolveRef, getResource } from '../parser/parser';
+import { paintSpace, type PaintSpace } from '../color/paint-color';
 import { getStandardFont } from '../fonts/standard14';
 import {
   isSuspiciousDingbatToUnicode,
@@ -80,6 +81,11 @@ export interface GraphicsState {
   // Color state
   fillColor: [number, number, number]; // RGB
   strokeColor: [number, number, number];
+  /** The colour space set by cs/CS; null after g, rg and k. */
+  fillSpace: PaintSpace | null;
+  strokeSpace: PaintSpace | null;
+  fillPattern?: PatternPaint;
+  strokePattern?: PatternPaint;
   fillAlpha: number;
   strokeAlpha: number;
   blendMode: string;
@@ -104,6 +110,12 @@ export interface GraphicsState {
   clipPaths: ClipPathNode[];
 }
 
+/** A pattern as the paint: a resource name, and the colour for patterns that have none of their own. */
+export interface PatternPaint {
+  name: string;
+  color: [number, number, number];
+}
+
 export interface ClipPathNode {
   segments: PathSegment[];
   windingRule: 'nonzero' | 'evenodd';
@@ -114,6 +126,8 @@ function defaultGraphicsState(): GraphicsState {
     ctm: identityMatrix(),
     fillColor: [0, 0, 0],
     strokeColor: [0, 0, 0],
+    fillSpace: null,
+    strokeSpace: null,
     fillAlpha: 1,
     strokeAlpha: 1,
     lineWidth: 1,
@@ -169,6 +183,8 @@ export interface TextRun {
   textMatrix: Matrix;
   /** Color */
   fillColor: [number, number, number];
+  /** Painted with a pattern instead of `fillColor`. */
+  fillPattern?: PatternPaint;
   fillAlpha: number;
   /** Is underlined */
   isUnderline?: boolean;
@@ -250,8 +266,13 @@ export interface PathSegment {
 export interface PathItem {
   type: 'path';
   segments: PathSegment[];
+  /** Null when there is no such paint, or when it is a pattern. */
   strokeColor: [number, number, number] | null;
   fillColor: [number, number, number] | null;
+  strokePattern?: PatternPaint;
+  fillPattern?: PatternPaint;
+  /** Overlapping parts cancel each other out (f*, B*, b*). */
+  evenOdd?: true;
   strokeAlpha: number;
   fillAlpha: number;
   /** In page units, like the path. */
@@ -290,6 +311,7 @@ export interface ImageItem {
   sourceInstructionIndex?: number;
   /** Paint for stencil images, and the opacity set by /ca. */
   fillColor?: [number, number, number];
+  fillPattern?: PatternPaint;
   fillAlpha?: number;
 }
 
@@ -313,6 +335,7 @@ export interface ShadingItem {
   blendMode: string;
   softMask: PDFDict | null;
   clipPaths: ClipPathNode[];
+  fillAlpha?: number;
 }
 
 export type DisplayItem = TextRun | PathItem | ImageItem | FormItem | ShadingItem;
@@ -610,47 +633,38 @@ export function interpretPage(
       }
 
       // ── Color operators ─────────────────────────────────────────────
-      case 'g':
-        gs.fillColor = [num(ops[0]), num(ops[0]), num(ops[0])];
-        break;
+      case 'g': setColor('fill', null, [num(ops[0]), num(ops[0]), num(ops[0])]); break;
+      case 'G': setColor('stroke', null, [num(ops[0]), num(ops[0]), num(ops[0])]); break;
+      case 'rg': setColor('fill', null, [num(ops[0]), num(ops[1]), num(ops[2])]); break;
+      case 'RG': setColor('stroke', null, [num(ops[0]), num(ops[1]), num(ops[2])]); break;
+      case 'k': setColor('fill', null, cmykToRgb(num(ops[0]), num(ops[1]), num(ops[2]), num(ops[3]))); break;
+      case 'K': setColor('stroke', null, cmykToRgb(num(ops[0]), num(ops[1]), num(ops[2]), num(ops[3]))); break;
 
-      case 'G':
-        gs.strokeColor = [num(ops[0]), num(ops[0]), num(ops[0])];
-        break;
-
-      case 'rg':
-        gs.fillColor = [num(ops[0]), num(ops[1]), num(ops[2])];
-        break;
-
-      case 'RG':
-        gs.strokeColor = [num(ops[0]), num(ops[1]), num(ops[2])];
-        break;
-
-      case 'k': {
-        // CMYK fill → approximate RGB
-        const [c, m, y, k] = [num(ops[0]), num(ops[1]), num(ops[2]), num(ops[3])];
-        gs.fillColor = cmykToRgb(c, m, y, k);
+      case 'cs':
+      case 'CS': {
+        const name = nameStr(ops[0]);
+        const space = paintSpace(getResource(page.resources, 'ColorSpace', name, objects) ?? new PDFName(name), objects);
+        setColor(inst.operator === 'cs' ? 'fill' : 'stroke', space, space.rgb(space.initial));
         break;
       }
 
-      case 'K': {
-        const [c, m, y, k] = [num(ops[0]), num(ops[1]), num(ops[2]), num(ops[3])];
-        gs.strokeColor = cmykToRgb(c, m, y, k);
+      case 'sc': case 'scn':
+      case 'SC': case 'SCN': {
+        const side = inst.operator[0] === 's' ? 'fill' : 'stroke';
+        const space = side === 'fill' ? gs.fillSpace : gs.strokeSpace;
+        const last = ops[ops.length - 1];
+        const values = ops.filter(o => o instanceof PDFNumber).map(o => num(o));
+        if (last instanceof PDFName) {
+          setColor(side, space, values.length && space ? space.rgb(values) : [0, 0, 0], last.name);
+        } else if (space && !space.pattern && values.length >= space.components) {
+          setColor(side, space, space.rgb(values));
+        } else if (values.length) {
+          // No (or no fitting) colour space: go by the number of values.
+          setColor(side, space, values.length === 4 ? cmykToRgb(values[0], values[1], values[2], values[3])
+            : values.length >= 3 ? [values[0], values[1], values[2]] : [values[0], values[0], values[0]]);
+        }
         break;
       }
-
-      case 'sc':
-      case 'scn':
-        // Set fill color (generic — assume RGB if 3 operands, gray if 1)
-        if (ops.length >= 3) gs.fillColor = [num(ops[0]), num(ops[1]), num(ops[2])];
-        else if (ops.length >= 1) gs.fillColor = [num(ops[0]), num(ops[0]), num(ops[0])];
-        break;
-
-      case 'SC':
-      case 'SCN':
-        if (ops.length >= 3) gs.strokeColor = [num(ops[0]), num(ops[1]), num(ops[2])];
-        else if (ops.length >= 1) gs.strokeColor = [num(ops[0]), num(ops[0]), num(ops[0])];
-        break;
 
       // ── Text state ──────────────────────────────────────────────────
       case 'Tc':
@@ -932,11 +946,11 @@ export function interpretPage(
       case 'S': emitPath('stroke', i); break;
       case 's': { currentPath.push({ type: 'Z', points: [] }); emitPath('stroke', i); break; }
       case 'f': case 'F': emitPath('fill', i); break;
-      case 'f*': emitPath('fill', i); break;
+      case 'f*': emitPath('fill', i, true); break;
       case 'B': emitPath('both', i); break;
-      case 'B*': emitPath('both', i); break;
+      case 'B*': emitPath('both', i, true); break;
       case 'b': { currentPath.push({ type: 'Z', points: [] }); emitPath('both', i); break; }
-      case 'b*': { currentPath.push({ type: 'Z', points: [] }); emitPath('both', i); break; }
+      case 'b*': { currentPath.push({ type: 'Z', points: [] }); emitPath('both', i, true); break; }
       case 'W': {
         // Per PDF spec §8.5.4: W modifies the clipping path by intersecting
         // the current path with it. Only add non-degenerate clip paths.
@@ -980,6 +994,7 @@ export function interpretPage(
                 clipPaths: [...gs.clipPaths],
                 sourceInstructionIndex: i,
                 fillColor: [...gs.fillColor] as [number, number, number],
+                ...(gs.fillPattern ? { fillPattern: gs.fillPattern } : {}),
                 fillAlpha: gs.fillAlpha,
               });
             } else if (subtype === 'Form') {
@@ -1009,6 +1024,7 @@ export function interpretPage(
             blendMode: gs.blendMode,
             softMask: gs.softMask,
             clipPaths: [...gs.clipPaths],
+            fillAlpha: gs.fillAlpha,
           });
         }
         break;
@@ -1044,7 +1060,12 @@ export function interpretPage(
     }
   }
 
-  function emitPath(paintType: 'stroke' | 'fill' | 'both' | 'none', at: number) {
+  function setColor(side: 'fill' | 'stroke', space: PaintSpace | null, color: [number, number, number], pattern?: string) {
+    const paint = pattern === undefined ? undefined : { name: pattern, color };
+    if (side === 'fill') { gs.fillSpace = space; gs.fillColor = color; gs.fillPattern = paint; } else { gs.strokeSpace = space; gs.strokeColor = color; gs.strokePattern = paint; }
+  }
+
+  function emitPath(paintType: 'stroke' | 'fill' | 'both' | 'none', at: number, evenOdd = false) {
     if (currentPath.length === 0) return;
 
     const bounds = computePathBounds(currentPath);
@@ -1054,8 +1075,11 @@ export function interpretPage(
     displayList.push({
       type: 'path',
       segments: [...currentPath],
-      strokeColor: paintType === 'fill' ? null : [...gs.strokeColor] as [number, number, number],
-      fillColor: paintType === 'stroke' ? null : [...gs.fillColor] as [number, number, number],
+      strokeColor: paintType === 'fill' || gs.strokePattern ? null : [...gs.strokeColor] as [number, number, number],
+      fillColor: paintType === 'stroke' || gs.fillPattern ? null : [...gs.fillColor] as [number, number, number],
+      ...(paintType !== 'fill' && gs.strokePattern ? { strokePattern: gs.strokePattern } : {}),
+      ...(paintType !== 'stroke' && gs.fillPattern ? { fillPattern: gs.fillPattern } : {}),
+      ...(evenOdd ? { evenOdd: true as const } : {}),
       strokeAlpha: gs.strokeAlpha,
       fillAlpha: gs.fillAlpha,
       lineWidth: gs.lineWidth * scale,
@@ -1510,6 +1534,7 @@ function showTextString(
       fontSize,
       textMatrix: { ...effectiveMatrix },
       fillColor: [...gs.fillColor] as [number, number, number],
+      ...(gs.fillPattern ? { fillPattern: gs.fillPattern } : {}),
       fillAlpha: gs.fillAlpha,
       blendMode: gs.blendMode,
       softMask: gs.softMask,
@@ -1664,6 +1689,7 @@ function mergeEditableTextRuns(runs: TextRun[]): TextRun[] {
 /** Same colour, opacity, blending, mask and visibility. */
 function samePaint(a: TextRun, b: TextRun): boolean {
   return a.fillColor.every((c, i) => Math.abs(c - b.fillColor[i]) < 0.002)
+    && a.fillPattern?.name === b.fillPattern?.name
     && a.fillAlpha === b.fillAlpha
     && a.blendMode === b.blendMode
     && a.softMask === b.softMask
@@ -1674,6 +1700,7 @@ function canMergeTextRuns(previous: TextRun, next: TextRun): boolean {
   if (previous.fontName !== next.fontName) return false;
   if (previous.fontSize !== next.fontSize) return false;
   if (previous.fillAlpha !== next.fillAlpha) return false;
+  if (previous.fillPattern?.name !== next.fillPattern?.name) return false;
   if (previous.isUnderline !== next.isUnderline) return false;
   if (previous.blendMode !== next.blendMode) return false;
   if (previous.softMask !== next.softMask) return false;

@@ -20,7 +20,8 @@
 
 import { parsePDF, getPageContentBytes, resolveRef, getResource } from '../parser/parser';
 import { appearanceToRectMatrix } from '../forms/apply-field';
-import { interpretPage, type DisplayItem, type TextRun, type PathItem, type ImageItem, type FormItem, type ShadingItem, type GlyphPosition, type ClipPathNode } from '../content/interpreter';
+import { interpretPage, type DisplayItem, type TextRun, type PathItem, type ImageItem, type FormItem, type ShadingItem, type GlyphPosition, type ClipPathNode, type PatternPaint } from '../content/interpreter';
+import { inColor, paintShading, patternPaint, pixelsOf, type Box } from './pattern-fill';
 import { buildDocumentFlow, type DocumentFlow, type TextLine } from '../flow';
 import { loadPageFonts, type FontData } from '../fonts/font-parser';
 import { isTrueTypeFontData } from '../fonts/truetype-parser';
@@ -61,6 +62,8 @@ export interface RenderOptions {
    * Pass `1` for export/compression so Retina screens don't inflate file size.
    */
   devicePixelRatio?: number;
+  /** Set while drawing: finished pattern tiles by resources, and how deep patterns are nested. */
+  patterns?: { tiles: WeakMap<PDFDict, Map<string, HTMLCanvasElement>>; depth: number };
 }
 
 // ─── Render result ──────────────────────────────────────────────────────────
@@ -107,11 +110,9 @@ export async function renderPageToCanvas(
   objects: Map<string, PDFObject>,
   options: RenderOptions,
 ): Promise<RenderResult> {
+  options = { ...options, patterns: { tiles: new WeakMap(), depth: 0 } };
   const scale = options.scale ?? 1;
   const background = options.background ?? '#ffffff';
-  const renderText = options.renderText ?? true;
-  const renderPaths = options.renderPaths ?? true;
-  const renderImages = options.renderImages ?? true;
 
   // Compute page dimensions (accounting for rotation)
   const { mediaBox, rotate } = page;
@@ -171,29 +172,7 @@ export async function renderPageToCanvas(
   const softMaskMap = await buildSoftMaskMap(interpreted.displayList, page, objects, options);
 
   // Render display list
-  for (let i = 0; i < interpreted.displayList.length; i++) {
-    const item = interpreted.displayList[i];
-
-    switch (item.type) {
-      case 'path':
-        if (renderPaths) drawPath(ctx, item, softMaskMap);
-        break;
-      case 'text':
-        if (renderText && !item.invisible) {
-          drawTextRun(ctx, item, fonts, softMaskMap);
-        }
-        break;
-      case 'image':
-        if (renderImages) await drawImage(ctx, item, page, objects, softMaskMap);
-        break;
-      case 'form':
-        await drawFormItem(ctx, item, page, objects, options);
-        break;
-      case 'shading':
-        if (renderImages) drawShadingItem(ctx, item, page, objects);
-        break;
-    }
-  }
+  await drawItems(ctx, interpreted.displayList, page, objects, fonts, options, softMaskMap);
 
   // Render Annotations (Appearance Streams)
   const annotsRef = page.dict.get('Annots');
@@ -297,16 +276,7 @@ export async function renderPageToCanvas(
             } else if (box) ctx.translate(box[0], box[1]);
           }
 
-          for (let j = 0; j < annotInterpreted.displayList.length; j++) {
-            const item = annotInterpreted.displayList[j];
-            switch (item.type) {
-              case 'path': if (renderPaths) drawPath(ctx, item); break;
-              case 'text': if (renderText && !item.invisible) drawTextRun(ctx, item, annotFonts); break;
-              case 'image': if (renderImages) await drawImage(ctx, item, mockPage, objects); break;
-              case 'form': await drawFormItem(ctx, item, mockPage, objects, options); break;
-              case 'shading': if (renderImages) drawShadingItem(ctx, item, mockPage, objects); break;
-            }
-          }
+          await drawItems(ctx, annotInterpreted.displayList, mockPage, objects, annotFonts, options);
           ctx.restore();
         }
       }
@@ -446,17 +416,8 @@ async function renderSoftMaskGroup(
   rgbCtx.rect(bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1]);
   rgbCtx.clip();
 
-  const emptyMask = new Map<PDFDict, HTMLCanvasElement>();
-  for (let i = 0; i < interpreted.displayList.length; i++) {
-    const item = interpreted.displayList[i];
-    switch (item.type) {
-      case 'path': drawPath(rgbCtx, item, emptyMask); break;
-      case 'text': drawTextRun(rgbCtx, item, formFonts, emptyMask); break;
-      case 'image': await drawImage(rgbCtx, item, formPage, objects, emptyMask); break;
-      case 'form': await drawFormItem(rgbCtx, item, formPage, objects, options); break;
-      case 'shading': drawShadingItem(rgbCtx, item, formPage, objects); break;
-    }
-  }
+  // A mask is made at the page's own size, whatever is asked for otherwise.
+  await drawItems(rgbCtx, interpreted.displayList, formPage, objects, formFonts, { ...options, renderText: true, renderPaths: true, renderImages: true });
 
   rgbCtx.restore();
 
@@ -509,12 +470,121 @@ function drawWithSoftMask(
   ctx.restore();
 }
 
+// ─── Drawing a list of items ────────────────────────────────────────────────
+
+async function drawItems(
+  ctx: CanvasRenderingContext2D,
+  items: DisplayItem[],
+  page: PDFPageInfo,
+  objects: Map<string, PDFObject>,
+  fonts: Map<string, FontData>,
+  options: RenderOptions,
+  maskMap: Map<PDFDict, HTMLCanvasElement> = new Map(),
+): Promise<void> {
+  const { renderText = true, renderPaths = true, renderImages = true } = options;
+  const paint = (use: PatternPaint, area: Box) => patternFor(ctx, use, area, page, objects, options);
+  for (const item of items) {
+    switch (item.type) {
+      case 'path': {
+        if (!renderPaths) break;
+        const pad = item.strokePattern ? item.lineWidth : 0;
+        const area = { x: item.x - pad, y: item.y - pad, width: item.width + pad * 2, height: item.height + pad * 2 };
+        drawPath(ctx, item, maskMap, {
+          fill: item.fillPattern && await paint(item.fillPattern, area),
+          stroke: item.strokePattern && await paint(item.strokePattern, area),
+        });
+        break;
+      }
+      case 'text': {
+        if (!renderText || item.invisible) break;
+        if (!item.fillPattern) { drawTextRun(ctx, item, fonts, maskMap); break; }
+        // Letters can reach outside their run's box.
+        const pad = item.height || item.fontSize;
+        const area = { x: item.x - pad, y: item.y - pad, width: item.width + pad * 2, height: item.height + pad * 2 };
+        const run: TextRun = { ...item, fillPattern: undefined, fillColor: [0, 0, 0], fillAlpha: 1, blendMode: 'Normal' };
+        await drawThroughPattern(ctx, item, area, await paint(item.fillPattern, area), async (target) => drawTextRun(target, run, fonts, maskMap));
+        break;
+      }
+      case 'image': {
+        if (!renderImages) break;
+        // Only stencils take the current paint; other pictures have their own colours.
+        const xobj = item.fillPattern && getResource(page.resources, 'XObject', item.name, objects);
+        if (!item.fillPattern || !(xobj instanceof PDFStream) || !(xobj.dict.getBool('ImageMask') ?? xobj.dict.getBool('IM'))) { await drawImage(ctx, item, page, objects, maskMap); break; }
+        const stencil: ImageItem = { ...item, fillPattern: undefined, fillColor: [0, 0, 0], fillAlpha: 1, blendMode: 'Normal' };
+        await drawThroughPattern(ctx, item, item, await paint(item.fillPattern, item), (target) => drawImage(target, stencil, page, objects, maskMap));
+        break;
+      }
+      case 'form':
+        await drawFormItem(ctx, item, page, objects, options);
+        break;
+      case 'shading':
+        if (renderImages) drawShadingItem(ctx, item, page, objects);
+        break;
+    }
+  }
+}
+
+async function patternFor(
+  ctx: CanvasRenderingContext2D, use: PatternPaint, area: Box, page: PDFPageInfo, objects: Map<string, PDFObject>, options: RenderOptions,
+): Promise<CanvasPattern | null> {
+  const { tiles, depth } = options.patterns ?? { tiles: new WeakMap(), depth: 0 };
+  // A pattern can be painted with patterns, but not with itself.
+  if (depth > 3) return null;
+  let mine = tiles.get(page.resources);
+  if (!mine) tiles.set(page.resources, mine = new Map<string, HTMLCanvasElement>());
+  try {
+    return await patternPaint(ctx, use, area, page, objects, mine, async (target, stream, color) => {
+      if (!stream.decodedBytes) {
+        const { applyFilters } = await import('../parser/filters');
+        stream.decodedBytes = await applyFilters(stream.rawBytes, stream.getFilters(), stream.getDecodeParams());
+      }
+      const own = resolveRef(stream.dict.get('Resources') ?? page.resources, objects);
+      const tilePage: PDFPageInfo = { ...page, resources: own instanceof PDFDict ? own : page.resources };
+      const { displayList } = interpretPage(stream.getBytes(), tilePage, objects);
+      const fonts = loadPageFonts(tilePage.resources, objects);
+      if (typeof window !== 'undefined') {
+        await registerEmbeddedFonts(fonts);
+        await prepareType3Images(fonts, objects);
+      }
+      await drawItems(target, color ? inColor(displayList, color) : displayList, tilePage, objects, fonts, { ...options, renderText: true, renderPaths: true, renderImages: true, patterns: { tiles, depth: depth + 1 } });
+    });
+  } catch (e) {
+    console.warn(`[Renderer] Pattern ${use.name} couldn't be drawn:`, e);
+    return null;
+  }
+}
+
+/** Draws something in black on the side, gives it the pattern where it is black, and puts it on the page. */
+async function drawThroughPattern(
+  ctx: CanvasRenderingContext2D, item: TextRun | ImageItem, area: Box, paint: CanvasPattern | null, draw: (target: CanvasRenderingContext2D) => Promise<void>,
+): Promise<void> {
+  const box = pixelsOf(ctx, area);
+  if (!paint || !box) return;
+  const side = document.createElement('canvas');
+  side.width = box.width;
+  side.height = box.height;
+  const target = side.getContext('2d')!;
+  target.setTransform(new DOMMatrix([1, 0, 0, 1, -box.x, -box.y]).multiply(ctx.getTransform()));
+  await draw(target);
+  target.globalCompositeOperation = 'source-in';
+  target.fillStyle = paint;
+  target.fillRect(area.x, area.y, area.width, area.height);
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalAlpha *= item.fillAlpha ?? 1;
+  ctx.globalCompositeOperation = toCanvasBlendMode(item.blendMode);
+  ctx.drawImage(side, box.x, box.y);
+  ctx.restore();
+}
+
 // ─── Path rendering ─────────────────────────────────────────────────────────
 
 function drawPath(
   ctx: CanvasRenderingContext2D,
   item: PathItem,
   maskMap: Map<PDFDict, HTMLCanvasElement> = new Map(),
+  /** The paints of an item with patterns. */
+  patterns: { fill?: CanvasPattern | null; stroke?: CanvasPattern | null } = {},
 ): void {
   if (item.segments.length === 0) return;
 
@@ -549,15 +619,23 @@ function drawPath(
     }
 
     if (item.paintType === 'fill' || item.paintType === 'both') {
-      if (item.fillColor) {
+      const rule = item.evenOdd ? 'evenodd' : 'nonzero';
+      if (patterns.fill) {
+        const alpha = ctx.globalAlpha;
+        ctx.globalAlpha = alpha * item.fillAlpha;
+        ctx.fillStyle = patterns.fill;
+        ctx.fill(rule);
+        ctx.globalAlpha = alpha;
+      } else if (item.fillColor) {
         ctx.fillStyle = rgbToCSSColor(item.fillColor, item.fillAlpha);
-        ctx.fill();
+        ctx.fill(rule);
       }
     }
 
     if (item.paintType === 'stroke' || item.paintType === 'both') {
-      if (item.strokeColor) {
-        ctx.strokeStyle = rgbToCSSColor(item.strokeColor, item.strokeAlpha);
+      if (patterns.stroke || item.strokeColor) {
+        ctx.strokeStyle = patterns.stroke ?? rgbToCSSColor(item.strokeColor!, item.strokeAlpha);
+        if (patterns.stroke) ctx.globalAlpha *= item.strokeAlpha;
         // Hairlines stay visible: never thinner than most of a screen pixel.
         const { a, b, c, d } = ctx.getTransform();
         ctx.lineWidth = Math.max(item.lineWidth, 0.7 / (Math.sqrt(Math.abs(a * d - b * c)) || 1));
@@ -1404,29 +1482,7 @@ async function drawFormXObject(
   const formFonts = loadPageFonts(formResources, objects);
   if (typeof window !== 'undefined') await prepareType3Images(formFonts, objects);
 
-  const renderPaths = options.renderPaths ?? true;
-  const renderText = options.renderText ?? true;
-  const renderImages = options.renderImages ?? true;
-
-  for (const item of formInterpreted.displayList) {
-    switch (item.type) {
-      case 'path':
-        if (renderPaths) drawPath(targetCtx, item);
-        break;
-      case 'text':
-        if (renderText && !item.invisible) drawTextRun(targetCtx, item, formFonts);
-        break;
-      case 'image':
-        if (renderImages) await drawImage(targetCtx, item, formPageMock, objects);
-        break;
-      case 'form':
-        await drawFormItem(targetCtx, item, formPageMock, objects, options);
-        break;
-      case 'shading':
-        if (renderImages) drawShadingItem(targetCtx, item, formPageMock, objects);
-        break;
-    }
-  }
+  await drawItems(targetCtx, formInterpreted.displayList, formPageMock, objects, formFonts, options);
 
   if (offscreenCanvas) {
     targetCtx.restore(); // Restore the translate
@@ -1448,57 +1504,14 @@ function drawShadingItem(
   page: PDFPageInfo,
   objects: Map<string, PDFObject>,
 ): void {
-  const shadingDict = getResource(page.resources, 'Shading', item.name, objects);
-  if (!(shadingDict instanceof PDFDict)) return;
-
-  const shadingType = shadingDict.getNumber('ShadingType');
-  const colorSpace = shadingDict.get('ColorSpace');
+  const shading = getResource(page.resources, 'Shading', item.name, objects);
+  if (!shading) return;
 
   ctx.save();
   ctx.globalCompositeOperation = toCanvasBlendMode(item.blendMode);
+  ctx.globalAlpha *= item.fillAlpha ?? 1;
   applyClipPaths(ctx, item.clipPaths);
-
-  ctx.transform(
-    item.ctm.a, item.ctm.b,
-    item.ctm.c, item.ctm.d,
-    item.ctm.e, item.ctm.f,
-  );
-
-  if (shadingType === 2) {
-    // Type 2: Axial Shading
-    const coords = shadingDict.getArray('Coords')?.asNumbers() || [0, 0, 1, 0];
-    const funcRef = shadingDict.get('Function');
-    const functionObj = funcRef ? resolveRef(funcRef, objects) : undefined;
-    
-    const grad = ctx.createLinearGradient(coords[0], coords[1], coords[2], coords[3]);
-    
-    // Basic fallback/stub for exponential functions mapping 0->1
-    if (functionObj instanceof PDFDict) {
-      const c0 = functionObj.getArray('C0')?.asNumbers() || [0, 0, 0];
-      const c1 = functionObj.getArray('C1')?.asNumbers() || [1, 1, 1];
-      
-      const r0 = Math.min(255, Math.max(0, Math.round(c0[0] * 255)));
-      const g0 = Math.min(255, Math.max(0, Math.round(c0[1] * 255)));
-      const b0 = Math.min(255, Math.max(0, Math.round(c0[2] * 255)));
-      
-      const r1 = Math.min(255, Math.max(0, Math.round(c1[0] * 255)));
-      const g1 = Math.min(255, Math.max(0, Math.round(c1[1] * 255)));
-      const b1 = Math.min(255, Math.max(0, Math.round(c1[2] * 255)));
-
-      grad.addColorStop(0, `rgb(${r0}, ${g0}, ${b0})`);
-      grad.addColorStop(1, `rgb(${r1}, ${g1}, ${b1})`);
-    } else {
-      grad.addColorStop(0, '#000');
-      grad.addColorStop(1, '#FFF');
-    }
-
-    ctx.fillStyle = grad;
-    // Fill a sufficiently large area to cover the clipping region
-    ctx.fillRect(-10000, -10000, 20000, 20000);
-  } else {
-    console.warn(`[Renderer] ShadingType ${shadingType} not fully implemented. ColorSpace:`, colorSpace);
-  }
-  
+  ctx.transform(item.ctm.a, item.ctm.b, item.ctm.c, item.ctm.d, item.ctm.e, item.ctm.f);
+  paintShading(ctx, shading, objects);
   ctx.restore();
 }
-
