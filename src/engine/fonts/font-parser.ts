@@ -43,6 +43,8 @@ export interface FontData {
   name: string;
   /** Base font name (e.g., 'Helvetica', 'BCDEAF+ArialMT') */
   baseFont: string;
+  /** Name in the font descriptor: the only one a Type 3 font has (Chrome prints Hindi that way). */
+  descriptorName?: string;
   /** Font subtype: Type1, TrueType, Type0, Type3, CIDFontType0, CIDFontType2 */
   subtype: string;
   /** Is this a composite (CID) font? */
@@ -423,6 +425,7 @@ function loadFontDescriptor(
   fontData.flags = fd.getNumber('Flags') ?? 0;
   const weight = fd.getNumber('FontWeight');
   if (weight != null) fontData.fontWeight = weight;
+  fontData.descriptorName = fd.getName('FontName') ?? undefined;
 
   const fontFile = fd.get('FontFile') ?? fd.get('FontFile2') ?? fd.get('FontFile3');
   if (fontFile) {

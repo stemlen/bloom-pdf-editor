@@ -73,7 +73,7 @@ export async function collectPage(doc: PDFDocumentData, index: number): Promise<
   runs.forEach(fontOf);
   await loadMetrics(wordFonts.values());
 
-  const flat = runs.filter(isUpright);
+  const flat = wholeSyllables(runs.filter(isUpright));
   const lines = buildDocumentFlow(flat).lines;
   const all: Array<{ chars: Char[]; baseline: number; line: number }> = [];
   lines.forEach((line, i) => {
@@ -235,6 +235,36 @@ function styleOf(r: TextRun, font: WordFont): CharStyle {
     ...(font.substituted && font.metrics ? { fit: font } : {}),
     ...(font.metrics ? { face: font } : {}),
   };
+}
+
+/**
+ * A replacement text (/ActualText) sits on the first glyph drawn for it; the others follow
+ * without any text. In Hindi that first glyph can be a thin vowel sign with the letter after
+ * it, so give it the width of all of them, or the rest looks like a gap in the word.
+ */
+function wholeSyllables(runs: TextRun[]): TextRun[] {
+  const out: TextRun[] = [];
+  for (const run of runs) {
+    const prev = out[out.length - 1];
+    const last = prev?.glyphs[prev.glyphs.length - 1];
+    let blank = 0;
+    while (blank < run.glyphs.length && run.glyphs[blank].actualText && !run.glyphs[blank].unicode) blank++;
+    if (blank > 0 && last?.actualText) {
+      const em = Math.hypot(last.tRm.a, last.tRm.b) || 1;
+      const part = run.glyphs.slice(0, blank);
+      const end = Math.max(...part.map(g => g.tRm.e + g.textSpaceWidth * Math.hypot(g.tRm.a, g.tRm.b)));
+      const beside = Math.abs(part[0].tRm.f - last.tRm.f) < em && part[0].tRm.e > last.tRm.e - em && end < last.tRm.e + em * 4;
+      if (beside && end > last.tRm.e + last.textSpaceWidth * em) {
+        const width = end - last.tRm.e;
+        out[out.length - 1] = {
+          ...prev, glyphs: [...prev.glyphs.slice(0, -1), { ...last, textSpaceWidth: width / em, width }],
+          width: Math.max(prev.width, end - prev.x),
+        };
+      }
+    }
+    if (blank < run.glyphs.length) out.push(blank ? { ...run, glyphs: run.glyphs.slice(blank), x: run.glyphs[blank].tRm.e, width: run.width - (run.glyphs[blank].tRm.e - run.x) } : run);
+  }
+  return out;
 }
 
 function runChars(r: TextRun, text: string, font: WordFont, baseline: number, height: number): Char[] {

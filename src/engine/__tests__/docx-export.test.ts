@@ -269,4 +269,55 @@ describe('Word export images', () => {
       expect(xml).toContain('<a:miter lim="800000"/>');
     });
   });
+
+  it('sets syllables whose first glyph is a thin vowel sign without a gap', async () => {
+    // As Chrome prints Hindi: the text on the first glyph, the rest of the syllable drawn after it without any.
+    const hex = (t: string) => `FEFF${[...t].map(c => c.charCodeAt(0).toString(16).padStart(4, '0')).join('')}`;
+    const glyph = (t: string, code: string) => `/Span <</ActualText <${hex(t)}>>> BDC (${code}) Tj EMC\n`;
+    const { xml } = await convert(makePdf([`BT /F1 11 Tf 1 0 0 1 60 700 Tm\n/Span <</ActualText <${hex('लि')}>>> BDC (i) Tj /F2 11 Tf (W) Tj EMC\n${glyph('ए', 'm')}ET\n`]));
+    expect(paragraphs(xml).map(p => p.text)).toContain('लिए');
+    expect(xml).not.toContain('<w:tab/>');
+  });
+
+  it('writes the Hindi font the PDF names, and what to use where it is missing', async () => {
+    const { xml, read } = await convert(fixture('hindi-letter.pdf'));
+    const name = /<w:rFonts w:ascii="([^"]+)"[^>]*\/>(?:(?!<w:t).)*<w:t[^>]*>[^<]*[\u0900-\u097f]/.exec(xml)?.[1];
+    expect(name).toBeTruthy();
+    expect(await read('word/fontTable.xml')).toMatch(new RegExp(`<w:font w:name="${name}"><w:altName`));
+  });
+
+  it('keeps two centred title lines apart', async () => {
+    const { xml } = await convert(makePdf([
+      text(208, 700, 'Joint Summer School Examination - I', 'F1', 11) + text(180, 682, 'Combined Graduate Garden Examination, 2026', 'F1', 11) + text(60, 100, 'x') + text(530, 100, 'x'),
+    ]));
+    const lines = paragraphs(xml).map(p => p.text);
+    expect(lines).toContain('Joint Summer School Examination - I');
+    expect(lines).toContain('Combined Graduate Garden Examination, 2026');
+  });
+
+  it('puts the words of a small box inside it, and a picture into its table cell', async () => {
+    const image = '<</Type/XObject/Subtype/Image/Width 1/Height 1/ColorSpace/DeviceRGB/BitsPerComponent 8/Length 3>>stream\nabc\nendstream';
+    const { xml } = await convert(makePdf([
+      `0 0 0 rg 450 730 60 30 re f 1 1 1 rg ${text(465, 741, 'PAID', 'F2', 11)}0 0 0 rg ${text(60, 745, 'Garden club', 'F2', 14)}`
+      + '0 0 0 RG 0.7 w 60 500 200 100 re S 260 500 200 100 re S 60 600 400 40 re S\n'
+      + `${text(70, 615, 'Member')}${text(70, 550, 'Asha')}q 100 0 0 60 300 530 cm /X1 Do Q\n${text(330, 510, '4471')}`,
+    ], '', [image]));
+    const box = /<wps:txbx>.*?<\/wps:txbx>/.exec(xml)![0];
+    expect(box).toContain('PAID');
+    expect(xml.match(/PAID/g)).toHaveLength(1);
+    // The picture is inline, in a cell, above the number under it.
+    expect(xml).toMatch(/<w:tc>(?:(?!<\/w:tc>).)*<wp:inline(?:(?!<\/w:tc>).)*4471/);
+  });
+
+  it('writes a row of dashes as one dashed line, and numbers set apart as a list', async () => {
+    const dashes = Array.from({ length: 60 }, (_, i) => `${60 + i * 5} 400 3 0.6 re f`).join('\n');
+    const { xml } = await convert(makePdf([
+      `${text(60, 700, '1.')}${text(77, 700, 'Bring your card to the garden gate on the day of the visit, please, and')}${text(77, 686, 'keep it with you.')}`
+      + `${text(60, 660, '2.')}${text(77, 660, 'No bags.')}${dashes}\n`,
+    ]));
+    expect(xml.match(/<wp:anchor/g)).toHaveLength(1);
+    expect(xml).toContain('<a:prstDash val="');
+    expect(xml.match(/<w:numPr>/g)).toHaveLength(2);
+    expect(paragraphs(xml).map(p => p.text)).toContain('No bags.');
+  });
 });

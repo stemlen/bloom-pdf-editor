@@ -28,8 +28,20 @@ const TEX = /^(cm(r|b|ti|sl|bx|csc|u|mi|sy|ex|dunh)|sfrm|sfbx|sfti|sfsl|sfcc|lmr
 const TEX_SANS = /^(cmss|sfss|lmsans|lmss)/;
 const TEX_MONO = /^(cmtt|sftt|lmmono|lmtt)/;
 
+/** Hindi fonts that come with the system: a Mac has no Nirmala UI, Windows no Kohinoor. */
+const HINDI_WINDOWS = 'Nirmala UI';
+const HINDI_MAC = 'Kohinoor Devanagari';
+const hindiFont = () => (typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent) ? HINDI_MAC : HINDI_WINDOWS);
+
+/** The font to use where `name` isn't installed, for the file's font table. */
+export function otherName(name: string): string | undefined {
+  if (name === HINDI_WINDOWS) return HINDI_MAC;
+  if (name === 'Zapf Dingbats') return 'Segoe UI Symbol';
+  return /devanagari|mangal|hind\b|aparajita|kokila|utsaah/i.test(name) ? HINDI_WINDOWS : undefined;
+}
+
 export function baseName(font: FontData | undefined, resource: string): string {
-  return (font?.baseFont || (/^[A-Z]{1,2}\d+$/.test(resource) ? '' : resource)).replace(/^.*\+/, '');
+  return (font?.baseFont || font?.descriptorName || (/^[A-Z]{1,2}\d+$/.test(resource) ? '' : resource)).replace(/^.*\+/, '');
 }
 
 export function wordFontFor(resource: string, font: FontData | undefined, hindi: boolean): WordFont {
@@ -42,7 +54,8 @@ export function wordFontFor(resource: string, font: FontData | undefined, hindi:
   for (const [pattern, name, metrics] of KNOWN) {
     if (pattern.test(key) && !/narrow|condensed|black|rounded/.test(key)) return { name, bold, italic, metrics, substituted: false };
   }
-  if (hindi && (!raw || /bloom-?devanagari/.test(key))) return { name: 'Nirmala UI', bold, italic, substituted: true };
+  if (/zapfdingbats/.test(key)) return { name: 'Zapf Dingbats', bold: false, italic, substituted: false };
+  if (hindi && (!raw || /bloom-?devanagari/.test(key))) return { name: hindiFont(), bold, italic, substituted: true };
   if (TEX_MONO.test(key)) return { name: 'Courier New', bold, italic, metrics: 'mono', substituted: true };
   if (TEX_SANS.test(key)) return { name: 'Arial', bold, italic, metrics: 'sans', substituted: true };
   if (TEX.test(key)) return { name: 'Times New Roman', bold, italic, metrics: 'serif', substituted: true };
