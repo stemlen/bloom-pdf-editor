@@ -42,6 +42,7 @@ import {
   PDFRef,
   type PDFPageInfo,
 } from '../types';
+import { detectPatternWatermarks } from './pattern-watermarks';
 
 // ─── Detection result types ─────────────────────────────────────────────────
 
@@ -155,7 +156,9 @@ export function detectWatermarksOnPage(
   }
 
   // Deduplicate overlapping detections
-  return deduplicateDetections(results);
+  const found = deduplicateDetections(results);
+  if (opts.scanContentStreams) found.push(...detectPatternWatermarks(page, objects, pageIndex).filter(d => d.confidence >= opts.minConfidence));
+  return found;
 }
 
 // ─── Graphics state types ───────────────────────────────────────────────────

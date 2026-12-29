@@ -30,6 +30,7 @@ import {
   type PDFPageInfo,
 } from '../types';
 import { getPageContentBytes } from '../parser/parser';
+import { removePatternWatermarks } from './pattern-watermarks';
 import { detectWatermarks, type DetectedWatermark } from './watermark-detector';
 
 // ─── Removal result types ───────────────────────────────────────────────────
@@ -86,9 +87,9 @@ export function removeWatermarks(
     byPage.get(det.pageIndex)!.push(det);
   }
 
-  for (const [pageIndex, pageDetections] of byPage) {
+  for (const [pageIndex, allDetections] of byPage) {
     if (pageIndex < 0 || pageIndex >= doc.pages.length) {
-      for (const det of pageDetections) {
+      for (const det of allDetections) {
         results.push({
           success: false,
           watermarkId: det.id,
@@ -101,6 +102,8 @@ export function removeWatermarks(
     }
 
     const page = doc.pages[pageIndex];
+    results.push(...removePatterns(page, doc.objects, allDetections, pageIndex));
+    const pageDetections = allDetections.filter(d => !d.metadata.patternName);
 
     // Separate detections by method
     const contentDetections = pageDetections.filter(d => d.detectionMethod === 'content-analysis');
@@ -144,9 +147,10 @@ export function removeWatermarksFromPage(
   page: PDFPageInfo,
   objects: Map<string, PDFObject>,
   pageIndex: number,
-  detections: DetectedWatermark[],
+  all: DetectedWatermark[],
 ): RemovalResult[] {
-  const results: RemovalResult[] = [];
+  const results = removePatterns(page, objects, all, pageIndex);
+  const detections = all.filter(d => !d.metadata.patternName);
 
   const contentDetections = detections.filter(d => d.detectionMethod === 'content-analysis');
   const annotationDetections = detections.filter(d => d.detectionMethod === 'annotation');
@@ -165,6 +169,16 @@ export function removeWatermarksFromPage(
   }
 
   return results;
+}
+
+function removePatterns(page: PDFPageInfo, objects: Map<string, PDFObject>, detections: DetectedWatermark[], pageIndex: number): RemovalResult[] {
+  const patterns = detections.filter(d => typeof d.metadata.patternName === 'string');
+  if (!patterns.length) return [];
+  const gone = removePatternWatermarks(page, objects, new Set(patterns.map(d => d.metadata.patternName as string)));
+  return patterns.map(d => ({
+    success: gone > 0, watermarkId: d.id, pageIndex, strategy: 'content-surgery' as const,
+    description: gone > 0 ? 'Removed the repeated background' : 'The repeated background was not found',
+  }));
 }
 
 // ─── Strategy 1: Annotation removal ─────────────────────────────────────────
