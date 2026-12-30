@@ -8,6 +8,7 @@ import { parsePDF } from '@/engine/parser/parser';
 import { securityEngine } from '@/engine/security';
 import type { EncryptOptions, PdfPermissions } from '@/engine/security/types';
 import { saveQuick, saveOptimized } from '@/engine/writer/save-pipeline';
+import { serializeDocument } from '@/engine/writer/serializer';
 import { extractPages } from '@/engine/writer/page-operations';
 import type { PDFDocumentData } from '@/engine/types';
 import type { PdfSaveMode } from './api';
@@ -47,6 +48,7 @@ export async function saveDocumentBytes(
   mode: PdfSaveMode,
   modifiedKeys?: Iterable<string>,
 ): Promise<Uint8Array> {
+  if (mode === 'session') return serializeDocument(doc);
   return mode === 'quick'
     ? saveQuick(doc, modifiedKeys ? new Set(modifiedKeys) : undefined)
     : saveOptimized(doc);

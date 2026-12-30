@@ -14,16 +14,18 @@ interface TextBoxPreviewProps {
   maxWidth?: number;
   /** CSS pixels per point. */
   scale: number;
+  /** A copy of a box that is shown elsewhere. */
+  quiet?: boolean;
 }
 
-export function TextBoxPreview({ text, style, maxWidth, scale }: TextBoxPreviewProps) {
+export function TextBoxPreview({ text, style, maxWidth, scale, quiet }: TextBoxPreviewProps) {
   const layout = layoutTextBox(text, style, maxWidth);
   const deco = decorationGeometry(style.fontSize);
   const family = textBoxCssFamily(style.fontFamily);
   const w = Math.max(layout.width, 1);
   return (
     <svg
-      data-testid="text-box-preview"
+      data-testid={quiet ? undefined : 'text-box-preview'}
       width={w * scale}
       height={layout.height * scale}
       viewBox={`0 0 ${w} ${layout.height}`}

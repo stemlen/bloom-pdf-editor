@@ -1,3 +1,4 @@
+import type { StoredHistory } from './historyStorage';
 import type { RemovedImageRecord } from '@/app/editor/types';
 
 const DB_NAME = 'pdf-editor-db';
@@ -21,6 +22,8 @@ export interface EditorSessionOverlay {
   /** Pages in the recycle bin; the pages themselves are in `bytes`. */
   pageBinJson?: string;
   currentPage: number;
+  /** Zoom at that moment: drawings are kept in screen pixels. */
+  scale?: number;
 }
 
 export interface EditorSessionRecord {
@@ -28,6 +31,8 @@ export interface EditorSessionRecord {
   fileName: string;
   updatedAt: number;
   overlays: EditorSessionOverlay;
+  /** Steps to undo and redo. */
+  history?: StoredHistory;
 }
 
 function openDb(): Promise<IDBDatabase> {

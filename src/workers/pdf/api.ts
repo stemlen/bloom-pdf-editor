@@ -10,7 +10,8 @@ import type { EncryptOptions, PdfPermissions } from '@/engine/security/types';
 import type { EncodedDocument } from './docCodec';
 
 export type { EncodedDocument } from './docCodec';
-export type PdfSaveMode = 'quick' | 'optimized';
+/** 'session' writes every object as it is, under its own number: what the undo steps refer to stays there. */
+export type PdfSaveMode = 'quick' | 'optimized' | 'session';
 
 export type LoadResponse =
   | {
