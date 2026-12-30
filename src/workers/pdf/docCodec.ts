@@ -40,7 +40,7 @@ const enum Tag {
   Seen = 7,
 }
 
-type Wire =
+export type Wire =
   | null
   | boolean
   | number
@@ -77,14 +77,9 @@ export interface EncodeResult {
   buffers: ArrayBuffer[];
 }
 
-export function encodeDocument(doc: PDFDocumentData): EncodeResult {
+/** One object can be reached by several paths: use one encoder for everything that belongs together. */
+export function objectEncoder(noteBytes: (b: Uint8Array) => Uint8Array): (obj: PDFObject) => Wire {
   const ids = new Map<object, number>();
-  const buffers = new Set<ArrayBuffer>();
-
-  const noteBytes = (b: Uint8Array): Uint8Array => {
-    if (b.buffer instanceof ArrayBuffer) buffers.add(b.buffer);
-    return b;
-  };
 
   const enc = (obj: PDFObject): Wire => {
     if (obj instanceof PDFNumber) return obj.value;
@@ -117,6 +112,16 @@ export function encodeDocument(doc: PDFDocumentData): EncodeResult {
     }
     throw new TypeError(`Cannot encode PDF object of type ${(obj as { _tag?: string })._tag ?? typeof obj}`);
   };
+  return enc;
+}
+
+export function encodeDocument(doc: PDFDocumentData): EncodeResult {
+  const buffers = new Set<ArrayBuffer>();
+  const noteBytes = (b: Uint8Array): Uint8Array => {
+    if (b.buffer instanceof ArrayBuffer) buffers.add(b.buffer);
+    return b;
+  };
+  const enc = objectEncoder(noteBytes);
 
   const encoded: EncodedDocument = {
     version: doc.version,
@@ -143,7 +148,8 @@ export function encodeDocument(doc: PDFDocumentData): EncodeResult {
   return { doc: encoded, buffers: Array.from(buffers) };
 }
 
-export function decodeDocument(encoded: EncodedDocument): PDFDocumentData {
+/** Must be given values in the order they were encoded in. */
+export function objectDecoder(): (w: Wire) => PDFObject {
   const seen = new Map<number, PDFDict | PDFArray | PDFStream>();
 
   const dec = (w: Wire): PDFObject => {
@@ -179,7 +185,11 @@ export function decodeDocument(encoded: EncodedDocument): PDFDocumentData {
       }
     }
   };
+  return dec;
+}
 
+export function decodeDocument(encoded: EncodedDocument): PDFDocumentData {
+  const dec = objectDecoder();
   const objects = new Map<string, PDFObject>();
   for (const [k, v] of encoded.objects) objects.set(k, dec(v));
 

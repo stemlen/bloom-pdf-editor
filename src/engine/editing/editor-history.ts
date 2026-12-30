@@ -26,6 +26,8 @@ export interface OverlaySnapshot {
   floatingTextsJson: string;
   floatingImagesJson: string;
   signaturesJson: string;
+  /** Zoom at that moment: drawings are kept in screen pixels. */
+  scale?: number;
 }
 
 export interface PageAnnotSnapshot {
@@ -216,8 +218,10 @@ export function makeOverlaySnapshot(overlays: {
   floatingTexts: unknown;
   floatingImages: unknown;
   signatures: unknown;
+  scale?: number;
 }): OverlaySnapshot {
   return {
+    ...(overlays.scale ? { scale: overlays.scale } : {}),
     drawnPathsJson: JSON.stringify(overlays.drawnPaths ?? []),
     floatingTextsJson: JSON.stringify(overlays.floatingTexts ?? []),
     floatingImagesJson: JSON.stringify(overlays.floatingImages ?? []),
@@ -281,6 +285,16 @@ export class EditorHistory {
   /** Every stored snapshot, undo and redo. */
   entries(): EditorHistoryEntry[] {
     return [...this.undoStack, ...this.redoStack];
+  }
+
+  /** Both stacks, oldest first, to keep them over a refresh. */
+  stacks(): { undo: EditorHistoryEntry[]; redo: EditorHistoryEntry[] } {
+    return { undo: [...this.undoStack], redo: [...this.redoStack] };
+  }
+
+  restore({ undo, redo }: { undo: EditorHistoryEntry[]; redo: EditorHistoryEntry[] }): void {
+    this.undoStack = [...undo];
+    this.redoStack = [...redo];
   }
 
   canUndo(): boolean {
@@ -397,6 +411,7 @@ export function captureHistoryEntry(
     floatingTexts: unknown;
     floatingImages: unknown;
     signatures: unknown;
+    scale?: number;
   },
   label: string,
 ): EditorHistoryEntry {
@@ -413,7 +428,7 @@ export function captureHistoryEntry(
   };
 }
 
-function formOf(doc: PDFDocumentData): PDFDict | null {
+export function formOf(doc: PDFDocumentData): PDFDict | null {
   const form = resolveRef(doc.catalog.get('AcroForm') ?? PDFNull.instance, doc.objects);
   return form instanceof PDFDict ? form : null;
 }

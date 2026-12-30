@@ -15,6 +15,8 @@ interface ThumbnailsSidebarProps {
   currentPage: number;
   thumbnails: string[];
   isGeneratingThumbnails: boolean;
+  /** Drawings and boxes that aren't part of the page's picture yet. */
+  renderInk?: (index: number) => React.ReactNode;
   onPageSelect: (index: number) => void;
   onDeletePage?: (index: number) => void;
   onInsertBlankPage?: (index: number) => void;
@@ -113,6 +115,7 @@ export function ThumbnailsSidebar({
   currentPage,
   thumbnails,
   isGeneratingThumbnails,
+  renderInk,
   onPageSelect,
   onDeletePage,
   onInsertBlankPage,
@@ -461,9 +464,10 @@ export function ThumbnailsSidebar({
                       </button>
                     </IconTip>
 
-                    <div className={`w-full bg-white rounded-md overflow-hidden pointer-events-none ring-1 ${currentPage === i ? 'ring-2 ring-primary' : 'ring-border'}`}>
+                    <div className={`relative isolate w-full bg-white rounded-md overflow-hidden pointer-events-none ring-1 ${currentPage === i ? 'ring-2 ring-primary' : 'ring-border'}`}>
                       {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img src={thumbDataUrl} alt={`Page ${i + 1}`} className="w-full" draggable={false} />
+                      <img src={thumbDataUrl} alt={`Page ${i + 1}`} className="block w-full" draggable={false} />
+                      {renderInk?.(i)}
                     </div>
                     <span className={`mt-1.5 text-[12.5px] font-medium tabular-nums ${currentPage === i ? 'text-primary' : 'text-muted-foreground'}`}>{i + 1}</span>
                   </div>

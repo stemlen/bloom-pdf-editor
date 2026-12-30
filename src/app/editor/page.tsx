@@ -32,7 +32,7 @@ import {
   getLineBounds, getOverlayFontFamily, getOverlayFontStyle, getDisplayFontFamily,
   extractImageItemDataUrl,
 } from './utils';
-import { changeMarkup, listMarkups, onMarkupInk, readMarkup, PDFRef, getPageContentBytes, interpretPage, findTextMatches, textMatchBounds, buildDisplayListIndex, hitTestDisplayList, isSelectableDisplayItem, EditorHistory, captureHistoryEntry, restoreAnnotSnapshot, parseOverlaySnapshot, deleteObject, visualFontSize, resolveRunStyleFlags, transformObject, applyObjectTransform, distributeTextChangeToSegments, segmentAtIndex, createVisualSignature, hitTestSignature, moveSignature, resizeSignature, rotateSignature, setSignatureOpacity, setSignatureLocked, deleteSignature, updateSignature, getSignatureLibrary, DEFAULT_SIGNATURE_SIZE, detectSignatureFieldsOnPage, hitTestSignatureField, createSignatureFieldAtPoint, applySignatureFieldAppearanceAsync, getCertificateManager, signDocumentCryptographic, validateDocumentSignatures, enableLongTermValidation, getLtvStatus, listManagedSignatures, buildRevisionViewer, lockSignaturesAfterSigning, pushRecentSignatureId, orderLibraryByRecent, SIGNATURE_SHORTCUTS } from '@/engine';
+import { changeMarkup, listMarkups, onMarkupInk, readMarkup, PDFArray, PDFDict, PDFRef, getPageContentBytes, interpretPage, findTextMatches, textMatchBounds, buildDisplayListIndex, hitTestDisplayList, isSelectableDisplayItem, EditorHistory, captureHistoryEntry, restoreAnnotSnapshot, parseOverlaySnapshot, deleteObject, visualFontSize, resolveRunStyleFlags, transformObject, applyObjectTransform, distributeTextChangeToSegments, segmentAtIndex, createVisualSignature, hitTestSignature, moveSignature, resizeSignature, rotateSignature, setSignatureOpacity, setSignatureLocked, deleteSignature, updateSignature, getSignatureLibrary, DEFAULT_SIGNATURE_SIZE, detectSignatureFieldsOnPage, hitTestSignatureField, createSignatureFieldAtPoint, applySignatureFieldAppearanceAsync, getCertificateManager, signDocumentCryptographic, validateDocumentSignatures, enableLongTermValidation, getLtvStatus, listManagedSignatures, buildRevisionViewer, lockSignaturesAfterSigning, pushRecentSignatureId, orderLibraryByRecent, SIGNATURE_SHORTCUTS } from '@/engine';
 import { listRedactionMarks } from '@/engine/editor/redaction';
 import { mapPageIndex, restoreHistoryResources } from '@/engine/editing/editor-history';
 import { uprightPage } from '@/engine/writer/upright-page';
@@ -50,7 +50,10 @@ import { PropertiesSidebar } from './components/PropertiesSidebar';
 import { EditableLineBox, type OverlaySegmentStyle } from './components/EditableLineBox';
 import { LinkPopover, type LinkPopoverMode } from './components/LinkPopover';
 import { EmbeddedImageOverlay } from './components/EmbeddedImageOverlay';
+import { PageInk, type Ink } from './components/PageInk';
 import { PageSlot } from './components/PageSlot';
+import { eraserCursor, shapeData, strokesData, zoomPaths } from './ink';
+import { decodeHistory, encodeHistory, type StoredHistory } from '@/lib/historyStorage';
 import { ShapeFrame, type ShapeFrameProps, type ShapePlace } from './components/ShapeFrame';
 import { usePageCanvases } from './hooks/usePageCanvases';
 import { SignatureOverlay } from './components/signatures/SignatureOverlay';
@@ -123,9 +126,28 @@ async function loadPdfToInsert(file: File): Promise<PDFDocumentData> {
   return loaded.doc;
 }
 
-/** A page's content stream objects. Edits store new stream objects, so identity tells if it changed. */
-function pageContentStreams(doc: PDFDocumentData, pageIndex: number): PDFObject[] {
-  return doc.pages[pageIndex].contentRefs.map((ref) => doc.objects.get(ref.toKey()) as PDFObject);
+/**
+ * What a page's picture is made of: its content streams, and its annotations (drawings,
+ * highlights, form fields) with their looks. Edits store new objects, so identity tells
+ * if any of it changed.
+ */
+function pageSources(doc: PDFDocumentData, pageIndex: number): PDFObject[] {
+  const page = doc.pages[pageIndex];
+  const at = (o: PDFObject | undefined) => (o instanceof PDFRef ? doc.objects.get(o.toKey()) : o);
+  const sources = page.contentRefs.map((ref) => doc.objects.get(ref.toKey()) as PDFObject);
+  const annots = at(page.dict.get('Annots'));
+  for (const item of annots instanceof PDFArray ? annots.items : []) {
+    const annot = at(item);
+    if (!(annot instanceof PDFDict)) continue;
+    const looks = at(annot.get('AP'));
+    const normal = looks instanceof PDFDict ? at(looks.get('N')) : undefined;
+    sources.push(annot);
+    if (normal) sources.push(normal);
+    // A tick box has a look for each state, and says which one it is in.
+    const state = annot.get('AS');
+    if (state) sources.push(state);
+  }
+  return sources;
 }
 
 /** True if the run is underlined or a thin stroke path sits under it (certificate labels). */
@@ -404,7 +426,11 @@ export default function EditorPage() {
   const leavingRef = useRef(false);
   const [thumbnailKey, setThumbnailKey] = useState(0);
   const [isGeneratingThumbnails, setIsGeneratingThumbnails] = useState(false);
-  /** Per page, the content streams its thumbnail was drawn from (see pageContentStreams). */
+  /** Per page, drawings that were just written into it and are not in its thumbnail yet. */
+  const [settledInk, setSettledInk] = useState<Record<number, Ink>>({});
+  /** The stroke under the pointer, in the current page's thumbnail. */
+  const liveInkRef = useRef<SVGPathElement>(null);
+  /** Per page, the content streams its thumbnail was drawn from (see pageSources). */
   const thumbnailSourcesRef = useRef<PDFObject[][]>([]);
 
   const [activeTool, setActiveTool] = useState<EditorTool>('text');
@@ -606,6 +632,7 @@ export default function EditorPage() {
   const floatingTextsRef = useRef<FloatingText[]>([]);
   const floatingImagesRef = useRef<FloatingImage[]>([]);
   const signaturesRef = useRef<VisualSignature[]>([]);
+  const scaleRef = useRef(scale);
   const committingPromiseRef = useRef<Promise<void> | null>(null);
 
   const syncTxState = useCallback(() => {
@@ -683,6 +710,7 @@ export default function EditorPage() {
     floatingTextsRef.current = floatingTexts;
     floatingImagesRef.current = floatingImages;
     signaturesRef.current = signatures;
+    scaleRef.current = scale;
   });
 
   const refreshSignatureLibrary = useCallback(() => {
@@ -739,6 +767,7 @@ export default function EditorPage() {
         floatingTexts: overlayOverride?.floatingTexts ?? floatingTextsRef.current,
         floatingImages: overlayOverride?.floatingImages ?? floatingImagesRef.current,
         signatures: overlayOverride?.signatures ?? signaturesRef.current,
+        scale: scaleRef.current,
       },
       label,
     );
@@ -913,11 +942,7 @@ export default function EditorPage() {
   const [pathScale, setPathScale] = useState(scale);
   if (pathScale !== scale) {
     setPathScale(scale);
-    if (drawnPaths.length) {
-      const k = scale / pathScale;
-      const at = (p: { x: number; y: number }) => ({ x: p.x * k, y: p.y * k });
-      setDrawnPaths(drawnPaths.map(p => ({ ...p, points: p.points.map(at), start: p.start && at(p.start), end: p.end && at(p.end), size: p.size * k })));
-    }
+    if (drawnPaths.length) setDrawnPaths(zoomPaths(drawnPaths, pathScale, scale));
   }
 
   const pushSignatureSnapshot = useCallback((next: VisualSignature[], label: string) => {
@@ -937,7 +962,8 @@ export default function EditorPage() {
     restoreAnnotSnapshot(page.dict, doc.objects, entry.annotSnapshot);
     // Totals can be on another page than the numbers this put back.
     engine.recalculateForm(doc);
-    setDrawnPaths(parseOverlaySnapshot<DrawnPath[]>(entry.overlays.drawnPathsJson));
+    setDrawnPaths(zoomPaths(parseOverlaySnapshot<DrawnPath[]>(entry.overlays.drawnPathsJson), entry.overlays.scale, scaleRef.current));
+    setSettledInk({});
     setFloatingTexts(parseOverlaySnapshot<FloatingText[]>(entry.overlays.floatingTextsJson));
     setFloatingImages(parseOverlaySnapshot<FloatingImage[]>(entry.overlays.floatingImagesJson));
     const sigs = parseOverlaySnapshot<VisualSignature[]>(entry.overlays.signaturesJson);
@@ -945,6 +971,8 @@ export default function EditorPage() {
     signaturesRef.current = sigs;
     setSelectedSignatureId(null);
     if (entry.pageIndex !== currentPage) setCurrentPage(entry.pageIndex);
+    // Also after a download: what is on screen is no longer what was saved.
+    setIsDirty(true);
     syncTxState();
     setRenderKey((k) => k + 1);
   }, [doc, currentPage, syncTxState]);
@@ -1231,31 +1259,43 @@ export default function EditorPage() {
   }, [isDirty]);
 
   // Session autosave to IndexedDB (PDF bytes + overlay JSON), for a refresh
+  const saveRunRef = useRef(0);
+  const saveCostRef = useRef(0);
   const saveSession = useCallback(async () => {
     const engine = engineRef.current;
     if (!doc || !engine || leavingRef.current) return;
+    const run = ++saveRunRef.current;
+    const started = performance.now();
     try {
       const bin = pageBinRef.current.filter(b => doc.objects.has(`${b.ref.objNum}_${b.ref.genNum}`));
-      const bytes = await getPdfBackend().save(engine.withDeletedPages(doc, bin.map(b => new engine.PDFRef(b.ref.objNum, b.ref.genNum))), 'quick');
-      if (leavingRef.current) return;
+      // Everything is taken down at the same moment, so the parts fit together.
+      const overlays = {
+        drawnPathsJson: JSON.stringify(drawnPathsRef.current),
+        floatingTextsJson: JSON.stringify(floatingTextsRef.current),
+        floatingImagesJson: JSON.stringify(floatingImagesRef.current),
+        signaturesJson: JSON.stringify(signaturesRef.current),
+        removedImagesJson: JSON.stringify(removedImagesRef.current),
+        pageBinJson: JSON.stringify(bin),
+        currentPage,
+        scale: scaleRef.current,
+      };
+      const history = encodeHistory(historyRef.current.stacks(), doc);
+      const bytes = await getPdfBackend().save(engine.withDeletedPages(doc, bin.map(b => new engine.PDFRef(b.ref.objNum, b.ref.genNum))), 'session');
+      // A later save has more in it.
+      if (leavingRef.current || run !== saveRunRef.current) return;
       const copy = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
-      await saveEditorSession({
-        bytes: copy,
-        fileName,
-        updatedAt: Date.now(),
-        overlays: {
-          drawnPathsJson: JSON.stringify(drawnPathsRef.current),
-          floatingTextsJson: JSON.stringify(floatingTextsRef.current),
-          floatingImagesJson: JSON.stringify(floatingImagesRef.current),
-          signaturesJson: JSON.stringify(signaturesRef.current),
-          removedImagesJson: JSON.stringify(removedImagesRef.current),
-          pageBinJson: JSON.stringify(bin),
-          currentPage,
-        },
-      });
+      const record = { bytes: copy, fileName, updatedAt: Date.now(), overlays };
+      try {
+        await saveEditorSession({ ...record, history });
+      } catch (e) {
+        console.warn('[Editor] No room for the undo steps, saving without them:', e);
+        await saveEditorSession(record);
+      }
       if (!leavingRef.current) await saveRemovedImages(removedImagesRef.current);
     } catch (e) {
       console.warn('[Editor] Session autosave failed:', e);
+    } finally {
+      saveCostRef.current = performance.now() - started;
     }
   }, [doc, fileName, currentPage]);
   const savedBinRef = useRef(pageBin);
@@ -1263,10 +1303,11 @@ export default function EditorPage() {
     // A page that was just deleted, or put back, is worth saving right away, downloaded or not.
     const binChanged = savedBinRef.current !== pageBin;
     if ((!isDirty && !binChanged) || !doc || !engineRef.current || isLoading) return;
+    // Soon after a change, so that a refresh loses nothing; large files get longer breaks.
     const timer = setTimeout(() => {
       savedBinRef.current = pageBin;
       void saveSession();
-    }, binChanged ? 200 : 2500);
+    }, binChanged ? 200 : Math.min(5000, Math.max(700, saveCostRef.current * 3)));
     return () => clearTimeout(timer);
   }, [isDirty, doc, isLoading, saveSession, pageBin, drawnPaths, floatingTexts, floatingImages, signatures, removedImages, renderKey]);
 
@@ -1290,6 +1331,7 @@ export default function EditorPage() {
           signatures: VisualSignature[];
         };
         dirty?: boolean;
+        history?: StoredHistory;
       },
     ) {
       const pageIndex = Math.max(0, Math.min(opts?.pageIndex ?? 0, parsed.pages.length - 1));
@@ -1315,11 +1357,13 @@ export default function EditorPage() {
       signaturesRef.current = overlays.signatures;
       const page = parsed.pages[pageIndex];
       const initialBytes = engine.getPageContentBytes(page, parsed.objects);
-      historyRef.current.seed(captureHistoryEntry(
+      const steps = decodeHistory(opts?.history, parsed);
+      if (steps) historyRef.current.restore(steps);
+      else historyRef.current.seed(captureHistoryEntry(
         parsed,
         pageIndex,
         initialBytes,
-        overlays,
+        { ...overlays, scale: scaleRef.current },
         'initial',
       ));
       syncTxState();
@@ -1370,12 +1414,13 @@ export default function EditorPage() {
               await finishLoad(parsed, engine, {
                 pageIndex: session.overlays?.currentPage ?? 0,
                 overlays: {
-                  drawnPaths: parseOverlaySnapshot(session.overlays?.drawnPathsJson || '[]'),
+                  drawnPaths: zoomPaths(parseOverlaySnapshot(session.overlays?.drawnPathsJson || '[]'), session.overlays?.scale, scaleRef.current),
                   floatingTexts: parseOverlaySnapshot(session.overlays?.floatingTextsJson || '[]'),
                   floatingImages: parseOverlaySnapshot(session.overlays?.floatingImagesJson || '[]'),
                   signatures: parseOverlaySnapshot(session.overlays?.signaturesJson || '[]'),
                 },
                 dirty: true,
+                history: session.history,
               });
               return;
             }
@@ -1474,7 +1519,7 @@ export default function EditorPage() {
       try {
         for (let i = 0; i < doc!.pages.length; i++) {
           if (cancelled) break;
-          sources.push(pageContentStreams(doc!, i));
+          sources.push(pageSources(doc!, i));
           const res = await engine.renderPage(doc!, i, { scale: thumbnailScale(doc!.pages[i]), renderText: true, renderPaths: true, renderImages: true });
           if (cancelled) break;
           thumbs.push(res.canvas.toDataURL('image/jpeg', 0.8));
@@ -1482,6 +1527,7 @@ export default function EditorPage() {
         if (!cancelled) {
           thumbnailSourcesRef.current = sources;
           setThumbnails(thumbs);
+          setSettledInk({});
         }
       } catch (e) {
         console.error('[Editor] Thumbnail generation failed:', e);
@@ -1499,35 +1545,54 @@ export default function EditorPage() {
     };
   }, [doc, thumbnailKey]);
 
-  // Content edits (text, Replace All, redaction…) swap a page's content stream but keep the
-  // same `doc` object, so the effect above doesn't rerun. Redraw just the thumbnails whose
-  // content changed, once edits settle.
+  // Edits (text, drawings, erasing, form fields…) change a page but keep the same `doc`
+  // object, so the effect above doesn't rerun. Redraw the thumbnails of just those pages,
+  // over and over while changes keep coming.
+  const thumbnailJobRef = useRef<{ running: boolean; again: boolean; cost: number; refresh: () => Promise<void> }>({ running: false, again: false, cost: 0, refresh: async () => {} });
   useEffect(() => {
     if (!doc || !engineRef.current || isGeneratingThumbnails) return;
-    let cancelled = false;
-    const timer = setTimeout(async () => {
+    const job = thumbnailJobRef.current;
+    const engine = engineRef.current;
+    job.refresh = async () => {
       const sources = thumbnailSourcesRef.current;
       if (sources.length !== doc.pages.length) return;
-      const updated = new Map<number, { url: string; source: PDFObject[] }>();
+      const started = performance.now();
+      const updated = new Map<number, HTMLImageElement>();
       for (let i = 0; i < doc.pages.length; i++) {
-        const now = pageContentStreams(doc, i);
+        const now = pageSources(doc, i);
         if (now.length === sources[i].length && now.every((s, k) => s === sources[i][k])) continue;
         try {
-          const res = await engineRef.current!.renderPage(doc, i, { scale: thumbnailScale(doc.pages[i]), renderText: true, renderPaths: true, renderImages: true });
-          if (cancelled) return;
-          updated.set(i, { url: res.canvas.toDataURL('image/jpeg', 0.8), source: now });
+          const res = await engine.renderPage(doc, i, { scale: thumbnailScale(doc.pages[i]), renderText: true, renderPaths: true, renderImages: true });
+          // Ready before it is shown: the old picture stays until the new one can take its place.
+          const picture = document.createElement('img');
+          picture.src = res.canvas.toDataURL('image/jpeg', 0.8);
+          await picture.decode();
+          sources[i] = now;
+          updated.set(i, picture);
         } catch (e) {
           console.warn('[Editor] Thumbnail refresh failed:', e);
         }
       }
-      if (cancelled || updated.size === 0) return;
-      for (const [i, { source }] of updated) sources[i] = source;
-      setThumbnails((prev) => prev.map((t, i) => updated.get(i)?.url ?? t));
-    }, 300);
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
+      if (thumbnailSourcesRef.current !== sources) return;
+      job.cost = performance.now() - started;
+      if (updated.size > 0) setThumbnails((prev) => prev.map((t, i) => updated.get(i)?.src ?? t));
+      // More changes on their way may still need the drawings on top.
+      if (!job.again) setSettledInk((prev) => (Object.keys(prev).length ? {} : prev));
     };
+    // One redraw at a time; a change during it is picked up when it ends.
+    if (job.running) { job.again = true; return; }
+    const timer = setTimeout(async () => {
+      job.running = true;
+      try {
+        do {
+          job.again = false;
+          await job.refresh();
+        } while (job.again);
+      } finally {
+        job.running = false;
+      }
+    }, Math.min(600, 60 + job.cost));
+    return () => clearTimeout(timer);
   }, [doc, renderKey, isGeneratingThumbnails]);
 
   // Reset edit state when doc or page changes. Both change from many places
@@ -3887,6 +3952,15 @@ export default function EditorPage() {
     return removed;
   }, [applyEraser, eraserSize]);
 
+  /** A page as its thumbnail shows it, in points. */
+  const inkBox = useCallback((index: number): Ink['box'] | null => {
+    const page = doc?.pages[index];
+    if (!page) return null;
+    const { x, y, width, height } = page.mediaBox;
+    const sideways = page.rotate % 180 !== 0;
+    return { x, top: y + height, width: sideways ? height : width, height: sideways ? width : height };
+  }, [doc]);
+
   // ── Commit drawings, texts, and images to PDF ──
   const commitDrawingsToPdf = useCallback(async (pathsToCommit?: DrawnPath[], textsToCommit?: FloatingText[], imagesToCommit?: FloatingImage[]) => {
     if (committingPromiseRef.current) {
@@ -4038,6 +4112,8 @@ export default function EditorPage() {
         }
       }
 
+      const box = inkBox(currentPage);
+      if (box) setSettledInk(prev => ({ ...prev, [currentPage]: { paths, texts: fTexts, images: fImages, signatures: [], box, scale } }));
       const clearedOverlays = { drawnPaths: [] as DrawnPath[], floatingTexts: [] as FloatingText[], floatingImages: [] as FloatingImage[] };
       setDrawnPaths([]);
       setFloatingTexts([]);
@@ -4058,7 +4134,7 @@ export default function EditorPage() {
         committingPromiseRef.current = null;
       }
     }
-  }, [doc, currentPage, scale, renderResult, pushEditorHistory]);
+  }, [doc, currentPage, scale, renderResult, pushEditorHistory, inkBox]);
 
   // ── Create an export copy of the document with all overlays applied without clearing them from editor ──
   const createExportDocWithOverlays = useCallback(async (
@@ -4373,6 +4449,23 @@ export default function EditorPage() {
     }
   }, [activeTool, applyEraserStroke, drawMode]);
 
+  /** Show the stroke being drawn in the thumbnail as well, without waiting for React. */
+  const showLiveInk = useCallback((d: string) => {
+    const path = liveInkRef.current;
+    if (!path) return;
+    const marker = activeTool === 'highlight';
+    path.setAttribute('d', d);
+    path.setAttribute('stroke', marker ? highlightColor : drawColor);
+    path.setAttribute('stroke-width', String(marker ? highlightSize : drawSize));
+    path.setAttribute('stroke-linecap', marker ? 'butt' : 'round');
+    path.setAttribute('style', marker ? 'opacity:0.35;mix-blend-mode:multiply' : '');
+  }, [activeTool, highlightColor, highlightSize, drawColor, drawSize]);
+
+  // Once the finished stroke is among the others, the live one makes way in the same frame.
+  useLayoutEffect(() => {
+    if (!isDrawing) liveInkRef.current?.setAttribute('d', '');
+  }, [isDrawing, drawnPaths, settledInk]);
+
   /** Called for the whole drag, on the page and off it: only letting go ends a stroke. */
   const handleDrawMove = useCallback((e: { clientX: number; clientY: number }) => {
     if (!isDrawing) return;
@@ -4433,6 +4526,7 @@ export default function EditorPage() {
           ctx.fillRect(Math.min(from.x, x), Math.min(from.y, y), Math.abs(x - from.x), Math.abs(y - from.y));
         } else {
           strokeShapePreview(ctx, drawMode, shapeStartRef.current, { x, y }, drawColor, drawSize);
+          showLiveInk(shapeData(drawMode, shapeStartRef.current, { x, y }, drawSize));
         }
         ctx.restore();
       }
@@ -4449,6 +4543,7 @@ export default function EditorPage() {
     if (!drawDraggedRef.current) return;
 
     currentDrawPath.current.push({ x, y });
+    showLiveInk(strokesData([...strokePartsRef.current, currentDrawPath.current]));
 
     // Live draw on overlay
     const ctx = overlay.getContext('2d');
@@ -4481,7 +4576,7 @@ export default function EditorPage() {
         ctx.restore();
       }
     }
-  }, [isDrawing, activeTool, drawMode, drawColor, drawSize, highlightColor, highlightSize, applyEraserStroke, strokeShapePreview, drawOverlay]);
+  }, [isDrawing, activeTool, drawMode, drawColor, drawSize, highlightColor, highlightSize, applyEraserStroke, strokeShapePreview, drawOverlay, showLiveInk]);
 
   const handleDrawEnd = useCallback(() => {
     if (!isDrawing) return;
@@ -4565,6 +4660,9 @@ export default function EditorPage() {
           if (quads) {
             try {
               engine.addMarkupAnnotation(doc, currentPage, quads, hexToRGB(highlightColor), 'Highlight');
+              const box = inkBox(currentPage);
+              const mark: DrawnPath = { id: `mark-${Date.now()}`, type: 'highlight', color: highlightColor, size: highlightSize, points: [...currentDrawPath.current] };
+              if (box) setSettledInk(prev => ({ ...prev, [currentPage]: { texts: [], images: [], signatures: [], box, scale, paths: [...(prev[currentPage]?.paths ?? []), mark] } }));
               pushEditorHistory('highlight');
               setIsDirty(true);
               setRenderKey(k => k + 1);
@@ -4596,7 +4694,7 @@ export default function EditorPage() {
     }
     currentDrawPath.current = [];
     drawDraggedRef.current = false;
-  }, [isDrawing, activeTool, drawMode, drawColor, drawSize, highlightColor, highlightSize, pushEditorHistory, markForRedaction, doc, currentPage, renderResult, scale]);
+  }, [isDrawing, activeTool, drawMode, drawColor, drawSize, highlightColor, highlightSize, pushEditorHistory, markForRedaction, doc, currentPage, renderResult, scale, inkBox]);
 
   // The mouse is followed past the page's edge, so a stroke goes on when it comes back.
   useEffect(() => {
@@ -6761,9 +6859,7 @@ export default function EditorPage() {
     return () => window.removeEventListener('paste', handlePaste);
   }, [doc, currentPage, updateFloatingImages]);
 
-  // Clean, Minimalist 3D Tilted Pink Square Rubber Block Eraser Cursor
-  const eraser3dSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><defs><filter id="er-pinksq-shadow" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="1" dy="1.4" stdDeviation="1.2" flood-color="#000000" flood-opacity="0.45"/></filter><linearGradient id="er-pink-top" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#FFA8E0"/><stop offset="60%" stop-color="#FF65C8"/><stop offset="100%" stop-color="#E840A8"/></linearGradient><linearGradient id="er-pink-left" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#FF52B7"/><stop offset="100%" stop-color="#D6208A"/></linearGradient><linearGradient id="er-pink-right" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#BF157A"/><stop offset="100%" stop-color="#80094F"/></linearGradient></defs><g filter="url(#er-pinksq-shadow)"><path d="M 4 16 L 16 4 L 28 16 L 28 19 L 16 31 L 4 19 Z" fill="none" stroke="#FFFFFF" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/><path d="M 4 16 L 16 4 L 28 16 L 16 28 Z" fill="url(#er-pink-top)" stroke="#80094F" stroke-width="0.6"/><path d="M 4 16 L 16 28 L 16 31 L 4 19 Z" fill="url(#er-pink-left)" stroke="#80094F" stroke-width="0.6"/><path d="M 16 28 L 28 16 L 28 19 L 16 31 Z" fill="url(#er-pink-right)" stroke="#80094F" stroke-width="0.6"/><path d="M 4 16 L 16 4 L 22 10 L 10 22 Z" fill="#FFFFFF" fill-opacity="0.45"/><circle cx="4" cy="28" r="0.8" fill="#FFFFFF" stroke="#80094F" stroke-width="0.4"/></g></svg>`;
-  const eraserCursorUrl = `url('data:image/svg+xml;utf8,${encodeURIComponent(eraser3dSvg)}') 4 28, auto`;
+  const eraserCursorUrl = eraserCursor(eraserSize);
 
   // Hyper-Realistic 3D Apple Pencil Replica Cursor with active drawColor tip, chrome collar, ceramic cylinder body, and color cap band
   const drawPenSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><defs><filter id="pen3d-shadow" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="1" dy="1.2" stdDeviation="1" flood-color="#000000" flood-opacity="0.5"/></filter><linearGradient id="pen3d-chrome" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#E5E5EA"/><stop offset="25%" stop-color="#FFFFFF"/><stop offset="50%" stop-color="#A2A2A7"/><stop offset="80%" stop-color="#636366"/><stop offset="100%" stop-color="#2C2C2E"/></linearGradient><linearGradient id="pen3d-body" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#FFFFFF"/><stop offset="45%" stop-color="#F2F2F7"/><stop offset="80%" stop-color="#E5E5EA"/><stop offset="100%" stop-color="#D1D1D6"/></linearGradient><linearGradient id="pen3d-cap-ring" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#F2F2F7"/><stop offset="50%" stop-color="#A2A2A7"/><stop offset="100%" stop-color="#3A3A3C"/></linearGradient></defs><g filter="url(#pen3d-shadow)"><path d="M 1 31 L 5 21 L 9 16 L 23 2 L 30 9 L 16 23 L 11 27 Z" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" stroke-opacity="0.95"/><path d="M 9 16 L 23 2 L 30 9 L 16 23 Z" fill="url(#pen3d-body)" stroke="#2C2C2E" stroke-width="0.7" stroke-linejoin="round"/><path d="M 9 16 L 23 2 L 26 5 L 12 19 Z" fill="#FFFFFF" fill-opacity="0.6"/><line x1="12" y1="19" x2="26" y2="5" stroke="#D1D1D6" stroke-width="0.5"/><path d="M 12 19 L 26 5 L 30 9 L 16 23 Z" fill="#000000" fill-opacity="0.12"/><path d="M 18 7 L 23 2 L 28 7 L 23 12 Z" fill="${drawColor}" stroke="#2C2C2E" stroke-width="0.7" stroke-linejoin="round"/><path d="M 18 7 L 23 2 L 25.5 4.5 L 20.5 9.5 Z" fill="#FFFFFF" fill-opacity="0.4"/><path d="M 20.5 9.5 L 25.5 4.5 L 28 7 L 23 12 Z" fill="#000000" fill-opacity="0.25"/><path d="M 23 2 L 25 -0.5 C 27 -0.5 30 2.5 30.5 4.5 L 28 7 Z" fill="url(#pen3d-cap-ring)" stroke="#1C1C1E" stroke-width="0.7"/><path d="M 5 21 L 9 16 L 16 23 L 11 27 Z" fill="url(#pen3d-chrome)" stroke="#2C2C2E" stroke-width="0.7" stroke-linejoin="round"/><path d="M 1 31 L 5 21 L 11 27 Z" fill="#F4F4F6" stroke="#2C2C2E" stroke-width="0.7" stroke-linejoin="round"/><path d="M 1 31 L 5 21 L 8 24 Z" fill="#FFFFFF" fill-opacity="0.5"/><path d="M 1 31 L 3.5 25 L 7 28.5 Z" fill="${drawColor}" stroke="#1C1C1E" stroke-width="0.6" stroke-linejoin="round"/><path d="M 1 31 L 3.5 25 L 5.25 26.75 Z" fill="#FFFFFF" fill-opacity="0.45"/><path d="M 1 31 L 5.25 26.75 L 7 28.5 Z" fill="#000000" fill-opacity="0.2"/><circle cx="1" cy="31" r="0.75" fill="#FFFFFF" stroke="#000000" stroke-width="0.4"/></g></svg>`;
@@ -6782,6 +6878,28 @@ export default function EditorPage() {
             : activeTool === 'sign' ? 'default'
               : activeTool === 'select' ? 'grab'
                 : 'default';
+
+  const renderInk = (index: number) => {
+    const box = inkBox(index);
+    if (!box) return null;
+    const settled = settledInk[index];
+    const live = index === currentPage;
+    const signed = signatures.filter(s => s.pageIndex === index).flatMap((s) => {
+      const href = resolveSignatureImage(s);
+      return href ? [{ id: s.id, href, x: s.x - box.x, y: box.top - s.y - s.height, width: s.width, height: s.height, rotation: s.rotation, opacity: s.opacity }] : [];
+    });
+    return (
+      <>
+        {settled && <PageInk ink={settled} />}
+        {(live || signed.length > 0) && (
+          <PageInk
+            ink={{ paths: live ? drawnPaths : [], texts: live ? floatingTexts : [], images: live ? floatingImages : [], signatures: signed, box, scale }}
+            liveRef={live ? liveInkRef : undefined}
+          />
+        )}
+      </>
+    );
+  };
 
   const isPanIgnoreTarget = useCallback((target: EventTarget | null) => {
     if (!(target instanceof Element)) return false;
@@ -6997,6 +7115,7 @@ export default function EditorPage() {
             currentPage={currentPage}
             thumbnails={thumbnails}
             isGeneratingThumbnails={isGeneratingThumbnails}
+            renderInk={renderInk}
             onPageSelect={(i) => {
               void goToPage(i);
             }}
@@ -8315,6 +8434,7 @@ export default function EditorPage() {
             currentPage={currentPage}
             thumbnails={thumbnails}
             isGeneratingThumbnails={isGeneratingThumbnails}
+            renderInk={renderInk}
             onPageSelect={(i) => {
               void goToPage(i);
               setShowMobileThumbnails(false);
