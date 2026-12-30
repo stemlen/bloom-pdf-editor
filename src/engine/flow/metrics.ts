@@ -38,9 +38,11 @@ export function visualFontSize(run: TextRun): number {
 /** Infer bold/italic from a PDF font resource / BaseFont name. */
 export function fontNameStyleFlags(fontName: string): { bold: boolean; italic: boolean } {
   const lower = fontName.replace(/^.*\+/, '').toLowerCase();
+  // TeX's own names: NimbusRomNo9L-MediItal, CMBX10, CMTI9, SFBX1000.
+  const nimbus = /-(regu|medi|demi|book|ligh)(ital|obli)?(-|_|$)/.exec(lower);
   return {
-    bold: /bold|black|heavy|extrabold|demibold|semibold/.test(lower),
-    italic: /italic|oblique|slanted/.test(lower),
+    bold: /bold|black|heavy|extrabold|demibold|semibold|^(cm|sf|ec)(bx|b\d)/.test(lower) || nimbus?.[1] === 'medi' || nimbus?.[1] === 'demi',
+    italic: /italic|oblique|slanted|-slant_|^(cm|sf|ec)(ti|sl|bxti|bxsl|bi)\d/.test(lower) || !!nimbus?.[2],
   };
 }
 

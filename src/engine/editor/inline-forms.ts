@@ -41,6 +41,8 @@ function resourceUse(ins: CSInstruction): { category: string; index: number } | 
 
 /** Inline text forms on every page of a freshly opened document. */
 export async function inlineDocumentForms(doc: { pages: PDFPageInfo[]; objects: Objects }): Promise<void> {
+  /** Names of forms that are now part of their page, by the resource list they are in. */
+  const spent = new Map<PDFDict, Set<string>>();
   for (const page of doc.pages) {
     const xobjects = deref(page.resources.get('XObject'), doc.objects);
     if (!(xobjects instanceof PDFDict)) continue;
@@ -50,12 +52,35 @@ export async function inlineDocumentForms(doc: { pages: PDFPageInfo[]; objects: 
     });
     if (!hasForm) continue;
     try {
-      await inlineTextForms(page, doc.objects);
+      const before = drawnNames(getPageContentBytes(page, doc.objects));
+      if (await inlineTextForms(page, doc.objects)) spent.set(xobjects, new Set([...(spent.get(xobjects) ?? []), ...before]));
     } catch (err) {
       // The page still shows and prints; only this form's text stays uneditable.
       console.warn('[Forms] Left a form as it is:', err);
     }
   }
+  if (spent.size > 0) dropSpentForms(doc, spent);
+}
+
+const drawnNames = (content: Uint8Array): string[] => parseContentStream(content)
+  .flatMap(i => (i.operator === 'Do' && i.operands[0] instanceof PDFName ? [i.operands[0].name] : []));
+
+/** Take the forms nothing draws any more off the lists, or the file would hold each of them twice. */
+function dropSpentForms(doc: { pages: PDFPageInfo[]; objects: Objects }, spent: Map<PDFDict, Set<string>>): void {
+  const keep = (resources: PDFDict, content: () => Uint8Array) => {
+    const list = deref(resources.get('XObject'), doc.objects);
+    const names = list instanceof PDFDict ? spent.get(list) : undefined;
+    if (names) for (const name of drawnNames(content())) names.delete(name);
+  };
+  for (const page of doc.pages) keep(page.resources, () => getPageContentBytes(page, doc.objects));
+  for (const obj of doc.objects.values()) {
+    if (!(obj instanceof PDFStream) || obj.dict.getName('Subtype') !== 'Form') continue;
+    const resources = deref(obj.dict.get('Resources'), doc.objects);
+    if (resources instanceof PDFDict) keep(resources, () => obj.getBytes());
+    // It draws with the lists of whatever page shows it.
+    else for (const names of spent.values()) for (const name of drawnNames(obj.getBytes())) names.delete(name);
+  }
+  for (const [list, names] of spent) for (const name of names) list.delete(name);
 }
 
 /** Returns true if the page content changed. */

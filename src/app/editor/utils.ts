@@ -441,3 +441,27 @@ export async function extractImageItemDataUrl(
     return null;
   }
 }
+
+/** Where the line from a point on the page to one off it crosses the page's edge. */
+export function edgePoint(
+  inside: { x: number; y: number }, outside: { x: number; y: number }, width: number, height: number,
+): { x: number; y: number } {
+  const [dx, dy] = [outside.x - inside.x, outside.y - inside.y];
+  const reach = (from: number, d: number, end: number) => (d > 0 ? (end - from) / d : d < 0 ? -from / d : Infinity);
+  const t = Math.max(0, Math.min(1, reach(inside.x, dx, width), reach(inside.y, dy, height)));
+  return { x: inside.x + dx * t, y: inside.y + dy * t };
+}
+
+/** An ink colour as an icon's line: darkened on white or lightened on black until it can be seen. */
+export function visibleInk(color: string, dark: boolean): string {
+  const rgb = hexToRGB(color);
+  const light = (c: number[]) => {
+    const [r, g, b] = c.map(v => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const paper = dark ? 0.006 : 1;
+  const contrast = (c: number[]) => { const l = light(c); return (Math.max(l, paper) + 0.05) / (Math.min(l, paper) + 0.05); };
+  let c: number[] = [...rgb];
+  for (let i = 0; i < 20 && contrast(c) < 3; i++) c = c.map(v => (dark ? v + (1 - v) * 0.12 : v * 0.9));
+  return `#${c.map(v => Math.round(v * 255).toString(16).padStart(2, '0')).join('')}`;
+}

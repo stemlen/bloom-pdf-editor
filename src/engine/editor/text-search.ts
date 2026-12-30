@@ -41,16 +41,21 @@ function runSize(run: TextRun): number {
   return run.fontSize || run.glyphs?.[0]?.fontSize || 12;
 }
 
+/** Widest gap between two words of a sentence, in ems; table cells and columns are further apart. */
+const WORD_GAP = 0.6;
+
 /**
  * Same baseline, and `next` starts where the chain so far ends. `chainRight` is the chain's
  * right edge rather than `prev`'s: a zero-width matra is drawn inside the glyph before it.
+ * 'spaced' when only a gap stands for the space between two words, as TeX sets them.
  */
-function continuesChain(prev: TextRun, chainRight: number, next: TextRun): boolean {
-  if (!prev.text || !next.text) return false;
+function continuesChain(prev: TextRun, chainRight: number, next: TextRun): 'joined' | 'spaced' | null {
+  if (!prev.text || !next.text) return null;
   const fs = Math.max(runSize(prev), runSize(next));
-  if (Math.abs(prev.y - next.y) > fs * 0.2) return false;
+  if (Math.abs(prev.y - next.y) > fs * 0.2) return null;
   const gap = next.x - chainRight;
-  return gap <= fs * 0.15 && gap >= -fs;
+  if (gap < -fs || gap > fs * WORD_GAP) return null;
+  return gap <= fs * 0.15 || /\s$/.test(prev.text) || /^\s/.test(next.text) ? 'joined' : 'spaced';
 }
 
 /** Groups runs (in content-stream order) into chains of visually continuous text. */
@@ -60,11 +65,12 @@ export function buildTextChains(runs: TextRun[]): TextChain[] {
   let prev: TextRun | null = null;
   let right = -Infinity;
   for (const run of runs) {
-    if (!current || !prev || !continuesChain(prev, right, run)) {
+    const joint = prev && continuesChain(prev, right, run);
+    if (!current || !joint) {
       current = { text: '', segments: [] };
       chains.push(current);
       right = -Infinity;
-    }
+    } else if (joint === 'spaced') current.text += ' ';
     right = Math.max(right, run.x + run.width);
     current.segments.push({ run, startIndex: current.text.length, endIndex: current.text.length + run.text.length });
     current.text += run.text;

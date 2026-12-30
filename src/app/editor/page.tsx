@@ -27,7 +27,7 @@ import { ViewControls } from './components/ViewControls';
 import { MobileFormatBar } from './components/MobileFormatBar';
 import { convertAndDownload } from '@/lib/bloom-api';
 import {
-  canvasToPdf, displayBoxToPage, pdfToCanvas, pdfBoxToCanvasRect, hexToRGB,
+  canvasToPdf, displayBoxToPage, edgePoint, pdfToCanvas, pdfBoxToCanvasRect, hexToRGB,
   hitTestTextLine, findNearestTextLine, caretIndexFromLineX,
   getLineBounds, getOverlayFontFamily, getOverlayFontStyle, getDisplayFontFamily,
   extractImageItemDataUrl,
@@ -101,13 +101,13 @@ export interface SearchMatch {
 
 
 /**
- * Find & Replace writes the replacement with the matched text's font, or Helvetica when that
- * font lacks a letter. Neither has Devanagari, CJK and similar scripts, so those letters
- * would come out as "?" boxes. Returns the message to show instead, or null if all is fine.
+ * Find & Replace writes the replacement with the matched text's font, or a bundled one when
+ * that font lacks a letter. None has CJK and similar scripts, so those letters would come out
+ * as "?" boxes. Returns the message to show instead, or null if all is fine.
  */
 function missingGlyphsMessage(replacement: string, missingCharCodes: number[]): string | null {
   if (missingCharCodes.length === 0) return null;
-  return `Can't replace with "${replacement}": this PDF's fonts can't show some of its letters, so they would appear as "?". Nothing was changed.`;
+  return `Can't replace with "${replacement}": none of the fonts here can show some of its letters, so they would appear as "?". Nothing was changed.`;
 }
 
 /**
@@ -476,6 +476,10 @@ export default function EditorPage() {
   >(null);
   const [drawMode, setDrawMode] = useState<DrawMode>('freehand');
   const currentDrawPath = useRef<{ x: number; y: number }[]>([]);
+  /** Parts of the stroke being drawn that ended at the page's edge; they are kept together with the rest. */
+  const strokePartsRef = useRef<{ x: number; y: number }[][]>([]);
+  /** Where the pointer last was while it was off the page. */
+  const offPageRef = useRef<{ x: number; y: number } | null>(null);
   /** The next click only ends a drag. */
   const justDrewRef = useRef(false);
   const shapeStartRef = useRef<{ x: number; y: number } | null>(null);
@@ -2372,6 +2376,10 @@ export default function EditorPage() {
           const samePatch = prev && JSON.stringify(prev.patch) === JSON.stringify(item.patch);
           if (samePatch && prev.end >= item.start) {
             prev.end = Math.max(prev.end, item.end);
+          } else if (prev && prev.start === item.start && prev.end === item.end) {
+            // Bold and a colour on the same words go in together: bold alone could
+            // move the last word to the next line, out of the colour's reach.
+            prev.patch = { ...prev.patch, ...item.patch };
           } else {
             queued.push({ ...item, patch: { ...item.patch } });
           }
@@ -2992,6 +3000,7 @@ export default function EditorPage() {
       const occurrence = searchResults
         .slice(0, activeMatchIndex)
         .filter((m) => m.pageIndex === currentMatch.pageIndex).length;
+      await engine.loadReplaceFonts(bytes, page, doc.objects, findText.trim(), replaceText, caseSensitive);
       const result = engine.findAndReplace(bytes, page, doc.objects, findText.trim(), replaceText, caseSensitive, occurrence);
       const unshowable = missingGlyphsMessage(replaceText, result.missingCharCodes);
       if (unshowable) {
@@ -3025,6 +3034,7 @@ export default function EditorPage() {
         await makeUpright(doc, p);
         const page = doc.pages[p];
         const bytes = engine.getPageContentBytes(page, doc.objects);
+        await engine.loadReplaceFonts(bytes, page, doc.objects, findText.trim(), replaceText, caseSensitive);
         const result = engine.findAndReplace(bytes, page, doc.objects, findText.trim(), replaceText, caseSensitive);
         missing.push(...result.missingCharCodes);
         if (result.newContentBytes && result.newContentBytes !== bytes) {
@@ -4339,6 +4349,8 @@ export default function EditorPage() {
     justDrewRef.current = false;
     drawDraggedRef.current = false;
     eraseChangedRef.current = false;
+    strokePartsRef.current = [];
+    offPageRef.current = null;
 
     if (activeTool === 'erase') {
       lastErasePosRef.current = { x, y };
@@ -4361,14 +4373,36 @@ export default function EditorPage() {
     }
   }, [activeTool, applyEraserStroke, drawMode]);
 
-  const handleDrawMove = useCallback((e: React.MouseEvent) => {
+  /** Called for the whole drag, on the page and off it: only letting go ends a stroke. */
+  const handleDrawMove = useCallback((e: { clientX: number; clientY: number }) => {
     if (!isDrawing) return;
     const overlay = overlayRef.current;
     if (!overlay) return;
 
     const rect = overlay.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
+    let x = e.clientX - rect.left;
+    let y = e.clientY - rect.top;
+    const inside = x >= 0 && y >= 0 && x <= rect.width && y <= rect.height;
+    const dragsBox = activeTool === 'redact' || (activeTool === 'draw' && drawMode !== 'freehand');
+    if (dragsBox) {
+      // A box or line follows the pointer along the edge.
+      x = Math.max(0, Math.min(rect.width, x));
+      y = Math.max(0, Math.min(rect.height, y));
+    } else if (!inside) {
+      const path = currentDrawPath.current;
+      if (activeTool === 'draw' && path.length > 0) {
+        path.push(edgePoint(path[path.length - 1], { x, y }, rect.width, rect.height));
+        drawDraggedRef.current = true;
+        strokePartsRef.current.push(path);
+        currentDrawPath.current = [];
+      }
+      offPageRef.current = { x, y };
+      lastErasePosRef.current = null;
+      return;
+    }
+    const from = offPageRef.current;
+    offPageRef.current = null;
+    if (from && activeTool === 'draw') currentDrawPath.current = [edgePoint({ x, y }, from, rect.width, rect.height)];
 
     if (activeTool === 'erase') {
       const removed = applyEraserStroke(lastErasePosRef.current, { x, y });
@@ -4382,7 +4416,7 @@ export default function EditorPage() {
     }
 
     // Shape drag preview
-    if ((activeTool === 'redact' || (activeTool === 'draw' && drawMode !== 'freehand')) && shapeStartRef.current) {
+    if (dragsBox && shapeStartRef.current) {
       if (Math.hypot(x - shapeStartRef.current.x, y - shapeStartRef.current.y) > 5) {
         drawDraggedRef.current = true;
       }
@@ -4511,24 +4545,49 @@ export default function EditorPage() {
       return;
     }
 
-    if (drawDraggedRef.current && currentDrawPath.current.length > 1) {
+    const parts = [...strokePartsRef.current, currentDrawPath.current].filter(p => p.length > 1);
+    strokePartsRef.current = [];
+    if (drawDraggedRef.current && parts.length > 0) {
       justDrewRef.current = true;
       setSelectedDrawing(null);
       // Drag produced a freehand stroke — suppress the trailing click annotation
       if (activeTool === 'highlight') {
         skipNextHighlightClickRef.current = true;
+        // Over text, the highlighter marks the words like selecting them would.
+        const engine = engineRef.current;
+        const page = doc?.pages[currentPage];
+        if (engine && doc && page && renderResult) {
+          const stroke = currentDrawPath.current.map(pt => {
+            const { pdfX, pdfY } = canvasToPdf(pt.x, pt.y, scale, renderResult.pageWidth, renderResult.pageHeight, page.mediaBox.x, page.mediaBox.y, page.rotate);
+            return { x: pdfX, y: pdfY };
+          });
+          const quads = engine.strokeToTextQuads(stroke, renderResult.textLines);
+          if (quads) {
+            try {
+              engine.addMarkupAnnotation(doc, currentPage, quads, hexToRGB(highlightColor), 'Highlight');
+              pushEditorHistory('highlight');
+              setIsDirty(true);
+              setRenderKey(k => k + 1);
+              currentDrawPath.current = [];
+              drawDraggedRef.current = false;
+              return;
+            } catch (err) {
+              console.warn('[Editor] Highlight on the words failed, keeping the stroke:', err);
+            }
+          }
+        }
       }
-      const newPath: DrawnPath = {
+      const newPaths = parts.map((points): DrawnPath => ({
         id: Math.random().toString(36).substr(2, 9),
         type: activeTool as PathType,
         kind: 'freehand',
         color: activeTool === 'draw' ? drawColor : highlightColor,
         size: activeTool === 'draw' ? drawSize : highlightSize,
-        points: [...currentDrawPath.current],
-      };
+        points: [...points],
+      }));
 
       setDrawnPaths((prev) => {
-        const next = [...prev, newPath];
+        const next = [...prev, ...newPaths];
         drawnPathsRef.current = next;
         pushEditorHistory(activeTool === 'highlight' ? 'highlight-stroke' : 'draw-stroke', { drawnPaths: next });
         return next;
@@ -4538,6 +4597,33 @@ export default function EditorPage() {
     currentDrawPath.current = [];
     drawDraggedRef.current = false;
   }, [isDrawing, activeTool, drawMode, drawColor, drawSize, highlightColor, highlightSize, pushEditorHistory, markForRedaction, doc, currentPage, renderResult, scale]);
+
+  // The mouse is followed past the page's edge, so a stroke goes on when it comes back.
+  useEffect(() => {
+    if (!isDrawing) return;
+    const release = (e: MouseEvent) => {
+      handleDrawEnd();
+      if (!overlayRef.current?.contains(e.target as Node)) {
+        // No click follows on the page: the next one is a click of its own.
+        skipNextHighlightClickRef.current = false;
+        justDrewRef.current = false;
+      }
+    };
+    const move = (e: MouseEvent) => {
+      // Let go outside the window.
+      if (e.buttons % 2 === 0) release(e);
+      else handleDrawMove(e);
+    };
+    window.addEventListener('mousemove', move);
+    window.addEventListener('mouseup', release);
+    const { userSelect } = document.body.style;
+    document.body.style.userSelect = 'none';
+    return () => {
+      window.removeEventListener('mousemove', move);
+      window.removeEventListener('mouseup', release);
+      document.body.style.userSelect = userSelect;
+    };
+  }, [isDrawing, handleDrawMove, handleDrawEnd]);
 
   const openLinkHover = useCallback((link: import('@/engine').PageLinkInfo) => {
     if (linkHoverTimerRef.current) {
@@ -4576,7 +4662,6 @@ export default function EditorPage() {
   }, [linkPopoverMode]);
 
   const handleCanvasMouseMove = useCallback((e: React.MouseEvent) => {
-    handleDrawMove(e);
     if (!linksHighlighted || !doc || !engineRef.current || !renderResult || editingLine) return;
     if (linkPopoverMode === 'edit') return;
     if (['draw', 'highlight', 'erase'].includes(activeTool)) return;
@@ -4600,18 +4685,17 @@ export default function EditorPage() {
       scheduleLinkHoverClose();
     }
   }, [
-    handleDrawMove, linksHighlighted, doc, renderResult, editingLine,
+    linksHighlighted, doc, renderResult, editingLine,
     linkPopoverMode, activeTool, currentPage, scale, openLinkHover, scheduleLinkHoverClose,
   ]);
 
   const handleCanvasMouseLeave = useCallback((e: React.MouseEvent) => {
-    handleDrawEnd();
     const next = e.relatedTarget as HTMLElement | null;
     if (next?.closest?.('[data-link-popover]')) return;
     if (linkPopoverMode === 'hover' && !linkPopoverHoverRef.current) {
       scheduleLinkHoverClose();
     }
-  }, [handleDrawEnd, linkPopoverMode, scheduleLinkHoverClose]);
+  }, [linkPopoverMode, scheduleLinkHoverClose]);
 
   const closeLinkPopover = useCallback(() => {
     if (linkHoverTimerRef.current) {
@@ -6899,6 +6983,7 @@ export default function EditorPage() {
         isPanelOpen={isPanelOpen}
         onTogglePanel={() => setIsPanelOpen(!isPanelOpen)}
         isMobile={isMobile}
+        inks={{ highlight: highlightColor, draw: drawColor }}
       />
       </div>
 
@@ -7039,7 +7124,6 @@ export default function EditorPage() {
             onDoubleClick={handleCanvasDoubleClick}
             onMouseDown={handleDrawStart}
             onMouseMove={handleCanvasMouseMove}
-            onMouseUp={handleDrawEnd}
             onMouseLeave={handleCanvasMouseLeave}
           >
             {/* PDF canvas is prepended here by the render effect */}

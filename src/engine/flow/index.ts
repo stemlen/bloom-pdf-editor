@@ -94,6 +94,7 @@ export {
 } from './caret';
 export {
   lineSelectionToQuadPoints,
+  strokeToTextQuads,
   multiLineSelectionToQuadPoints,
   quadPointsToRect,
 } from './selection-quads';

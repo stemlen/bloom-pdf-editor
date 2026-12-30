@@ -766,8 +766,9 @@ export class AiTools {
     const changes: Array<{ p: number; bytes: Uint8Array }> = [];
     for (const { p } of hits) {
       const page = doc().pages[p];
+      await engine.loadReplaceFonts(engine.getPageContentBytes(page, doc().objects), page, doc().objects, find, replace, match_case);
       const result = engine.findAndReplace(engine.getPageContentBytes(page, doc().objects), page, doc().objects, find, replace, match_case);
-      if (result.missingCharCodes.length) throw new ToolProblem(`The document's fonts can't show some of those letters: ${[...new Set(result.missingCharCodes)].map(c => String.fromCodePoint(c)).join(' ')}. Use replace_lines instead. Nothing was changed.`);
+      if (result.missingCharCodes.length) throw new ToolProblem(`None of the fonts here can show some of those letters: ${[...new Set(result.missingCharCodes)].map(c => String.fromCodePoint(c)).join(' ')}. Use replace_lines instead. Nothing was changed.`);
       changes.push({ p, bytes: result.newContentBytes });
     }
     for (const { p } of changes) await this.host().touch(p);

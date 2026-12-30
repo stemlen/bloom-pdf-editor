@@ -25,6 +25,8 @@ import { getStandardFont, type StandardFontMetrics } from './standard14';
 import { parseCMap, type CMapData } from './cmap-parser';
 import { parseTTF, isTrueTypeFontData, charCodeToGlyphId, getGlyphWidth, fontUnitsToTextSpace, type TTFFont } from './truetype-parser';
 import { isCFFData, wrapCFFInOTF } from './cff-wrapper';
+import { STANDARD_STRINGS } from './cff-glyphs';
+import { isType1Data, parseType1, type1ToCff } from './type1-font';
 import {
   isSuspiciousDingbatToUnicode,
   isSymbolFont,
@@ -32,7 +34,6 @@ import {
   symbolCharToUnicode,
   unicodeFromGlyphId,
   zapfDingbatsCharToUnicode,
-  ZAPF_DINGBATS_GLYPH_TO_UNICODE,
 } from './dingbat-encodings';
 import { INDIC_FONT_FALLBACKS, isLegacyIndicFont } from './indic-normalizer';
 
@@ -205,6 +206,9 @@ export function loadFont(
     const matrixArr = dict.getArray('FontMatrix');
     if (matrixArr) {
       fontData.fontMatrix = matrixArr.asNumbers();
+      // Widths in units of its own, unlike other fonts.
+      const unit = Math.abs(fontData.fontMatrix[0]) * 1000;
+      if (unit && Math.abs(unit - 1) > 1e-6) for (const [code, w] of fontData.widths) fontData.widths.set(code, w * unit);
     }
     const charProcsDictRef = dict.get('CharProcs');
     const charProcsDict = charProcsDictRef ? resolveRef(charProcsDictRef, objects) : undefined;
@@ -406,6 +410,24 @@ function loadCompositeWidths(
   }
 }
 
+const fromType1 = new WeakMap<Uint8Array, { cff: Uint8Array | null }>();
+
+/** A Type 1 font as CFF, converted once per font file. */
+function cffFromType1(bytes: Uint8Array): Uint8Array | null {
+  let found = fromType1.get(bytes);
+  if (!found) {
+    let cff: Uint8Array | null = null;
+    try {
+      const font = parseType1(bytes);
+      cff = font && type1ToCff(font, STANDARD_STRINGS);
+    } catch (e) {
+      console.warn("[Font Parser] Couldn't read a Type 1 font:", e);
+    }
+    fromType1.set(bytes, found = { cff });
+  }
+  return found.cff;
+}
+
 // ─── Font descriptor ────────────────────────────────────────────────────────
 
 function loadFontDescriptor(
@@ -432,6 +454,7 @@ function loadFontDescriptor(
     const fontStream = resolveRef(fontFile, objects);
     if (fontStream instanceof PDFStream) {
       let fontBytes = fontStream.getBytes();
+      if (isType1Data(fontBytes)) fontBytes = cffFromType1(fontBytes) ?? fontBytes;
 
       // If raw CFF stream (Type1C / CIDFontType0C / FontFile3), wrap in OpenType (OTTO) container
       if (!isTrueTypeFontData(fontBytes) && isCFFData(fontBytes)) {
@@ -691,70 +714,101 @@ function isObscureSymbolChar(ch: string): boolean {
   );
 }
 
+const GLYPH_NAMES: Record<string, string> = {
+  'space': ' ', 'exclam': '!', 'quotedbl': '"', 'numbersign': '#',
+  'dollar': '$', 'percent': '%', 'ampersand': '&', 'quotesingle': "'",
+  'parenleft': '(', 'parenright': ')', 'asterisk': '*', 'plus': '+',
+  'comma': ',', 'hyphen': '-', 'period': '.', 'slash': '/',
+  'zero': '0', 'one': '1', 'two': '2', 'three': '3',
+  'four': '4', 'five': '5', 'six': '6', 'seven': '7',
+  'eight': '8', 'nine': '9', 'colon': ':', 'semicolon': ';',
+  'less': '<', 'equal': '=', 'greater': '>', 'question': '?',
+  'at': '@',
+  'A': 'A', 'B': 'B', 'C': 'C', 'D': 'D', 'E': 'E', 'F': 'F',
+  'G': 'G', 'H': 'H', 'I': 'I', 'J': 'J', 'K': 'K', 'L': 'L',
+  'M': 'M', 'N': 'N', 'O': 'O', 'P': 'P', 'Q': 'Q', 'R': 'R',
+  'S': 'S', 'T': 'T', 'U': 'U', 'V': 'V', 'W': 'W', 'X': 'X',
+  'Y': 'Y', 'Z': 'Z',
+  'bracketleft': '[', 'backslash': '\\', 'bracketright': ']',
+  'asciicircum': '^', 'underscore': '_', 'grave': '`',
+  'a': 'a', 'b': 'b', 'c': 'c', 'd': 'd', 'e': 'e', 'f': 'f',
+  'g': 'g', 'h': 'h', 'i': 'i', 'j': 'j', 'k': 'k', 'l': 'l',
+  'm': 'm', 'n': 'n', 'o': 'o', 'p': 'p', 'q': 'q', 'r': 'r',
+  's': 's', 't': 't', 'u': 'u', 'v': 'v', 'w': 'w', 'x': 'x',
+  'y': 'y', 'z': 'z',
+  'braceleft': '{', 'bar': '|', 'braceright': '}', 'asciitilde': '~',
+  // Extended Latin
+  'bullet': '\u2022', 'endash': '\u2013', 'emdash': '\u2014',
+  'quotedblleft': '\u201C', 'quotedblright': '\u201D',
+  'quoteleft': '\u2018', 'quoteright': '\u2019',
+  'fi': '\uFB01', 'fl': '\uFB02',
+  'ellipsis': '\u2026', 'trademark': '\u2122',
+  'copyright': '\u00A9', 'registered': '\u00AE',
+  'degree': '\u00B0', 'plusminus': '\u00B1',
+  'mu': '\u00B5', 'paragraph': '\u00B6',
+  'section': '\u00A7',
+  // Accented characters
+  'Agrave': '\u00C0', 'Aacute': '\u00C1', 'Acircumflex': '\u00C2',
+  'Atilde': '\u00C3', 'Adieresis': '\u00C4', 'Aring': '\u00C5',
+  'AE': '\u00C6', 'Ccedilla': '\u00C7',
+  'Egrave': '\u00C8', 'Eacute': '\u00C9', 'Ecircumflex': '\u00CA',
+  'Edieresis': '\u00CB',
+  'Igrave': '\u00CC', 'Iacute': '\u00CD', 'Icircumflex': '\u00CE',
+  'Idieresis': '\u00CF',
+  'Ntilde': '\u00D1',
+  'Ograve': '\u00D2', 'Oacute': '\u00D3', 'Ocircumflex': '\u00D4',
+  'Otilde': '\u00D5', 'Odieresis': '\u00D6',
+  'Ugrave': '\u00D9', 'Uacute': '\u00DA', 'Ucircumflex': '\u00DB',
+  'Udieresis': '\u00DC',
+  'agrave': '\u00E0', 'aacute': '\u00E1', 'acircumflex': '\u00E2',
+  'atilde': '\u00E3', 'adieresis': '\u00E4', 'aring': '\u00E5',
+  'ae': '\u00E6', 'ccedilla': '\u00E7',
+  'egrave': '\u00E8', 'eacute': '\u00E9', 'ecircumflex': '\u00EA',
+  'edieresis': '\u00EB',
+  'igrave': '\u00EC', 'iacute': '\u00ED', 'icircumflex': '\u00EE',
+  'idieresis': '\u00EF',
+  'ntilde': '\u00F1',
+  'ograve': '\u00F2', 'oacute': '\u00F3', 'ocircumflex': '\u00F4',
+  'otilde': '\u00F5', 'odieresis': '\u00F6',
+  'ugrave': '\u00F9', 'uacute': '\u00FA', 'ucircumflex': '\u00FB',
+  'udieresis': '\u00FC',
+  // Other Latin letters and signs
+  'brokenbar': '\u00A6', 'cent': '\u00A2', 'sterling': '\u00A3', 'yen': '\u00A5', 'currency': '\u00A4', 'Euro': '\u20AC',
+  'exclamdown': '\u00A1', 'questiondown': '\u00BF', 'dieresis': '\u00A8', 'acute': '\u00B4', 'cedilla': '\u00B8', 'macron': '\u00AF',
+  'circumflex': '\u02C6', 'tilde': '\u02DC', 'caron': '\u02C7', 'breve': '\u02D8', 'dotaccent': '\u02D9', 'ring': '\u02DA',
+  'ogonek': '\u02DB', 'hungarumlaut': '\u02DD', 'dotlessi': '\u0131', 'fraction': '\u2044', 'florin': '\u0192',
+  'ordfeminine': '\u00AA', 'ordmasculine': '\u00BA', 'guillemotleft': '\u00AB', 'guillemotright': '\u00BB',
+  'guilsinglleft': '\u2039', 'guilsinglright': '\u203A', 'quotesinglbase': '\u201A', 'quotedblbase': '\u201E',
+  'periodcentered': '\u00B7', 'logicalnot': '\u00AC', 'onesuperior': '\u00B9', 'twosuperior': '\u00B2', 'threesuperior': '\u00B3',
+  'onequarter': '\u00BC', 'onehalf': '\u00BD', 'threequarters': '\u00BE', 'perthousand': '\u2030',
+  'multiply': '\u00D7', 'divide': '\u00F7', 'dagger': '\u2020', 'daggerdbl': '\u2021',
+  'Oslash': '\u00D8', 'oslash': '\u00F8', 'OE': '\u0152', 'oe': '\u0153', 'germandbls': '\u00DF', 'Lslash': '\u0141', 'lslash': '\u0142',
+  'Eth': '\u00D0', 'eth': '\u00F0', 'Thorn': '\u00DE', 'thorn': '\u00FE', 'Yacute': '\u00DD', 'yacute': '\u00FD', 'ydieresis': '\u00FF',
+  'Ydieresis': '\u0178', 'Scaron': '\u0160', 'scaron': '\u0161', 'Zcaron': '\u017D', 'zcaron': '\u017E',
+  'ff': '\uFB00', 'ffi': '\uFB03', 'ffl': '\uFB04',
+  // Greek and maths, as TeX fonts name them
+  'Gamma': '\u0393', 'Delta': '\u0394', 'Theta': '\u0398', 'Lambda': '\u039B', 'Xi': '\u039E', 'Pi': '\u03A0', 'Sigma': '\u03A3',
+  'Upsilon': '\u03A5', 'Phi': '\u03A6', 'Psi': '\u03A8', 'Omega': '\u03A9',
+  'alpha': '\u03B1', 'beta': '\u03B2', 'gamma': '\u03B3', 'delta': '\u03B4', 'epsilon': '\u03B5', 'epsilon1': '\u03F5', 'zeta': '\u03B6',
+  'eta': '\u03B7', 'theta': '\u03B8', 'theta1': '\u03D1', 'iota': '\u03B9', 'kappa': '\u03BA', 'lambda': '\u03BB', 'nu': '\u03BD',
+  'xi': '\u03BE', 'pi': '\u03C0', 'rho': '\u03C1', 'sigma': '\u03C3', 'sigma1': '\u03C2', 'tau': '\u03C4', 'upsilon': '\u03C5',
+  'phi': '\u03C6', 'phi1': '\u03D5', 'chi': '\u03C7', 'psi': '\u03C8', 'omega': '\u03C9',
+  'minus': '\u2212', 'asteriskmath': '\u2217', 'periodmath': '\u22C5', 'dotmath': '\u22C5', 'minusplus': '\u2213',
+  'lessequal': '\u2264', 'greaterequal': '\u2265', 'notequal': '\u2260', 'approxequal': '\u2248', 'equivalence': '\u2261', 'similar': '\u223C',
+  'infinity': '\u221E', 'partialdiff': '\u2202', 'summation': '\u2211', 'product': '\u220F', 'integral': '\u222B', 'radical': '\u221A',
+  'element': '\u2208', 'intersection': '\u2229', 'union': '\u222A', 'logicaland': '\u2227', 'logicalor': '\u2228', 'universal': '\u2200',
+  'existential': '\u2203', 'emptyset': '\u2205', 'propersubset': '\u2282', 'reflexsubset': '\u2286',
+  'arrowleft': '\u2190', 'arrowup': '\u2191', 'arrowright': '\u2192', 'arrowdown': '\u2193', 'arrowboth': '\u2194',
+  'arrowdblleft': '\u21D0', 'arrowdblright': '\u21D2', 'circlecopyrt': '\u25EF', 'openbullet': '\u25E6', 'visiblespace': '\u2423', 'nbspace': '\u00A0',
+};
+
 /**
  * Map common Adobe glyph names to Unicode characters.
  * This is a subset of the Adobe Glyph List.
  */
 export function glyphNameToUnicode(name: string): string | null {
-  const map: Record<string, string> = {
-    'space': ' ', 'exclam': '!', 'quotedbl': '"', 'numbersign': '#',
-    'dollar': '$', 'percent': '%', 'ampersand': '&', 'quotesingle': "'",
-    'parenleft': '(', 'parenright': ')', 'asterisk': '*', 'plus': '+',
-    'comma': ',', 'hyphen': '-', 'period': '.', 'slash': '/',
-    'zero': '0', 'one': '1', 'two': '2', 'three': '3',
-    'four': '4', 'five': '5', 'six': '6', 'seven': '7',
-    'eight': '8', 'nine': '9', 'colon': ':', 'semicolon': ';',
-    'less': '<', 'equal': '=', 'greater': '>', 'question': '?',
-    'at': '@',
-    'A': 'A', 'B': 'B', 'C': 'C', 'D': 'D', 'E': 'E', 'F': 'F',
-    'G': 'G', 'H': 'H', 'I': 'I', 'J': 'J', 'K': 'K', 'L': 'L',
-    'M': 'M', 'N': 'N', 'O': 'O', 'P': 'P', 'Q': 'Q', 'R': 'R',
-    'S': 'S', 'T': 'T', 'U': 'U', 'V': 'V', 'W': 'W', 'X': 'X',
-    'Y': 'Y', 'Z': 'Z',
-    'bracketleft': '[', 'backslash': '\\', 'bracketright': ']',
-    'asciicircum': '^', 'underscore': '_', 'grave': '`',
-    'a': 'a', 'b': 'b', 'c': 'c', 'd': 'd', 'e': 'e', 'f': 'f',
-    'g': 'g', 'h': 'h', 'i': 'i', 'j': 'j', 'k': 'k', 'l': 'l',
-    'm': 'm', 'n': 'n', 'o': 'o', 'p': 'p', 'q': 'q', 'r': 'r',
-    's': 's', 't': 't', 'u': 'u', 'v': 'v', 'w': 'w', 'x': 'x',
-    'y': 'y', 'z': 'z',
-    'braceleft': '{', 'bar': '|', 'braceright': '}', 'asciitilde': '~',
-    // Extended Latin
-    'bullet': '\u2022', 'endash': '\u2013', 'emdash': '\u2014',
-    'quotedblleft': '\u201C', 'quotedblright': '\u201D',
-    'quoteleft': '\u2018', 'quoteright': '\u2019',
-    'fi': '\uFB01', 'fl': '\uFB02',
-    'ellipsis': '\u2026', 'trademark': '\u2122',
-    'copyright': '\u00A9', 'registered': '\u00AE',
-    'degree': '\u00B0', 'plusminus': '\u00B1',
-    'mu': '\u00B5', 'paragraph': '\u00B6',
-    'section': '\u00A7',
-    // Accented characters
-    'Agrave': '\u00C0', 'Aacute': '\u00C1', 'Acircumflex': '\u00C2',
-    'Atilde': '\u00C3', 'Adieresis': '\u00C4', 'Aring': '\u00C5',
-    'AE': '\u00C6', 'Ccedilla': '\u00C7',
-    'Egrave': '\u00C8', 'Eacute': '\u00C9', 'Ecircumflex': '\u00CA',
-    'Edieresis': '\u00CB',
-    'Igrave': '\u00CC', 'Iacute': '\u00CD', 'Icircumflex': '\u00CE',
-    'Idieresis': '\u00CF',
-    'Ntilde': '\u00D1',
-    'Ograve': '\u00D2', 'Oacute': '\u00D3', 'Ocircumflex': '\u00D4',
-    'Otilde': '\u00D5', 'Odieresis': '\u00D6',
-    'Ugrave': '\u00D9', 'Uacute': '\u00DA', 'Ucircumflex': '\u00DB',
-    'Udieresis': '\u00DC',
-    'agrave': '\u00E0', 'aacute': '\u00E1', 'acircumflex': '\u00E2',
-    'atilde': '\u00E3', 'adieresis': '\u00E4', 'aring': '\u00E5',
-    'ae': '\u00E6', 'ccedilla': '\u00E7',
-    'egrave': '\u00E8', 'eacute': '\u00E9', 'ecircumflex': '\u00EA',
-    'edieresis': '\u00EB',
-    'igrave': '\u00EC', 'iacute': '\u00ED', 'icircumflex': '\u00EE',
-    'idieresis': '\u00EF',
-    'ntilde': '\u00F1',
-    'ograve': '\u00F2', 'oacute': '\u00F3', 'ocircumflex': '\u00F4',
-    'otilde': '\u00F5', 'odieresis': '\u00F6',
-    'ugrave': '\u00F9', 'uacute': '\u00FA', 'ucircumflex': '\u00FB',
-    'udieresis': '\u00FC',
-  };
-
-  return map[name] ?? ZAPF_DINGBATS_GLYPH_TO_UNICODE[name] ?? null;
+  if (Object.hasOwn(GLYPH_NAMES, name)) return GLYPH_NAMES[name];
+  const coded = /^(?:uni([0-9A-F]{4})|u([0-9A-F]{4,6}))$/.exec(name);
+  const cp = coded ? parseInt(coded[1] ?? coded[2], 16) : 0;
+  return cp >= 0x20 && cp <= 0x10ffff ? String.fromCodePoint(cp) : null;
 }

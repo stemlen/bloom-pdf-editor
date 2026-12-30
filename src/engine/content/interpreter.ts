@@ -34,9 +34,9 @@ import {
   symbolCharToUnicode,
   unicodeFromGlyphId,
   zapfDingbatsCharToUnicode,
-  ZAPF_DINGBATS_GLYPH_TO_UNICODE,
 } from '../fonts/dingbat-encodings';
 import { parseTTF, isTrueTypeFontData } from '../fonts/truetype-parser';
+import { glyphNameToUnicode as knownGlyphName } from '../fonts/font-parser';
 import { isCFFData, wrapCFFInOTF } from '../fonts/cff-wrapper';
 import {
   normalizeIndicText,
@@ -193,6 +193,8 @@ export interface TextRun {
   clipPaths: ClipPathNode[];
   /** Text render mode 3/7: not painted (the hidden text layer of an OCRed scan). */
   invisible?: boolean;
+  /** Letters filled and outlined in one colour: how many programs make bold. */
+  outlined?: boolean;
 }
 
 export interface GlyphPosition {
@@ -474,13 +476,8 @@ const GLYPH_NAME_TO_UNICODE: Record<string, string> = {
 function glyphNameToUnicode(name: string): string {
   // Direct lookup
   if (GLYPH_NAME_TO_UNICODE[name]) return GLYPH_NAME_TO_UNICODE[name];
-  if (ZAPF_DINGBATS_GLYPH_TO_UNICODE[name]) return ZAPF_DINGBATS_GLYPH_TO_UNICODE[name];
-  // Try uniXXXX format (e.g., uni2022 → U+2022)
-  if (name.startsWith('uni') && name.length === 7) {
-    const code = parseInt(name.substring(3), 16);
-    if (!isNaN(code) && code > 0) return String.fromCodePoint(code);
-  }
-  return '';
+  // Greek, maths and uniXXXX names
+  return knownGlyphName(name) ?? '';
 }
 
 /** Symbols that broken ToUnicode cmaps often emit instead of quotes/punctuation. */
@@ -1183,8 +1180,10 @@ function mergeAdjacentTextRuns(displayList: DisplayItem[], rawTextRuns: TextRun[
     // Merge B into A — must keep BOTH runs' content-stream indices so edits
     // clear every Tj/TJ fragment. Dropping B's indices leaves ghost text
     // (e.g. "SHASHANK …RATHOUR" + leftover " KUMAR RATHOUR").
-    const mergedGlyphs = [...runA.glyphs, ...runB.glyphs];
-    const mergedText = runA.text + runB.text;
+    // Words drawn one by one keep the gap between them as a space.
+    const gap = isWordGap(runA, runB, gapX) ? [virtualSpaceAfter(lastGlyphA, gapX)] : [];
+    const mergedGlyphs = [...runA.glyphs, ...gap, ...runB.glyphs];
+    const mergedText = runA.text + (gap.length > 0 ? ' ' : '') + runB.text;
     const minX = Math.min(runA.x, runB.x);
     const minY = Math.min(runA.y, runB.y);
     const maxX = Math.max(runA.x + runA.width, runB.x + runB.width);
@@ -1219,6 +1218,16 @@ function mergeAdjacentTextRuns(displayList: DisplayItem[], rawTextRuns: TextRun[
 
     // Don't advance i — check if the merged run can merge with the next one too
   }
+}
+
+/** Whether the gap between two pieces of text parts words, rather than evenly spread letters. */
+function isWordGap(a: TextRun, b: TextRun, gap: number): boolean {
+  const last = a.glyphs[a.glyphs.length - 1];
+  const em = Math.hypot(last.tRm.a, last.tRm.b) || a.fontSize || 12;
+  if (gap <= em * VIRTUAL_SPACE_EM || !needsVirtualSpace(last, b.glyphs[0])) return false;
+  if (a.glyphs.length === 1 && b.glyphs.length === 1) return false;
+  return !a.glyphs.some((g, i) => i > 0 && !g.virtual && !a.glyphs[i - 1].virtual && !/^\s*$/.test(g.unicode + a.glyphs[i - 1].unicode)
+    && g.tRm.e - (a.glyphs[i - 1].tRm.e + a.glyphs[i - 1].width) > em * 0.1);
 }
 
 // ─── Clip path helpers ──────────────────────────────────────────────────────
@@ -1540,6 +1549,7 @@ function showTextString(
       softMask: gs.softMask,
       clipPaths: [...gs.clipPaths],
       ...(gs.textRenderMode === 3 || gs.textRenderMode === 7 ? { invisible: true } : {}),
+      ...(gs.textRenderMode === 2 && gs.strokeColor?.join() === gs.fillColor.join() ? { outlined: true } : {}),
     },
     newTextMatrix: textMatrix,
   };
@@ -1773,8 +1783,9 @@ function parseFontDict(
 
   if (isComposite) {
     // Type0 font — look at descendant CIDFont
-    const descFonts = dict.getArray('DescendantFonts');
-    if (descFonts && descFonts.length > 0) {
+    const descFontsRef = dict.get('DescendantFonts');
+    const descFonts = descFontsRef ? resolveRef(descFontsRef, objects) : undefined;
+    if (descFonts instanceof PDFArray && descFonts.length > 0) {
       const cidFontRef = descFonts.get(0)!;
       const cidFont = resolveRef(cidFontRef, objects);
       if (cidFont instanceof PDFDict) {
@@ -1784,7 +1795,7 @@ function parseFontDict(
         const wArray = cidFont.get('W');
         const resolvedW = wArray ? resolveRef(wArray, objects) : undefined;
         if (resolvedW instanceof PDFArray) {
-          parseCIDWidths(resolvedW, widths);
+          parseCIDWidths(resolvedW, widths, objects);
         }
       }
     }
@@ -1828,6 +1839,9 @@ function parseFontDict(
       // Widths present but no MissingWidth — use mid-range fallback for holes
       defaultWidth = 600;
     }
+    // Type 3 fonts measure in units of their own.
+    const unit = subtype === 'Type3' ? Math.abs(dict.getArray('FontMatrix')?.asNumbers()[0] ?? 0) * 1000 : 0;
+    if (unit && Math.abs(unit - 1) > 1e-6) for (const [code, w] of widths) widths.set(code, w * unit);
   }
 
   // Parse ToUnicode CMap
@@ -1980,13 +1994,15 @@ function buildCidToUnicodeFromEmbeddedFont(
  *   cidFirst [w1 w2 w3 ...] — consecutive widths starting at cidFirst
  *   cidFirst cidLast w       — same width for range
  */
-function parseCIDWidths(wArray: PDFArray, widths: Map<number, number>): void {
+function parseCIDWidths(wArray: PDFArray, widths: Map<number, number>, objects: Map<string, PDFObject>): void {
   let i = 0;
   while (i < wArray.length) {
     const first = wArray.get(i);
     if (!(first instanceof PDFNumber)) { i++; continue; }
 
-    const second = wArray.get(i + 1);
+    // The list of widths can be an object of its own.
+    const next = wArray.get(i + 1);
+    const second = next instanceof PDFRef ? resolveRef(next, objects) : next;
     if (second instanceof PDFArray) {
       // cidFirst [w1 w2 ...]
       const cid = first.value;

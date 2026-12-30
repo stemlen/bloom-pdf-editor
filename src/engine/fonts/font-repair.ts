@@ -194,7 +194,7 @@ function repair(font: FontData, ttf: TTFFont): Uint8Array {
 
 const cffTables = new WeakMap<TTFFont, Uint8Array>();
 
-function cffTable(font: FontData): Uint8Array | null {
+export function cffTable(font: FontData): Uint8Array | null {
   const ttf = font.ttfFont;
   const t = ttf?.tables.get('CFF ');
   if (!ttf || !t) return null;
@@ -241,6 +241,40 @@ function cffCodeMap(font: FontData, glyphs: CffGlyphs): (code: number) => number
   };
 }
 
+/**
+ * Whether the embedded font really has something for a code. Fonts are cut down
+ * to the letters a document uses, but often still list codes for the others:
+ * text written with those is invisible. True when there is no way to tell.
+ */
+export function drawsCode(font: FontData, code: number, text: string): boolean {
+  if (!font.isComposite && font.differences.get(code) === '.notdef') return false;
+  const ttf = font.ttfFont;
+  if (!ttf || !font.fontBytes) return true;
+  if (ttf.tables.has('CFF ')) {
+    const cff = cffTable(font);
+    if (!cff || !readCffGlyphs(cff) || (font.isComposite && !/^Identity-[HV]$/.test(font.encoding))) return true;
+    return cffGlyphId(font, code) > 0;
+  }
+  if (!ttf.tables.has('glyf')) return true;
+  if (font.isComposite && !font.cidToGid && !/^Identity-[HV]$/.test(font.encoding)) return true;
+  const gid = font.isComposite ? (font.cidToGid ? font.cidToGid[code] ?? 0 : code) : simpleGlyphId(font, code);
+  if (!gid || gid >= ttf.numGlyphs) return false;
+  return /^[\s\u00a0]*$/.test(text) || glyphSize(ttf, gid) > 0;
+}
+
+/** Bytes of a glyph's outline: 0 if it was taken out of the font. */
+function glyphSize(ttf: TTFFont, gid: number): number {
+  const loca = ttf.tables.get('loca');
+  const head = ttf.tables.get('head');
+  if (!loca || !head) return 1;
+  const v = new DataView(ttf.rawData.buffer, ttf.rawData.byteOffset, ttf.rawData.byteLength);
+  const long = v.getInt16(head.offset + 50) === 1;
+  const size = long ? 4 : 2;
+  if ((gid + 2) * size > loca.length) return 0;
+  const at = (i: number) => (long ? v.getUint32(loca.offset + i * 4) : v.getUint16(loca.offset + i * 2) * 2);
+  return at(gid + 1) - at(gid);
+}
+
 /** Every glyph also gets a private character, so the page can ask for exactly that glyph. */
 export const GLYPH_CHARS = 0xf0000;
 
@@ -272,7 +306,7 @@ function completeCff(font: FontData): Uint8Array | null {
 const scaled = (per1000: number, ttf: TTFFont) => Math.round((per1000 * ttf.unitsPerEm) / 1000);
 
 /** A cmap with one format 12 subtable, plus format 4 for the BMP. */
-function buildCmap(map: Map<number, number>): Uint8Array {
+export function buildCmap(map: Map<number, number>): Uint8Array {
   const codes = [...map.keys()].sort((a, b) => a - b);
   const groups: Array<[number, number, number]> = [];
   for (const c of codes) {

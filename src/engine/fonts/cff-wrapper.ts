@@ -452,7 +452,9 @@ export function buildNameTable(familyName: string, isBold: boolean, isItalic: bo
   const names = [
     { id: 1, text: cleanFamily }, // Family Name
     { id: 2, text: subfamily },   // Subfamily Name
+    { id: 3, text: fullName },    // Unique Name
     { id: 4, text: fullName },    // Full Name
+    { id: 5, text: 'Version 1.0' },
     { id: 6, text: psName },      // PostScript Name
   ];
 

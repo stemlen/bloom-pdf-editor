@@ -26,10 +26,12 @@ import {
 import { appendIsolatedContent } from '../content/append-isolation';
 import { loadFont, type FontData } from '../fonts/font-parser';
 import { ensureFallbackFont } from '../fonts/font-augmentation';
+import { drawsCode } from '../fonts/font-repair';
 import { DEVANAGARI, ensureEmbeddedFallback, shapeWithFallback } from '../fonts/embedded-fallback';
 import { buildDocumentFlow } from '../flow';
 import type { TextLine } from '../flow/types';
 import { resolveRunStyleFlags } from '../flow/metrics';
+import { ensureStandard14Font, resolveStyledFontName } from '../flow/style-edit';
 import { resolveRef } from '../parser/parser';
 import {
   PDFArray,
@@ -96,6 +98,10 @@ interface Atom {
   /** Set on the glyphs of a shaped word while writing it out. */
   inSpan?: boolean;
   spanEnd?: boolean;
+  /** The glyph this one stands in for, when only its look changed. */
+  was?: PageGlyph;
+  /** Colour to draw it in, if not the one already set. */
+  color?: [number, number, number];
   /** Position chosen by layout. */
   x: number;
   y: number;
@@ -116,6 +122,7 @@ interface TextState {
   tz: number;
   ts: number;
   tl: number;
+  tr: number;
 }
 
 const isSpace = (a: { text: string }) => a.text === ' ' || a.text === '\u00a0';
@@ -210,6 +217,126 @@ export function rebuildLineEdit(
   return { bytes, missing: ctx.missing, wrapped: layout.wrapped };
 }
 
+export interface LineLook {
+  color?: [number, number, number];
+  bold?: boolean;
+  italic?: boolean;
+}
+
+/**
+ * Change the colour or weight of part of a line, and of nothing else. Null for
+ * text it can't handle.
+ */
+export function restyleLine(
+  contentBytes: Uint8Array, page: PDFPageInfo, objects: Map<string, PDFObject>, line: TextLine, start: number, end: number, look: LineLook,
+): Uint8Array | null {
+  const { instructions, ctx } = readPage(contentBytes, page, objects);
+  const current = sameLine(line, ctx);
+  if (!current || current.runs.some(r => r.invisible)) return null;
+  const complex = hasComplexScriptText(current.text);
+  const old = (complex ? null : atomsOf(current, ctx)) ?? clusterAtoms(current, ctx);
+  if (!old) return null;
+  const whole = start <= 0 && end >= current.text.length;
+  if (!whole && old.reduce((n, a) => n + a.text.length, 0) !== current.text.length) return null;
+
+  let at = 0;
+  const picked = old.map(a => {
+    const from = at;
+    at += a.text.length;
+    return whole || (from < end && at > start) || (a.text === '' && from > start && from < end);
+  });
+  const reweigh = look.bold !== undefined || look.italic !== undefined;
+  let faces = 0;
+  const next: Atom[] = [];
+  for (let i = 0; i < old.length; i++) {
+    const a = old[i];
+    if (!picked[i]) { next.push(a); continue; }
+    const painted: Atom = look.color ? { ...a, color: look.color } : a;
+    const now = resolveRunStyleFlags(a.font, fontOf(ctx, a.font) ?? undefined);
+    const want = { bold: look.bold ?? now.bold, italic: look.italic ?? now.italic };
+    if (!reweigh || a.hex === null || (want.bold === now.bold && want.italic === now.italic)) { next.push(painted); continue; }
+    if (complex) {
+      // Joined letters are set again a word at a time.
+      let to = i + 1;
+      while (to < old.length && picked[to] && !isSpace(old[to])) to++;
+      const word = old.slice(i, to).map(x => x.text).join('');
+      const style: Atom = { ...painted, parts: undefined, src: undefined, actual: undefined };
+      const set = hasComplexScriptText(word) ? shapeWord(word, style, ctx, want) : null;
+      if (hasComplexScriptText(word) && !set) return null;
+      next.push(...(set ? [set] : Array.from(word, ch => inFace(ch, style, want, ctx) ?? style)));
+      i = to - 1;
+      faces++;
+      continue;
+    }
+    const set = inFace(a.text, painted, want, ctx);
+    if (!set) {
+      // Ligatures go letter by letter where the new cut has none.
+      const letters = Array.from(a.text.replace(/[\ufb00-\ufb06]/g, c => c.normalize('NFKC')), ch => inFace(ch, painted, want, ctx));
+      if (letters.length > 1 && letters.every(l => l !== null)) {
+        next.push(...letters.map((l, k) => (k === 0 ? { ...l, was: a.src } : l)));
+        faces++;
+        continue;
+      }
+    }
+    next.push(set ? { ...set, was: a.src } : painted);
+    if (set && isSpace(a)) next[next.length - 1] = { ...set, was: a.src, adv: a.adv ?? a.w };
+    if (set) faces++;
+  }
+  if (!look.color && faces === 0) return reweigh ? contentBytes : null;
+
+  let layout: Layout = { placed: next, changed: [current], wrapped: false };
+  if (faces > 0) {
+    layout = layoutEdit(current, old, next, ctx);
+    adjustDecorations(instructions, current, old, layout.placed, ctx);
+  }
+  settleActualText(instructions, old, layout.placed);
+  return emit(contentBytes, instructions, layout, ctx);
+}
+
+/** A letter in the bold, italic or plain cut of its font: one the page has, else the closest there is. */
+function inFace(text: string, style: Atom, want: { bold: boolean; italic: boolean }, ctx: Ctx): Atom | null {
+  const base: Atom = { ...style, src: undefined, parts: undefined, adv: undefined, actual: undefined };
+  const font = fontOf(ctx, style.font);
+  const family = familyOf(font);
+  for (const name of new Set(ctx.pageGlyphs.map(p => p.run.fontName))) {
+    const other = fontOf(ctx, name);
+    if (name === style.font || !other || familyOf(other) !== family) continue;
+    const flags = resolveRunStyleFlags(name, other);
+    if (flags.bold !== want.bold || flags.italic !== want.italic) continue;
+    const enc = encodeOne(text, other, ctx, name);
+    if (enc) return { ...base, font: name, hex: enc.hex, w: enc.w };
+  }
+  if (Array.from(text).length !== 1) return null;
+  if (font && !font.fontBytes && font.standardMetrics) {
+    const name = ensureStandard14Font(ctx.page, ctx.objects, resolveStyledFontName(font.baseFont, want.bold, want.italic));
+    ctx.fonts.delete(name ?? '');
+    const enc = name ? encodeOne(text, fontOf(ctx, name), ctx, name) : null;
+    if (name && enc) return { ...base, font: name, hex: enc.hex, w: enc.w };
+  }
+  const embedded = ensureEmbeddedFallback(ctx.page, ctx.objects, font, want, text);
+  if (embedded) return { ...base, font: embedded.name, hex: embedded.hex, w: embedded.width };
+  const code = winAnsiCode(text);
+  if (code === null) return null;
+  const name = ensureFallbackFont(ctx.page, ctx.objects, want);
+  ctx.fonts.delete(name);
+  return { ...base, font: name, hex: code.toString(16).padStart(2, '0'), w: (fontOf(ctx, name)?.widths.get(code) ?? 556) / 1000 };
+}
+
+/** The operators that set the fill (or line) colour in effect at an instruction. */
+export function colorOpsAt(ins: CSInstruction[], index: number, stroke = false): CSInstruction[] {
+  const [space, plain, set] = stroke ? ['CS', /^(G|RG|K)$/, /^(SC|SCN)$/] : ['cs', /^(g|rg|k)$/, /^(sc|scn)$/];
+  let now: CSInstruction[] = [];
+  const stack: CSInstruction[][] = [];
+  for (let i = 0; i < index; i++) {
+    const { operator } = ins[i];
+    if (operator === 'q') stack.push(now);
+    else if (operator === 'Q') now = stack.pop() ?? now;
+    else if (operator === space || plain.test(operator)) now = [ins[i]];
+    else if (set.test(operator)) now = [...now.filter(n => n.operator === space), ins[i]];
+  }
+  return now.length > 0 ? now : [{ operator: stroke ? 'G' : 'g', operands: [new PDFNumber(0)], offset: 0 }];
+}
+
 /** The page as it is now: what every edit here starts from. */
 function readPage(contentBytes: Uint8Array, page: PDFPageInfo, objects: Map<string, PDFObject>): { instructions: CSInstruction[]; ctx: Ctx } {
   const instructions = parseContentStream(contentBytes);
@@ -287,21 +414,23 @@ export function rebuildParagraph(
   if (lines.length === 0 || lines.length < given.length || lines.some(l => l.runs.some(r => r.invisible))) return null;
   // Side by side, they are cells or columns.
   if (lines.some((l, i) => i > 0 && lines[i - 1].baseline - l.baseline < l.fontSize * 0.6)) return null;
-  const oldText = lines.map(l => l.text.trim()).join(' ');
-  const text = (options.text ?? oldText).trim();
-  if (!text || /[\u0590-\u08ff\ufb1d-\ufeff]/.test(text + oldText)) return null;
+  const lineText = lines.map(l => l.text.trim()).join(' ');
+  if (/[\u0590-\u08ff\ufb1d-\ufeff]/.test((options.text ?? '') + lineText)) return null;
 
   // ── What is there, as one long line with natural word gaps ──
-  const complex = hasComplexScriptText(text) || hasComplexScriptText(oldText);
+  const complex = hasComplexScriptText(options.text ?? '') || hasComplexScriptText(lineText);
   const drawn: Atom[][] = [];
-  const old: Atom[] = [];
+  let old: Atom[] = [];
   for (const l of lines) {
     const own = (complex ? null : atomsOf(l, ctx)) ?? clusterAtoms(l, ctx);
     if (!own || own.length === 0) return null;
     drawn.push(own);
-    if (old.length > 0) old.push(spaceLike(old[old.length - 1], l, ctx));
-    old.push(...trimStart(trimEnd(own)));
+    old = joinLines(old, trimStart(trimEnd(own)), a => spaceLike(a, l, ctx), ctx);
   }
+  // As the lines read once they are one: without the hyphens of words split over two lines.
+  const oldText = complex ? lineText : old.map(a => a.text).join('');
+  const text = (options.text ?? oldText).trim();
+  if (!text) return null;
 
   const first = lines[0];
   const near = Math.max(1.2, first.fontSize * 0.12);
@@ -450,6 +579,7 @@ interface Ctx {
   images: ImageItem[];
   fonts: Map<string, FontData | null>;
   missing: number[];
+  words?: Set<string>;
   pageRight: number;
   pageLeft: number;
 }
@@ -639,9 +769,10 @@ function applyWords(old: Atom[], newText: string, line: TextLine, ctx: Ctx): Ato
   return out;
 }
 
-function shapeWord(text: string, style: Atom, ctx: Ctx): Atom | null {
+function shapeWord(
+  text: string, style: Atom, ctx: Ctx, flags = resolveRunStyleFlags(style.font, fontOf(ctx, style.font) ?? undefined),
+): Atom | null {
   if (!DEVANAGARI.test(text)) return null;
-  const flags = resolveRunStyleFlags(style.font, fontOf(ctx, style.font) ?? undefined);
   const shaped = shapeWithFallback(ctx.page, ctx.objects, flags, text);
   if (!shaped || shaped.glyphs.length === 0) return null;
   const parts = shaped.glyphs.map(g => ({
@@ -725,11 +856,14 @@ function encodeOne(ch: string, font: FontData | null, ctx: Ctx, name: string): {
     };
   }
   if (!font) return null;
+  // A ligature or accent pair is one code or none; it can't be written as its letters here.
+  if (Array.from(ch).length > 1) return null;
   const enc = encodeTextForFont(ch, font);
   if (isEncodingLossy(ch, enc, font)) return null;
   const bytes = (enc.pdfString as PDFHexString | PDFString).toBytes();
   const code = font.isComposite ? (bytes[0] << 8) | bytes[1] : bytes[0];
   const width = font.widths.get(code);
+  if (!drawsCode(font, code, ch)) return null;
   // Subsets list unused codes with a zero or absent width: nothing would be drawn.
   if (font.fontBytes && !width && !font.isComposite) return null;
   if (font.fontBytes && !font.isComposite && font.toUnicode.size > 0 && !font.toUnicode.has(code)) return null;
@@ -837,8 +971,7 @@ function layoutEdit(line: TextLine, oldAtoms: Atom[], edited: Atom[], ctx: Ctx):
         break;
       }
       const above = trimEnd(carry);
-      const joiner = spaceLike(above[above.length - 1] ?? own[0], target, ctx);
-      carry = [...above, joiner, ...relax(trimStart(own))];
+      carry = joinLines(above, relax(trimStart(own)), a => relax([spaceLike(a, target, ctx)])[0], ctx);
     }
     const baseline = target?.baseline ?? block.lines[block.lines.length - 1].baseline - block.pitch * (n - block.lines.length + 1);
     const left = target ? target.x : block.wrapLeft;
@@ -887,6 +1020,34 @@ const spaceCount = (a: Atom[]) => trimEnd(a).filter(isSpace).length;
 function spaceLike(near: Atom, line: TextLine, ctx: Ctx): Atom {
   const enc = encodeOne(' ', fontOf(ctx, near.font), ctx, near.font);
   return { ...near, text: ' ', src: undefined, hex: enc?.hex ?? null, adv: enc?.w, w: enc?.w ?? Math.min(lineSpace(line) ?? 0.25, 0.3) };
+}
+
+/**
+ * Two lines as one. A hyphen that only marks where a word was split goes; one
+ * that belongs there ("trace-based") stays, with no gap after it.
+ */
+function joinLines(above: Atom[], below: Atom[], space: (near: Atom) => Atom, ctx: Ctx): Atom[] {
+  const last = above[above.length - 1];
+  if (!last || below.length === 0) return [...above, ...below];
+  const before = above[above.length - 2];
+  if (!/^[-\u00ad\u2010]$/.test(last.text) || !before || isSpace(before)) return [...above, space(last), ...below];
+  const text = (atoms: Atom[]) => atoms.map(a => a.text).join('').normalize('NFKC');
+  const head = /(?:^|[^\p{L}])(\p{L}*\p{Ll})$/u.exec(text(above.slice(-40, -1)))?.[1];
+  const tail = /^(\p{Ll}+)/u.exec(text(below.slice(0, 40)))?.[1];
+  if (!head || !tail) return [...above, ...below];
+  const known = wordsOn(ctx);
+  const [a, b] = [head.toLowerCase(), tail];
+  const compound = last.text !== '\u00ad' && (known.has(`${a}-${b}`) || (!known.has(a + b) && a.length > 2 && b.length > 2 && known.has(a) && known.has(b)));
+  return [...(compound ? above : above.slice(0, -1)), ...below];
+}
+
+/** Every word on the page as it is written within a line. */
+function wordsOn(ctx: Ctx): Set<string> {
+  return ctx.words ??= new Set(ctx.lines.flatMap(l => {
+    // The piece before a hyphen at a line's end and the one after it are not words.
+    const found = l.text.normalize('NFKC').toLowerCase().trim().match(/\p{L}+(?:-\p{L}+)*-?/gu) ?? [];
+    return found.filter(w => !w.endsWith('-')).flatMap(w => [w, ...w.split('-')]);
+  }));
 }
 
 /** A space's own width, or the gap it stands for when that is a tab stop. */
@@ -1221,7 +1382,8 @@ function adjustDecorations(ins: CSInstruction[], line: TextLine, old: Atom[], pl
   if (first.length === 0) return;
   const fs = line.fontSize;
   const moved = new Map<number, Atom>();
-  for (const a of placed) if (a.src) moved.set(a.src.g.seq!, a);
+  const glyphOf = (a: Atom) => a.src ?? a.was;
+  for (const a of placed) { const g = glyphOf(a); if (g) moved.set(g.g.seq!, a); }
   const endOf = (a: Atom) => a.x + a.w * a.em;
 
   /** New [left, right] for a mark that spanned [x0, x1], or null to leave it. */
@@ -1238,8 +1400,8 @@ function adjustDecorations(ins: CSInstruction[], line: TextLine, old: Atom[], pl
     const to = placed.indexOf(kept[kept.length - 1]);
     let start = from;
     let end = to;
-    if (kept[0].src !== a.src) while (start > 0 && !isSpace(placed[start - 1]) && !placed[start - 1].src) start--;
-    while (end + 1 < placed.length && !isSpace(placed[end + 1]) && !placed[end + 1].src) end++;
+    if (glyphOf(kept[0]) !== a.src) while (start > 0 && !isSpace(placed[start - 1]) && !glyphOf(placed[start - 1])) start--;
+    while (end + 1 < placed.length && !isSpace(placed[end + 1]) && !glyphOf(placed[end + 1])) end++;
     return [placed[start].x - (a.x - x0), endOf(placed[end]) + (x1 - endOf(b))];
   };
 
@@ -1353,7 +1515,8 @@ const n6 = (v: number) => {
   const s = v.toFixed(6).replace(/\.?0+$/, '');
   return s === '-0' || s === '' ? '0' : s;
 };
-const nm = (name: string) => new TextDecoder('latin1').decode(
+const latin1 = new TextDecoder('latin1');
+const nm = (name: string) => latin1.decode(
   compileInstructions([{ operator: '', operands: [new PDFName(name)], offset: 0 }]),
 ).trim();
 
@@ -1399,7 +1562,10 @@ function emit(bytes: Uint8Array, ins: CSInstruction[], layout: Layout, ctx: Ctx)
   for (const i of ops) {
     const st = states.get(i);
     if (!st) return null;
-    replacements.set(i, emitOp(ins[i], st, byOp.get(i) ?? [], ctx));
+    const own = byOp.get(i) ?? [];
+    const outlined = [1, 2, 5, 6].includes(st.tr);
+    const back = own.some(a => a.color) ? [...colorOpsAt(ins, i), ...(outlined ? colorOpsAt(ins, i, true) : [])] : [];
+    replacements.set(i, emitOp(ins[i], st, own, ctx, latin1.decode(compileInstructions(back)).trim(), outlined));
   }
   return splice(bytes, ins, replacements);
 }
@@ -1418,7 +1584,8 @@ function flatten(a: Atom): Atom[] {
 
 const utf16 = (s: string) => Array.from({ length: s.length }, (_, i) => s.charCodeAt(i).toString(16).padStart(4, '0')).join('');
 
-function emitOp(instr: CSInstruction, st: TextState, atoms: Atom[], ctx: Ctx): string {
+/** `color` puts the colour back that was set before. */
+function emitOp(instr: CSInstruction, st: TextState, atoms: Atom[], ctx: Ctx, color: string, outlined: boolean): string {
   let out = '';
   // ' and " move to the next line before showing; " also sets the spacing.
   if (instr.operator === '"') out += `${n6(num(instr.operands[0]))} Tw ${n6(num(instr.operands[1]))} Tc T*\n`;
@@ -1437,9 +1604,15 @@ function emitOp(instr: CSInstruction, st: TextState, atoms: Atom[], ctx: Ctx): s
   let font = st.font;
   let size = 1;
   let tz = st.tz;
+  let paint = '';
 
   for (let i = 0; i < atoms.length;) {
     const a = atoms[i];
+    const own = a.color?.map(n6).join(' ') ?? '';
+    if (own !== paint) {
+      out += own ? `${own} rg ${outlined ? `${own} RG ` : ''}` : `${color} `;
+      paint = own;
+    }
     const type3 = !!fontOf(ctx, a.font)?.charProcs?.size;
     // Text sized by its own operator keeps that size when it wraps elsewhere.
     const squeeze = a.squeeze ?? 1;
@@ -1452,7 +1625,7 @@ function emitOp(instr: CSInstruction, st: TextState, atoms: Atom[], ctx: Ctx): s
     const flushHex = () => { if (hex) { body += `<${hex}>`; hex = ''; } };
     for (; j < atoms.length; j++) {
       const b = atoms[j];
-      if (j > i && (type3 || b.actual || !!b.inSpan !== !!a.inSpan || b.font !== a.font || (b.scale ?? 1) !== scale || (b.squeeze ?? 1) !== squeeze || Math.abs(b.y - a.y) > 0.005
+      if (j > i && (type3 || b.actual || (b.color?.map(n6).join(' ') ?? '') !== own || !!b.inSpan !== !!a.inSpan || b.font !== a.font || (b.scale ?? 1) !== scale || (b.squeeze ?? 1) !== squeeze || Math.abs(b.y - a.y) > 0.005
         || b.x < pen - em * 2 || b.x > pen + em * 40)) break;
       const adjust = Math.round(-((b.x - pen) / unit) * 1000 * 100) / 100;
       if (j > i && Math.abs(adjust) >= 0.02) {
@@ -1483,6 +1656,7 @@ function emitOp(instr: CSInstruction, st: TextState, atoms: Atom[], ctx: Ctx): s
     if (atoms[j - 1].spanEnd) out += 'EMC\n';
     i = j;
   }
+  if (paint) out += `${color} `;
   if (font !== st.font || size !== 1) out += `${nm(st.font)} ${n6(st.size)} Tf `;
   if (tz !== st.tz) out += `${n6(st.tz)} Tz `;
   if (st.tc) out += `${n6(st.tc)} Tc `;
@@ -1494,7 +1668,7 @@ function emitOp(instr: CSInstruction, st: TextState, atoms: Atom[], ctx: Ctx): s
 /** Text state in effect when each instruction in `at` shows its text. */
 function textStates(ins: CSInstruction[], at: Set<number>): Map<number, TextState> {
   const out = new Map<number, TextState>();
-  let s: TextState = { ctm: ID, tlm: ID, font: '', size: 0, tc: 0, tw: 0, tz: 100, ts: 0, tl: 0 };
+  let s: TextState = { ctm: ID, tlm: ID, font: '', size: 0, tc: 0, tw: 0, tz: 100, ts: 0, tl: 0, tr: 0 };
   const stack: TextState[] = [];
   const move = (x: number, y: number) => { s.tlm = mul([1, 0, 0, 1, x, y], s.tlm); };
   for (let i = 0; i < ins.length; i++) {
@@ -1508,6 +1682,7 @@ function textStates(ins: CSInstruction[], at: Set<number>): Map<number, TextStat
       case 'Tc': s.tc = num(o[0]); break;
       case 'Tw': s.tw = num(o[0]); break;
       case 'Tz': s.tz = num(o[0]); break;
+      case 'Tr': s.tr = num(o[0]); break;
       case 'Ts': s.ts = num(o[0]); break;
       case 'TL': s.tl = num(o[0]); break;
       case 'Td': move(num(o[0]), num(o[1])); break;

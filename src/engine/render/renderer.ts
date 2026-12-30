@@ -246,8 +246,11 @@ export async function renderPageToCanvas(
           
           ctx.save();
 
-          // Honor annotation /CA so translucent highlights aren't solid bars
-          const caObj = annotDict.get('CA');
+          // An appearance has its own opacity. Files saved by earlier versions of
+          // Bloom have it only in /CA, which would make their highlights solid.
+          const ownRes = nStream.dict.get('Resources');
+          const ownDict = ownRes ? resolveRef(ownRes, objects) : undefined;
+          const caObj = ownDict instanceof PDFDict && ownDict.has('ExtGState') ? undefined : annotDict.get('CA');
           const annotOpacity = caObj instanceof PDFNumber ? caObj.value : 1;
           if (annotOpacity < 0.999) {
             ctx.globalAlpha = annotOpacity;
@@ -471,6 +474,21 @@ function drawWithSoftMask(
 }
 
 // ─── Drawing a list of items ────────────────────────────────────────────────
+
+/** A few things of a page on their own, as pixels. `box` is in page units; null where there is no canvas. */
+export async function rasterize(
+  items: DisplayItem[], page: PDFPageInfo, objects: Map<string, PDFObject>, box: Box, scale: number,
+): Promise<ImageData | null> {
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(box.width * scale));
+  canvas.height = Math.max(1, Math.round(box.height * scale));
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.setTransform(scale, 0, 0, -scale, -box.x * scale, (box.y + box.height) * scale);
+  await drawItems(ctx, items, page, objects, new Map(), { scale });
+  return ctx.getImageData(0, 0, canvas.width, canvas.height);
+}
 
 async function drawItems(
   ctx: CanvasRenderingContext2D,
@@ -713,6 +731,7 @@ function drawTextRun(
     } else if (isType3) {
       for (let i = 0; i < run.glyphs.length; i++) {
         const glyph = run.glyphs[i];
+        if (glyph.virtual) continue;
         const name = type3CharName(fontData!, glyph.charCode ?? glyph.unicode.charCodeAt(0));
         if (name) {
           const drawn = drawType3Glyph(
@@ -770,7 +789,8 @@ function drawOutlineRun(
     // Indic repair may move a cluster's first glyph onto its pre-base matra;
     // ink goes where the PDF put it.
     const e = glyph.originalE ?? glyph.tRm.e;
-    const drawn = drawExact(glyph, e);
+    // A gap between words has no letter behind it; its code would draw some other one.
+    const drawn = glyph.virtual || drawExact(glyph, e);
     if (!drawn && glyph.unicode.trim()) {
       drawGlyph(ctx, glyph, run, family, weight, style, fillColor, e, glyph.tRm.f);
     }

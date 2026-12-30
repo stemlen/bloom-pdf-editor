@@ -11,7 +11,7 @@
 
 import { needsVirtualSpace, virtualSpaceAfter, type TextRun, type GlyphPosition } from '../content/interpreter';
 import type { StyledSegment, TextLine } from './types';
-import { computeBaseline, getRunBounds, runSlant } from './metrics';
+import { computeBaseline, getRunBounds, runSlant, visualFontSize } from './metrics';
 import { detectTabSplitIndex, detectJustifiedBodyText, detectColumnSplitIndices } from './justification-detect';
 
 let lineIdCounter = 0;
@@ -130,7 +130,7 @@ function finalizeLine(runs: TextRun[]): TextLine {
 function splitRunByInternalGaps(run: TextRun): TextRun[] {
   if (run.glyphs.length <= 1) return [run];
   const sortedGlyphs = [...run.glyphs].sort((a, b) => a.tRm.e - b.tRm.e);
-  const fs = run.fontSize || sortedGlyphs[0]?.fontSize || 12;
+  const fs = visualFontSize(run);
   const gapThreshold = Math.max(fs * 1.25, 10);
 
   const chunks: GlyphPosition[][] = [];
@@ -180,7 +180,7 @@ function processCluster(runs: TextRun[]): TextLine[] {
 
   let maxFontSize = 12;
   for (let i = 0; i < sorted.length; i++) {
-    maxFontSize = Math.max(maxFontSize, sorted[i].fontSize || sorted[i].glyphs[0]?.fontSize || 12);
+    maxFontSize = Math.max(maxFontSize, visualFontSize(sorted[i]));
   }
 
   // Split multi-column table rows into separate editable cells
@@ -224,7 +224,7 @@ export function reconstructLines(runs: TextRun[]): TextLine[] {
     run,
     baseline: computeBaseline(run),
     left: getRunBounds(run).left,
-    fontSize: run.fontSize || run.glyphs[0]?.fontSize || 12,
+    fontSize: visualFontSize(run),
     slant: runSlant(run),
   }));
 
@@ -242,7 +242,8 @@ export function reconstructLines(runs: TextRun[]): TextLine[] {
     for (let c = 0; c < clusters.length; c++) {
       const cluster = clusters[c];
       const refBaseline = computeBaseline(cluster[0]);
-      const refSize = cluster[0].fontSize || cluster[0].glyphs[0]?.fontSize || 12;
+      // The size on the page: some files write 360-point text on a page shrunk to a twentieth.
+      const refSize = visualFontSize(cluster[0]);
       const tolerance = Math.max(2, refSize * 0.35);
 
       if (Math.abs(item.baseline - refBaseline) <= tolerance) {

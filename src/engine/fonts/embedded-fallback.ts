@@ -143,8 +143,15 @@ export function shapeWithFallback(
 
 /** Add the face to the page's fonts (once per document) and return its resource name. */
 export function embedFace(page: PDFPageInfo, objects: Map<string, PDFObject>, face: FallbackFace): string {
-  const resourceName = `Bloom-${face.key}`;
   const fonts = pageFontDict(page, objects);
+  // A font of that name may be from an earlier save, cut down to the letters used then.
+  const isOther = (name: string) => {
+    const there = fonts.get(name);
+    const dict = there && resolveRef(there, objects);
+    return dict instanceof PDFDict && dict.getName('BaseFont') !== psName(face);
+  };
+  let resourceName = `Bloom-${face.key}`;
+  for (let n = 2; isOther(resourceName); n++) resourceName = `Bloom-${face.key}-${n}`;
   if (!fonts.has(resourceName)) fonts.set(resourceName, findEmbedded(objects, face) ?? addFont(objects, face));
   return resourceName;
 }
@@ -158,7 +165,9 @@ function pageFontDict(page: PDFPageInfo, objects: Map<string, PDFObject>): PDFDi
   return created;
 }
 
-const psName = (face: FallbackFace) => `BLMFNT+Bloom-${face.key}`;
+/** Marks a bundled font that is in the document whole; saving cuts it down and renames it. */
+export const WHOLE_FONT = 'BLMFNT+Bloom-';
+const psName = (face: FallbackFace) => WHOLE_FONT + face.key;
 
 function findEmbedded(objects: Map<string, PDFObject>, face: FallbackFace): PDFRef | null {
   for (const [key, obj] of objects) {
@@ -259,6 +268,26 @@ function glyphTexts(face: FallbackFace): Map<number, string> {
       if (learn(a + VIRAMA + b) === 1) learn(`${a}${VIRAMA}${b}${VIRAMA}\u200d`);
     }
     for (const sign of '\u093f\u0940\u0941\u0942\u0943\u0947\u0948\u094b\u094c\u0902') learn(a + sign);
+  }
+  // "िं" and "र्" with vowel signs draw several special shapes at once: what stands
+  // before the letter is the "ि", and what follows is the rest.
+  for (const a of letters) {
+    const base = shapeText(face, a)?.[0]?.gid;
+    for (const [before, after] of [['', '\u093f\u0902'], ['', '\u0940\u0902'], ['', '\u0947\u0902'], ['', '\u0948\u0902'], ['', '\u094b\u0902'],
+      [`\u0930${VIRAMA}`, '\u093f'], [`\u0930${VIRAMA}`, '\u0940'], [`\u0930${VIRAMA}`, '\u0947'], [`\u0930${VIRAMA}`, '\u0902'], [`\u0930${VIRAMA}`, '']]) {
+      const glyphs = shapeText(face, before + a + after);
+      const at = glyphs?.findIndex(g => g.gid === base) ?? -1;
+      if (!glyphs || at < 0) continue;
+      if (at === 1 && after.startsWith('\u093f') && !texts.has(glyphs[0].gid)) texts.set(glyphs[0].gid, '\u093f');
+      let rest = after.replace('\u093f', '') + before;
+      const unknown: number[] = [];
+      for (const { gid } of glyphs.slice(at + 1)) {
+        const t = texts.get(gid);
+        if (t === undefined) unknown.push(gid);
+        else rest = rest.replace(t, '');
+      }
+      if (unknown.length === 1 && rest) texts.set(unknown[0], rest);
+    }
   }
   // One spelling for letters with a dot below (ज़), the one keyboards type.
   for (const [gid, t] of texts) texts.set(gid, t.normalize('NFC'));

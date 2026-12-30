@@ -156,6 +156,7 @@ export {
   moveCaret,
   snapCaretToGrapheme,
   lineSelectionToQuadPoints,
+  strokeToTextQuads,
   multiLineSelectionToQuadPoints,
   quadPointsToRect,
 } from './flow';
@@ -225,7 +226,8 @@ export type {
 } from './bloom';
 
 // ── Editor ──
-export { applyTextEdits, applyRunPositionShifts, findTextInPage, findAndReplace, insertTextRun } from './editor/text-editor';
+export { applyTextEdits, applyRunPositionShifts, findTextInPage, insertTextRun } from './editor/text-editor';
+export { findAndReplace, loadReplaceFonts } from './editor/find-replace';
 export { findTextMatches, textMatchBounds, buildTextChains } from './editor/text-search';
 export type { TextMatch, TextChain, TextMatchBounds } from './editor/text-search';
 export { insertImageRun, replaceImageXObject } from './editor/image-editor';
@@ -255,6 +257,7 @@ export type { Rect as RedactionRect, ApplyRedactionsResult } from './editor/reda
 export {
   addHighlightFromSelection,
   addHighlightFromLineSelection,
+  addMarkupAnnotation,
   addHighlightFromMultiLineSelection,
 } from './editor/highlight';
 export type { SelectionPos } from './editor/highlight';

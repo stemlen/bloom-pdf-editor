@@ -748,9 +748,9 @@ function extractContentRefs(
 ): PDFRef[] {
   if (!contentsObj) return [];
 
-  if (contentsObj instanceof PDFRef) return [contentsObj];
-
   const resolved = resolve(contentsObj);
+  // The list of streams can be an object of its own.
+  if (contentsObj instanceof PDFRef && !(resolved instanceof PDFArray)) return [contentsObj];
 
   if (resolved instanceof PDFRef) return [resolved];
 

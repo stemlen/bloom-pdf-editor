@@ -6,12 +6,15 @@ import { listAllFormWidgets } from '../../forms/detect-fields';
 import { parseWidgetRect } from '../../forms/flatten-field';
 import type { AcroFormWidget } from '../../forms/types';
 import { resolveRef } from '../../parser/parser';
+import { uprightPage } from '../../writer/upright-page';
 import { PDFArray, PDFDict, PDFName, PDFRef, type PDFDocumentData } from '../../types';
 
 /** Changes `doc`: give it a copy that isn't used for anything else. */
 export async function prepareForExport(doc: PDFDocumentData, pages: number[]): Promise<void> {
   const widgets = new Map(listAllFormWidgets(doc).map(w => [w.ref.toKey(), w]));
   for (const index of pages) {
+    // Turned pages are set upright first, so that words and lines read across.
+    await uprightPage(doc, index);
     const list = resolveRef(doc.pages[index].dict.get('Annots') as PDFRef, doc.objects);
     if (!(list instanceof PDFArray)) continue;
     const visible: AcroFormWidget[] = [];

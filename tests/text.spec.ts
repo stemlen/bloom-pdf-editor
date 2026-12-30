@@ -186,6 +186,19 @@ test("highlight a line of text", async ({ page }) => {
   expect(await annotCount(bytes, "Highlight")).toBe(1);
 });
 
+test("the highlighter snaps to the words it is drawn over", async ({ page }) => {
+  await openInEditor(page);
+  await pickTool(page, "highlight");
+  const at = await pdfPoint(page, CONTACT.x, CONTACT.y);
+  await page.mouse.move(at.x, at.y);
+  await page.mouse.down();
+  await page.mouse.move(at.x + 60, at.y + 2, { steps: 8 });
+  await page.mouse.up();
+  const { bytes } = await downloadPdf(page);
+  expect(await annotCount(bytes, "Highlight")).toBe(1);
+  expect(await annotCount(bytes, "Ink")).toBe(0);
+});
+
 test("edits survive a reload (autosaved session)", async ({ page }) => {
   await openInEditor(page);
   await editLine(page, await pdfPoint(page, CONTACT.x, CONTACT.y), "Contact: saved@bloompdf.app");

@@ -6,12 +6,16 @@ import {
 import { listPageLinks } from '../../editor/link';
 import { buildDocumentFlow } from '../../flow';
 import { visualFontSize } from '../../flow/metrics';
+import { getFallbackFace, loadFallbackFonts } from '../../fonts/embedded-fallback';
+import { shapeText } from '../../fonts/shaper';
 import { loadPageFonts, type FontData } from '../../fonts/font-parser';
 import { getPageContentBytes, getResource, resolveRef } from '../../parser/parser';
 import { PDFDict, PDFStream, type PDFDocumentData, type PDFPageInfo, type PDFRef } from '../../types';
-import { loadMetrics, wordCharWidth, wordFontFor, type WordFont } from './fonts';
+import { loadMetrics, OWN_HINDI, standIn, wordCharWidth, wordFontFor, type WordFont } from './fonts';
+import { isBlank, letterWidths, looksBold, readable, type FontBook } from './embed';
 import { gradientShape } from './gradient';
-import { mediaFor } from './media';
+import { rasterize } from '../../render/renderer';
+import { encodePng, mediaFor } from './media';
 import {
   EM_GAP, type Char, type CharStyle, type FillRect, type HRule, type PageModel, type Picture, type Row, type Segment,
   type Shape, type SideText, type VRule, roman,
@@ -28,18 +32,21 @@ const COMPLEX = /[\u0900-\u0dff\u0e00-\u0fff\u1000-\u109f\u1780-\u17ff]/;
 const hex = (c: readonly number[] | null | undefined) =>
   (c ?? [0, 0, 0]).map(v => Math.round(Math.max(0, Math.min(1, v)) * 255).toString(16).padStart(2, '0')).join('').toUpperCase();
 
-export async function collectPage(doc: PDFDocumentData, index: number): Promise<PageModel> {
+export async function collectPage(doc: PDFDocumentData, index: number, book?: FontBook): Promise<PageModel> {
   const page = doc.pages[index];
   const crop = page.cropBox.width > 0 && page.cropBox.height > 0 ? page.cropBox : page.mediaBox;
   const turn = ((page.rotate % 360) + 360) % 360;
   const [W, H] = [crop.width, crop.height];
+  // Word stops at 22 inches: posters are made to fit, everything on them alike.
+  const k = Math.min(1, 1583 / Math.max(W, H));
   // User space → upright page, still y-up, origin at the bottom-left.
-  const upright: M = turn === 90 ? { a: 0, b: -1, c: 1, d: 0, e: -crop.y, f: W + crop.x }
+  const turned: M = turn === 90 ? { a: 0, b: -1, c: 1, d: 0, e: -crop.y, f: W + crop.x }
     : turn === 180 ? { a: -1, b: 0, c: 0, d: -1, e: W + crop.x, f: H + crop.y }
       : turn === 270 ? { a: 0, b: 1, c: -1, d: 0, e: H + crop.y, f: -crop.x }
         : { a: 1, b: 0, c: 0, d: 1, e: -crop.x, f: -crop.y };
-  const width = turn % 180 ? H : W;
-  const height = turn % 180 ? W : H;
+  const upright = k < 1 ? mul(turned, { a: k, b: 0, c: 0, d: k, e: 0, f: 0 }) : turned;
+  const width = (turn % 180 ? H : W) * k;
+  const height = (turn % 180 ? W : H) * k;
 
   const layers = readLayers(getPageContentBytes(page, doc.objects), page, doc, upright, []);
 
@@ -49,14 +56,16 @@ export async function collectPage(doc: PDFDocumentData, index: number): Promise<
 
   // ── Text ──
   const fonts = new Map<string, FontData>();
-  const runs = layers.flatMap((layer, n) => layer.text.map((r) => {
+  const runs: TextRun[] = layers.flatMap((layer, n) => layer.text.map((r) => {
     // Each form has its own font names.
     const fontName = n === 0 ? r.fontName : `${r.fontName}@${n}`;
     const font = layer.fonts.get(r.fontName);
     if (font) fonts.set(fontName, font);
-    return { ...turnRun(r, layer.matrix), fontName };
+    return { ...turnRun(clipRun(font ? realSpaces(r, font) : r), layer.matrix), fontName };
   })).filter(r => r.fillAlpha > 0.02 && r.glyphs.length > 0
     && r.x < width && r.x + r.width > -1 && r.y < height && r.y > -r.fontSize);
+  dropCovered(runs);
+  const heavy = [...dropDoubles(runs), ...runs.filter(r => r.outlined)];
   const isUpright = (r: TextRun) => {
     const { a, b } = r.glyphs[0].tRm;
     return a > 0 && Math.abs(b) < 0.02 * a;
@@ -67,12 +76,34 @@ export async function collectPage(doc: PDFDocumentData, index: number): Promise<
   const fontOf = (r: TextRun) => {
     const key = dataOf(r);
     let f = wordFonts.get(key);
-    if (!f) wordFonts.set(key, f = wordFontFor(r.fontName, typeof key === 'string' ? undefined : key, indic.has(key)));
+    if (!f) {
+      f = wordFontFor(r.fontName, typeof key === 'string' ? undefined : key, indic.has(key));
+      // Joined scripts need shaping rules that cut-down fonts have lost: those use a font of the system.
+      if (typeof key !== 'string' && !indic.has(key)) {
+        if (!f.common) f = book?.add(key, f) ?? f;
+        else if (!readable(key)) f = book?.add(key, { ...f, name: `${f.name} Embedded` }) ?? f;
+      }
+      if (typeof key !== 'string' && indic.has(key)) {
+        if (!f.bold && looksBold(key)) f.bold = true;
+        if (f.name === OWN_HINDI) book?.hindi.add(f.bold);
+      }
+      wordFonts.set(key, f);
+    }
     return f;
   };
   runs.forEach(fontOf);
-  await loadMetrics(wordFonts.values());
+  // Fonts that stay behind: how wide their letters are is still known.
+  for (const [key, f] of wordFonts) {
+    if (typeof key === 'string' || f.widths || (f.metrics && !f.rare && key.baseFont) || indic.has(key)) continue;
+    const widths = letterWidths(key);
+    if (f.rare || !key.baseFont) await standIn(f, widths);
+    else f.widths = widths;
+  }
+  await loadMetrics([...wordFonts.values()].flatMap(f => (heavy.length && f.metrics ? [f, boldOf(f)] : [f])));
+  const hindi = new Set([...wordFonts.values()].filter(f => f.name === OWN_HINDI));
+  if (hindi.size) await matchHindi(hindi, runs, fontOf);
 
+  for (const r of heavy) Object.assign(r, { heavy: true });
   const flat = wholeSyllables(runs.filter(isUpright));
   const lines = buildDocumentFlow(flat).lines;
   const all: Array<{ chars: Char[]; baseline: number; line: number }> = [];
@@ -92,6 +123,10 @@ export async function collectPage(doc: PDFDocumentData, index: number): Promise<
     id++;
     const at = pointIn(matrix);
     const clip = intersect(outer.map(o => clipBounds(o.clips, pointIn(o.matrix))), clipBounds(item.clipPaths, at));
+    if (item.type === 'path' && item.fillPattern) {
+      const picture = await patternPicture(item, matrix, height, owner, doc, clip, id);
+      if (picture) model.pictures.push(picture);
+    }
     if (item.type === 'path') readPath(item, at, clip, Math.sqrt(Math.abs(matrix.a * matrix.d - matrix.b * matrix.c)), model, id);
     else if (item.type === 'shading') {
       const shape = gradientShape(item, owner, doc.objects, at, clip, id);
@@ -124,6 +159,94 @@ export async function collectPage(doc: PDFDocumentData, index: number): Promise<
     }
   }
   return model;
+}
+
+/** The bundled Hindi font in the size at which its words are as long as those of the PDF's font. */
+async function matchHindi(fonts: Set<WordFont>, runs: TextRun[], fontOf: (r: TextRun) => WordFont): Promise<void> {
+  for (const font of fonts) {
+    await loadFallbackFonts(null, { bold: font.bold, italic: false }, '\u0905');
+    const face = getFallbackFace('devanagari', font.bold, false);
+    if (!face) continue;
+    let [have, want] = [0, 0];
+    for (const r of runs.filter(x => fontOf(x) === font && /[\u0900-\u097f]/.test(x.text)).slice(0, 400)) {
+      const shaped = shapeText(face, r.text.trim());
+      const inked = r.glyphs.filter(g => !g.virtual && (g.unicode.trim() || g.actualText));
+      if (!shaped || inked.length === 0) continue;
+      const last = inked[inked.length - 1].tRm;
+      const size = visualFontSize(r);
+      want += (last.e - inked[0].tRm.e) / size + inked[inked.length - 1].textSpaceWidth;
+      have += shaped.reduce((n, g) => n + g.advance, 0);
+    }
+    if (have > 1 && want / have > 0.75 && want / have < 1.25) font.zoom = want / have;
+  }
+}
+
+/** A second, unseen copy of text that is on the page anyway. A scan's own is all there is, so it stays. */
+function dropCovered(runs: TextRun[]): void {
+  const seen = runs.filter(r => !r.invisible);
+  if (seen.length === 0) return;
+  for (let i = runs.length - 1; i >= 0; i--) {
+    const r = runs[i];
+    if (!r.invisible) continue;
+    const size = visualFontSize(r);
+    const y = r.glyphs[0].tRm.f;
+    const under = seen.filter(o => Math.abs(o.glyphs[0].tRm.f - y) < size * 0.6 && o.x < r.x + r.width && o.x + o.width > r.x)
+      .reduce((n, o) => n + Math.min(o.x + o.width, r.x + r.width) - Math.max(o.x, r.x), 0);
+    if (under > r.width * 0.4) runs.splice(i, 1);
+  }
+}
+
+/** Letters cut off by the edge of the box they are in don't show. */
+function clipRun(r: TextRun): TextRun {
+  if (!r.clipPaths?.length || r.glyphs.length === 0) return r;
+  const [x0, y0, x1, y1] = clipBounds(r.clipPaths, (x, y) => [x, y]);
+  const shown = (g: GlyphPosition) => {
+    const [x, y] = [g.tRm.e + (g.tRm.a * g.textSpaceWidth) / 2 + g.tRm.c * 0.3, g.tRm.f + (g.tRm.b * g.textSpaceWidth) / 2 + g.tRm.d * 0.3];
+    return x > x0 - 0.5 && x < x1 + 0.5 && y > y0 - 0.5 && y < y1 + 0.5;
+  };
+  const glyphs = r.glyphs.filter(shown);
+  if (glyphs.length === r.glyphs.length || r.glyphs.some(g => g.actualText)) return r;
+  if (glyphs.length === 0) return { ...r, glyphs };
+  const last = glyphs[glyphs.length - 1];
+  return { ...r, glyphs, text: glyphs.map(g => g.unicode).join(''), x: glyphs[0].tRm.e, width: Math.abs(last.tRm.e - glyphs[0].tRm.e) + last.width };
+}
+
+/** Spaces under a code of their own, which otherwise read as nothing at all. */
+function realSpaces(r: TextRun, font: FontData): TextRun {
+  const named = readable(font) || !font.fontBytes;
+  /** A letter without a name, under a code that would pass for a space or a line end. */
+  const nameless = (g: GlyphPosition) => !named && /^[\u0000-\u001f\u007f-\u009f]$/.test(g.unicode) && !g.actualText;
+  const odd = (g: GlyphPosition) => /^[\u0000-\u001f\u007f-\u009f\ufffd]?$/.test(g.unicode) && !g.virtual && !g.actualText && isBlank(font, g.charCode);
+  if (!r.glyphs.some(g => odd(g) || nameless(g))) return r;
+  const joined = r.glyphs.map(g => g.unicode).join('') === r.text;
+  const glyphs = r.glyphs.map(g => (odd(g) ? { ...g, unicode: ' ' } : nameless(g) ? { ...g, unicode: String.fromCharCode(0xe000 + g.charCode) } : g));
+  return { ...r, glyphs, text: joined ? glyphs.map(g => g.unicode).join('') : r.text };
+}
+
+/** Bold made by drawing the same letters twice, a hair apart: keep one, and say which are bold. */
+function dropDoubles(runs: TextRun[]): TextRun[] {
+  const seen = new Map<string, Array<{ x: number; y: number; em: number; run: TextRun }>>();
+  const heavy: TextRun[] = [];
+  for (let i = 0; i < runs.length; i++) {
+    const run = runs[i];
+    const inked = run.glyphs.filter(g => !g.virtual && g.unicode.trim());
+    if (inked.length === 0) continue;
+    const at = inked.map(g => ({ g, em: Math.hypot(g.tRm.a, g.tRm.b) || 1, key: `${g.charCode}/${run.fontName}/${Math.round(g.tRm.f / 4)}` }));
+    let twin: TextRun | null = null;
+    const twins = at.filter(({ g, em, key }) => {
+      const near = [key, key.replace(/-?\d+$/, n => String(+n - 1)), key.replace(/-?\d+$/, n => String(+n + 1))].flatMap(k => seen.get(k) ?? [])
+        .find(o => Math.abs(o.x - g.tRm.e) < em * 0.07 && Math.abs(o.y - g.tRm.f) < em * 0.07 && Math.abs(o.em - em) < em * 0.02);
+      if (near) twin = near.run;
+      return near;
+    });
+    if (twin && twins.length >= at.length * 0.8) {
+      heavy.push(twin);
+      runs.splice(i--, 1);
+      continue;
+    }
+    for (const { g, em, key } of at) seen.set(key, [...(seen.get(key) ?? []), { x: g.tRm.e, y: g.tRm.f, em, run }]);
+  }
+  return heavy;
 }
 
 interface Outer { clips: ClipPathNode[]; matrix: M }
@@ -217,23 +340,35 @@ const SYMBOLS: Record<string, string> = {
   '\uf0b7': '•', '\uf0a7': '▪', '\uf0d8': '➢', '\uf0fc': '✓', '\uf076': '❖', '\uf0e0': '→', '\uf06f': '○', '\uf0a8': '□', '\uf0fe': '☑', '\u00ad': '-',
 };
 
-function cleanText(t: string): string {
+function cleanText(t: string, own = false): string {
+  // A font that goes along keeps its icons.
+  if (own && /^[\ue000-\uf8ff]$/.test(t)) return t;
   // Codes WinAnsi leaves open are bullets by definition.
   return t.replace(/[\u007f\u0081\u008d\u008f\u0090\u009d]/g, '•').replace(/[\ufb00-\ufb06]/g, c => LIGATURES[c]).replace(/[\uf000-\uf0ff\u00ad]/g, c => SYMBOLS[c] ?? '•')
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/g, '').replace(/[\u00a0\t\r\n]/g, ' ');
 }
 
-function styleOf(r: TextRun, font: WordFont): CharStyle {
+/** How much narrower or wider than its height the text is set. */
+function squeeze(r: TextRun): number {
+  const { a, b, c, d } = r.glyphs[0]?.tRm ?? { a: 1, b: 0, c: 0, d: 1 };
+  const ratio = Math.hypot(a, b) / (Math.hypot(c, d) || 1);
+  return ratio > 0.3 && ratio < 3 ? Math.round(ratio * 100) / 100 : 1;
+}
+
+function styleOf(r: TextRun & { heavy?: boolean }, font: WordFont): CharStyle {
+  const stretch = squeeze(r) * (font.stretch ?? 1);
   return {
     font: font.name,
-    size: Math.round(visualFontSize(r) * 2) / 2,
-    bold: font.bold,
+    size: Math.round(visualFontSize(r) * (font.zoom ?? 1) * 2) / 2,
+    bold: font.bold || !!r.heavy,
     italic: font.italic,
+    ...(r.heavy ? { heavy: true } : {}),
     color: blendOnWhite(hex(r.fillColor), r.fillAlpha),
+    ...(stretch > 1.02 || stretch < 0.98 ? { stretch } : {}),
     ...(r.isUnderline ? { underline: true } : {}),
     ...(r.invisible ? { hidden: true } : {}),
     ...(font.substituted && font.metrics ? { fit: font } : {}),
-    ...(font.metrics ? { face: font } : {}),
+    ...(font.metrics || font.widths ? { face: font } : {}),
   };
 }
 
@@ -267,8 +402,18 @@ function wholeSyllables(runs: TextRun[]): TextRun[] {
   return out;
 }
 
-function runChars(r: TextRun, text: string, font: WordFont, baseline: number, height: number): Char[] {
+/** The bold cut of a font, for text that is only drawn bold: its letters are wider. */
+const bolds = new WeakMap<WordFont, WordFont>();
+function boldOf(font: WordFont): WordFont {
+  let bold = bolds.get(font);
+  if (!bold) bolds.set(font, bold = { ...font, bold: true, substituted: true });
+  return bold;
+}
+
+function runChars(r: TextRun & { heavy?: boolean }, text: string, own: WordFont, baseline: number, height: number): Char[] {
+  const font = r.heavy && own.metrics && !own.bold ? boldOf(own) : own;
   const style = styleOf(r, font);
+  if (font.pick) for (const g of r.glyphs) if (g.unicode && !g.virtual && !g.actualText) font.pick(g.charCode, cleanText(g.unicode, true));
   if (r.glyphs.map(g => g.unicode).join('') !== text) return spreadChars(text, [r], r.x, r.x + r.width, () => font);
   const rise = baseline - (height - r.glyphs[0].tRm.f);
   if (Math.abs(rise) > style.size * 0.12) style.rise = rise;
@@ -299,7 +444,7 @@ function runChars(r: TextRun, text: string, font: WordFont, baseline: number, he
       let w = 0;
       for (const ch of letters) w += wordCharWidth(font, ch) ?? NaN;
       if (!letters.trim() || !Number.isFinite(w)) continue;
-      diff += g.textSpaceWidth * Math.hypot(g.tRm.a, g.tRm.b) - w * style.size;
+      diff += g.textSpaceWidth * Math.hypot(g.tRm.a, g.tRm.b) - w * style.size * squeeze(r);
       n += letters.length;
     }
     if (n > 0) spacing += diff / n;
@@ -308,10 +453,27 @@ function runChars(r: TextRun, text: string, font: WordFont, baseline: number, he
   if (spacing !== 0 && Math.abs(spacing) < style.size * 0.7) style.spacing = spacing;
 
   const out: Char[] = [];
+  const cuts = new Map<WordFont, CharStyle>([[font, style]]);
   for (let i = 0; i < r.glyphs.length; i++) {
     let g = r.glyphs[i];
-    const w = g.textSpaceWidth * Math.hypot(g.tRm.a, g.tRm.b);
-    const t = cleanText(g.unicode);
+    const em = Math.hypot(g.tRm.a, g.tRm.b);
+    const w = g.textSpaceWidth * em;
+    let t = cleanText(g.unicode, !!font.pick);
+    let look = style;
+    if (font.pick && !g.virtual && !(g.actualText && !g.unicode)) {
+      // Unnamed letters can sit on codes that would be tabs or line ends.
+      const picked = font.pick(g.charCode, /^[\u0000-\u001f]$/.test(g.unicode) ? '' : t);
+      t = picked.text;
+      if (picked.word !== font) {
+        if (!cuts.has(picked.word)) cuts.set(picked.word, { ...style, face: picked.word });
+        look = cuts.get(picked.word)!;
+      }
+    }
+    if (font.gap && t === ' ') {
+      const n = r.glyphs[i + 1];
+      const p = r.glyphs[i - 1];
+      if (n && p && em > 0) font.gap((n.tRm.e - p.tRm.e - p.textSpaceWidth * em) / em);
+    }
     // Blank glyphs continue the cluster before them.
     const before = out[out.length - 1];
     // A letter whose width the engine doesn't know leaves a "gap": part or all of that gap is the letter.
@@ -322,7 +484,7 @@ function runChars(r: TextRun, text: string, font: WordFont, baseline: number, he
       g = { ...g, tRm: { ...g.tRm, e: before.x1 } };
     }
     if (!t) { if (out.length) out[out.length - 1].x1 = Math.max(out[out.length - 1].x1, g.tRm.e + w); continue; }
-    out.push({ t, x0: g.tRm.e, x1: g.tRm.e + w, style });
+    out.push({ t, x0: g.tRm.e, x1: g.tRm.e + w, style: look });
   }
   return out;
 }
@@ -569,6 +731,24 @@ function readPath(item: PathItem, point: (x: number, y: number) => [number, numb
   } else model.shapes.push(shape);
 }
 
+/** An area painted with a pattern, such as a picture in a round frame: Word gets it as a picture. */
+async function patternPicture(
+  item: PathItem, matrix: M, height: number, page: PDFPageInfo, doc: PDFDocumentData, clip: Bounds, id: number,
+): Promise<Picture | null> {
+  // Only for upright pages and forms: the pixels aren't turned.
+  if (Math.abs(matrix.b) + Math.abs(matrix.c) > 1e-6 || matrix.a <= 0 || matrix.d <= 0) return null;
+  const at = (x: number, y: number): [number, number] => [x * matrix.a + matrix.e, height - (y * matrix.d + matrix.f)];
+  const [x0, y1] = at(item.x, item.y);
+  const [x1, y0] = at(item.x + item.width, item.y + item.height);
+  const [left, top, right, bottom] = intersect([[x0, y0, x1, y1]], clip);
+  if (right - left < 1 || bottom - top < 1) return null;
+  const box = { x: (left - matrix.e) / matrix.a, y: (height - bottom - matrix.f) / matrix.d, width: (right - left) / matrix.a, height: (bottom - top) / matrix.d };
+  const pixels = await rasterize([item], page, doc.objects, box, Math.min(3, 2400 / Math.max(box.width, box.height)));
+  if (!pixels) return null;
+  const media = { bytes: encodePng(pixels.data, pixels.width, pixels.height), ext: 'png' as const, key: `pattern${page.index}/${id}/${left}/${top}` };
+  return { kind: 'picture', x: left, y: top, w: right - left, h: bottom - top, rotation: 0, flipH: false, flipV: false, media, behind: false, id };
+}
+
 const overlap = (a: Shape, b: Shape) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
 
 async function readImage(
@@ -627,7 +807,7 @@ function drawnBullets(model: PageModel): void {
     const row = model.rows.find(r => w > r.size * 0.12 && w < r.size * 0.55 && mid < r.baseline - r.size * 0.1 && mid > r.baseline - r.size * 0.6
       && r.x0 > x + w && r.x0 - x - w < r.size * 2);
     if (!row || !row.chars.length) return false;
-    const style: CharStyle = { font: row.chars[0].style.font, size: row.size, bold: false, italic: false, color };
+    const style: CharStyle = { font: 'Arial', size: row.size, bold: false, italic: false, color };
     const i = model.rows.indexOf(row);
     model.rows[i] = makeRow([{ t: mark, x0: x, x1: x + w, style }, ...row.chars], row.baseline);
     return true;
