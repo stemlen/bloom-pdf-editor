@@ -8,6 +8,10 @@ export interface CharStyle {
   size: number;
   bold: boolean;
   italic: boolean;
+  /** Letters set narrower or wider than the font has them. */
+  stretch?: number;
+  /** Bold by being drawn twice, not by its font. */
+  heavy?: boolean;
   /** RRGGBB */
   color: string;
   underline?: boolean;

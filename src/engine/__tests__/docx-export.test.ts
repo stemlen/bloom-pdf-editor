@@ -13,7 +13,7 @@ import { jpegComponents } from '../render/image-decoder';
 
 // The app loads these from the site.
 const FONTS = path.join(process.cwd(), 'public/fonts');
-for (const f of readdirSync(FONTS).filter(n => /^(sans|serif|mono).*\.ttf$/.test(n))) registerFallbackFace(f.slice(0, -4), new Uint8Array(readFileSync(path.join(FONTS, f))));
+for (const f of readdirSync(FONTS).filter(n => /^(sans|serif|mono|devanagari).*\.ttf$/.test(n))) registerFallbackFace(f.slice(0, -4), new Uint8Array(readFileSync(path.join(FONTS, f))));
 
 /** A PDF whose pages have the given content; fonts F1 (Helvetica), F2 (bold), F3 (Times). */
 function makePdf(contents: string[], page = '', extra: string[] = []): Uint8Array {
@@ -279,11 +279,11 @@ describe('Word export images', () => {
     expect(xml).not.toContain('<w:tab/>');
   });
 
-  it('writes the Hindi font the PDF names, and what to use where it is missing', async () => {
+  it('sends a complete Hindi font along where the PDF uses one computers lack', async () => {
     const { xml, read } = await convert(fixture('hindi-letter.pdf'));
     const name = /<w:rFonts w:ascii="([^"]+)"[^>]*\/>(?:(?!<w:t).)*<w:t[^>]*>[^<]*[\u0900-\u097f]/.exec(xml)?.[1];
     expect(name).toBeTruthy();
-    expect(await read('word/fontTable.xml')).toMatch(new RegExp(`<w:font w:name="${name}"><w:altName`));
+    expect(await read('word/fontTable.xml')).toMatch(new RegExp(`<w:font w:name="${name}"><w:embedRegular r:id="rId\\d+" w:fontKey="\\{[0-9A-F-]{36}\\}"/>`));
   });
 
   it('keeps two centred title lines apart', async () => {

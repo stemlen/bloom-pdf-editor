@@ -34,7 +34,6 @@ import {
   symbolCharToUnicode,
   unicodeFromGlyphId,
   zapfDingbatsCharToUnicode,
-  ZAPF_DINGBATS_GLYPH_TO_UNICODE,
 } from '../fonts/dingbat-encodings';
 import { parseTTF, isTrueTypeFontData } from '../fonts/truetype-parser';
 import { glyphNameToUnicode as knownGlyphName } from '../fonts/font-parser';
@@ -194,6 +193,8 @@ export interface TextRun {
   clipPaths: ClipPathNode[];
   /** Text render mode 3/7: not painted (the hidden text layer of an OCRed scan). */
   invisible?: boolean;
+  /** Letters filled and outlined in one colour: how many programs make bold. */
+  outlined?: boolean;
 }
 
 export interface GlyphPosition {
@@ -475,7 +476,6 @@ const GLYPH_NAME_TO_UNICODE: Record<string, string> = {
 function glyphNameToUnicode(name: string): string {
   // Direct lookup
   if (GLYPH_NAME_TO_UNICODE[name]) return GLYPH_NAME_TO_UNICODE[name];
-  if (ZAPF_DINGBATS_GLYPH_TO_UNICODE[name]) return ZAPF_DINGBATS_GLYPH_TO_UNICODE[name];
   // Greek, maths and uniXXXX names
   return knownGlyphName(name) ?? '';
 }
@@ -1549,6 +1549,7 @@ function showTextString(
       softMask: gs.softMask,
       clipPaths: [...gs.clipPaths],
       ...(gs.textRenderMode === 3 || gs.textRenderMode === 7 ? { invisible: true } : {}),
+      ...(gs.textRenderMode === 2 && gs.strokeColor?.join() === gs.fillColor.join() ? { outlined: true } : {}),
     },
     newTextMatrix: textMatrix,
   };
@@ -1782,8 +1783,9 @@ function parseFontDict(
 
   if (isComposite) {
     // Type0 font — look at descendant CIDFont
-    const descFonts = dict.getArray('DescendantFonts');
-    if (descFonts && descFonts.length > 0) {
+    const descFontsRef = dict.get('DescendantFonts');
+    const descFonts = descFontsRef ? resolveRef(descFontsRef, objects) : undefined;
+    if (descFonts instanceof PDFArray && descFonts.length > 0) {
       const cidFontRef = descFonts.get(0)!;
       const cidFont = resolveRef(cidFontRef, objects);
       if (cidFont instanceof PDFDict) {
@@ -1793,7 +1795,7 @@ function parseFontDict(
         const wArray = cidFont.get('W');
         const resolvedW = wArray ? resolveRef(wArray, objects) : undefined;
         if (resolvedW instanceof PDFArray) {
-          parseCIDWidths(resolvedW, widths);
+          parseCIDWidths(resolvedW, widths, objects);
         }
       }
     }
@@ -1837,6 +1839,9 @@ function parseFontDict(
       // Widths present but no MissingWidth — use mid-range fallback for holes
       defaultWidth = 600;
     }
+    // Type 3 fonts measure in units of their own.
+    const unit = subtype === 'Type3' ? Math.abs(dict.getArray('FontMatrix')?.asNumbers()[0] ?? 0) * 1000 : 0;
+    if (unit && Math.abs(unit - 1) > 1e-6) for (const [code, w] of widths) widths.set(code, w * unit);
   }
 
   // Parse ToUnicode CMap
@@ -1989,13 +1994,15 @@ function buildCidToUnicodeFromEmbeddedFont(
  *   cidFirst [w1 w2 w3 ...] — consecutive widths starting at cidFirst
  *   cidFirst cidLast w       — same width for range
  */
-function parseCIDWidths(wArray: PDFArray, widths: Map<number, number>): void {
+function parseCIDWidths(wArray: PDFArray, widths: Map<number, number>, objects: Map<string, PDFObject>): void {
   let i = 0;
   while (i < wArray.length) {
     const first = wArray.get(i);
     if (!(first instanceof PDFNumber)) { i++; continue; }
 
-    const second = wArray.get(i + 1);
+    // The list of widths can be an object of its own.
+    const next = wArray.get(i + 1);
+    const second = next instanceof PDFRef ? resolveRef(next, objects) : next;
     if (second instanceof PDFArray) {
       // cidFirst [w1 w2 ...]
       const cid = first.value;

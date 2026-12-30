@@ -53,6 +53,7 @@ export function runProps(s: CharStyle, d: Defaults, sample = ''): string {
   if (s.strike) x += '<w:strike/>';
   if (s.color !== '000000') x += `<w:color w:val="${s.color}"/>`;
   if (s.spacing) x += `<w:spacing w:val="${tw(s.spacing)}"/>`;
+  if (s.stretch) x += `<w:w w:val="${Math.max(1, Math.min(600, Math.round(s.stretch * 100)))}"/>`;
   if (s.rise) x += `<w:position w:val="${Math.round(s.rise * 2)}"/>`;
   const half = Math.max(2, Math.round(s.size * 2));
   if (s.size !== d.size || complex) x += `<w:sz w:val="${half}"/><w:szCs w:val="${half}"/>`;

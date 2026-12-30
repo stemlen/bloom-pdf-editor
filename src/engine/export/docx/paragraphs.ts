@@ -63,7 +63,11 @@ export function toParas(rows: Row[], box: Box, options: {
     i += group.length;
   }
   const edge = justifiedEdge(groups);
-  return groups.map(g => buildPara(g, box, { edge, ...options }));
+  // Lines of a cell that start or end at the same place are set to that side together.
+  const firsts = groups.map(g => g[0]);
+  const shared = (at: (r: Row) => number) => firsts.length > 1 && firsts.every(r => near(at(r), at(firsts[0]), 1));
+  const together: Align | undefined = !options.cell || options.align ? undefined : shared(r => r.x0) ? 'left' : shared(r => r.x1) ? 'right' : undefined;
+  return groups.map(g => buildPara(g, box, { edge, ...(together && g.length === 1 ? { align: together } : {}), ...options }));
 }
 
 /** Where full lines end when the text is justified: ragged lines don't stop at the same place again and again. */
@@ -168,7 +172,9 @@ export function buildPara(group: Row[], box: Box, options: Parameters<typeof toP
   const first = group[0];
   const last = group[group.length - 1];
   const marker = markerOf(first);
-  const align = marker ? (group.length > 1 && alignOf(group, box, options) === 'both' ? 'both' : 'left') : alignOf(group, box, options);
+  // Pieces with a jump between them hang on tab stops, which count from the left.
+  const apart = group.length === 1 && first.pieces.length > 1;
+  const align = apart ? 'left' : marker ? (group.length > 1 && alignOf(group, box, options) === 'both' ? 'both' : 'left') : alignOf(group, box, options);
   const size = mainSize(group.flatMap(r => r.chars));
   const para: Para = {
     kind: 'para', inlines: [], align, indLeft: 0, indRight: 0, firstLine: 0, tabs: [],
@@ -254,7 +260,7 @@ function pushText(out: Inline[], text: string, style: CharStyle): void {
   else out.push({ text, style });
 }
 
-const KEYS = ['font', 'size', 'bold', 'italic', 'color', 'underline', 'strike', 'shade', 'link', 'spacing', 'hidden'] as const;
+const KEYS = ['font', 'size', 'bold', 'italic', 'color', 'underline', 'strike', 'shade', 'link', 'spacing', 'hidden', 'stretch'] as const;
 export function sameStyle(a: CharStyle, b: CharStyle): boolean {
   if (a === b) return true;
   return KEYS.every(k => (k === 'spacing' ? near(a.spacing ?? 0, b.spacing ?? 0, 0.076) : a[k] === b[k])) && near(a.rise ?? 0, b.rise ?? 0, 0.3);
@@ -295,20 +301,32 @@ function addInlines(para: Para, chars: Char[], box: Box, alone: boolean): void {
       const stop: TabStop = i === runs.length - 1 && Math.abs(box.right - end) < Math.max(3, size * 0.5)
         ? { pos: end - box.left, align: 'right' }
         : { pos: part[0].x0 - box.left, align: 'left' };
-      if (alone) para.tabs.push(stop);
-      para.inlines.push({ tab: true, style: part[0].style });
+      if (alone) {
+        para.tabs.push(stop);
+        para.inlines.push({ tab: true, style: part[0].style });
+      } else {
+        // In running text a wide gap ("Keywords   Design") is one wide space.
+        const { style } = part[0];
+        const before = runs[i - 1].filter(c => c.t.trim());
+        const gap = part[0].x0 - (before[before.length - 1]?.x1 ?? part[0].x0);
+        const face = style.fit ?? style.face;
+        const own = ((face && wordCharWidth(face, ' ')) ?? 0.25) * style.size;
+        para.inlines.push({ text: ' ', style: { ...style, underline: undefined, spacing: Math.round((gap - own) * 20) / 20 } });
+      }
     }
     for (const c of part) pushText(para.inlines, c.t, c.style);
   });
 }
 
 /** Width a line takes in Word before any stretching; spaces at the font's own width. */
-function naturalWidth(chars: Char[], spacing?: number): number {
+export function naturalWidth(chars: Char[], spacing?: number): number {
   let w = 0;
   for (const c of chars) {
     const { size } = c.style;
     const fit = c.style.fit ?? c.style.face;
-    if (fit) for (const ch of c.t) w += (wordCharWidth(fit, ch) ?? (c.x1 - c.x0) / size) * size + (spacing ?? c.style.spacing ?? 0);
+    // What the font itself is narrowed by is in its widths already.
+    const set = (c.style.stretch ?? 1) / (fit?.stretch ?? 1);
+    if (fit) for (const ch of c.t) w += (wordCharWidth(fit, ch) ?? (c.x1 - c.x0) / size / set) * set * size + (spacing ?? c.style.spacing ?? 0);
     else if (c.t === ' ') w += Math.max(size * 0.2, Math.min(c.x1 - c.x0, size * 0.32));
     else w += c.x1 - c.x0 + (c.style.spacing ?? 0);
   }

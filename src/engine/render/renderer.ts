@@ -475,6 +475,21 @@ function drawWithSoftMask(
 
 // ─── Drawing a list of items ────────────────────────────────────────────────
 
+/** A few things of a page on their own, as pixels. `box` is in page units; null where there is no canvas. */
+export async function rasterize(
+  items: DisplayItem[], page: PDFPageInfo, objects: Map<string, PDFObject>, box: Box, scale: number,
+): Promise<ImageData | null> {
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(box.width * scale));
+  canvas.height = Math.max(1, Math.round(box.height * scale));
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.setTransform(scale, 0, 0, -scale, -box.x * scale, (box.y + box.height) * scale);
+  await drawItems(ctx, items, page, objects, new Map(), { scale });
+  return ctx.getImageData(0, 0, canvas.width, canvas.height);
+}
+
 async function drawItems(
   ctx: CanvasRenderingContext2D,
   items: DisplayItem[],

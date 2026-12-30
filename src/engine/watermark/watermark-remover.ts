@@ -29,7 +29,7 @@ import {
   PDFStream,
   type PDFPageInfo,
 } from '../types';
-import { getPageContentBytes } from '../parser/parser';
+import { getPageContentBytes, resolveRef } from '../parser/parser';
 import { listOwnWatermarks, withoutOwnWatermarks } from './own-watermarks';
 import { removePatternWatermarks } from './pattern-watermarks';
 import { detectWatermarks, type DetectedWatermark } from './watermark-detector';
@@ -335,15 +335,10 @@ function removeContentStreamWatermarks(
   }
 
   // Collect all content stream refs
-  const contentRefs: PDFRef[] = [];
-  if (contents instanceof PDFRef) {
-    contentRefs.push(contents);
-  } else if (contents instanceof PDFArray) {
-    for (let i = 0; i < contents.length; i++) {
-      const item = contents.get(i);
-      if (item instanceof PDFRef) contentRefs.push(item);
-    }
-  }
+  const listed = contents instanceof PDFRef ? resolveRef(contents, objects) : contents;
+  const contentRefs: PDFRef[] = listed instanceof PDFArray
+    ? listed.items.filter((item): item is PDFRef => item instanceof PDFRef)
+    : contents instanceof PDFRef ? [contents] : [];
 
   if (contentRefs.length === 0) {
     for (const det of detections) {

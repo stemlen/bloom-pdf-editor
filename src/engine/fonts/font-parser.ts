@@ -34,7 +34,6 @@ import {
   symbolCharToUnicode,
   unicodeFromGlyphId,
   zapfDingbatsCharToUnicode,
-  ZAPF_DINGBATS_GLYPH_TO_UNICODE,
 } from './dingbat-encodings';
 import { INDIC_FONT_FALLBACKS, isLegacyIndicFont } from './indic-normalizer';
 
@@ -207,6 +206,9 @@ export function loadFont(
     const matrixArr = dict.getArray('FontMatrix');
     if (matrixArr) {
       fontData.fontMatrix = matrixArr.asNumbers();
+      // Widths in units of its own, unlike other fonts.
+      const unit = Math.abs(fontData.fontMatrix[0]) * 1000;
+      if (unit && Math.abs(unit - 1) > 1e-6) for (const [code, w] of fontData.widths) fontData.widths.set(code, w * unit);
     }
     const charProcsDictRef = dict.get('CharProcs');
     const charProcsDict = charProcsDictRef ? resolveRef(charProcsDictRef, objects) : undefined;
@@ -806,7 +808,6 @@ const GLYPH_NAMES: Record<string, string> = {
  */
 export function glyphNameToUnicode(name: string): string | null {
   if (Object.hasOwn(GLYPH_NAMES, name)) return GLYPH_NAMES[name];
-  if (ZAPF_DINGBATS_GLYPH_TO_UNICODE[name]) return ZAPF_DINGBATS_GLYPH_TO_UNICODE[name];
   const coded = /^(?:uni([0-9A-F]{4})|u([0-9A-F]{4,6}))$/.exec(name);
   const cp = coded ? parseInt(coded[1] ?? coded[2], 16) : 0;
   return cp >= 0x20 && cp <= 0x10ffff ? String.fromCodePoint(cp) : null;

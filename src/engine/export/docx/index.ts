@@ -8,6 +8,7 @@
 
 import type { PDFDocumentData } from '../../types';
 import { collectPage, makeRow } from './collect';
+import { FontBook, type EmbeddedFont } from './embed';
 import { otherName } from './fonts';
 import { boxedLabels, dashedLines, drawnFrames, picturesInCells } from './labels';
 import { layoutPage } from './layout';
@@ -15,6 +16,7 @@ import type {
   Align, Block, Box, Drawing, ListInfo, Media, PageModel, Para, Picture, Region, Row, Shape, Table,
 } from './model';
 import { buildPara, toParas } from './paragraphs';
+import { copyOf, placedPage, strain, type PlacedBox } from './place';
 import { extractRepeats, type Repeats, type Running } from './repeats';
 import { ruledTables } from './tables';
 import {
@@ -42,11 +44,20 @@ const ASCENT = 0.8;
 export async function exportDocx(doc: PDFDocumentData, options: DocxOptions = {}): Promise<Uint8Array> {
   const wanted = options.pages?.length ? options.pages.filter(p => p >= 0 && p < doc.pages.length) : doc.pages.map((_, i) => i);
   const models: PageModel[] = [];
+  const book = new FontBook();
   for (const [n, index] of wanted.entries()) {
-    models.push(await collectPage(doc, index));
+    models.push(await collectPage(doc, index, book));
     await options.onPage?.(n + 1, wanted.length);
   }
-  return writeDocx(models, options.title ?? '');
+  const fonts = book.finish();
+  // Only now is it known what each font is called.
+  for (const m of models) {
+    for (const c of [...m.rows, ...m.sideTexts].flatMap(r => r.chars)) {
+      const { face } = c.style;
+      if (face?.widths) Object.assign(c.style, { font: face.name, bold: face.bold || !!c.style.heavy, italic: face.italic });
+    }
+  }
+  return writeDocx(models, options.title ?? '', fonts);
 }
 
 interface Margins { left: number; right: number; top: number; bottom: number; header: number; footer: number }
@@ -54,7 +65,7 @@ interface Margins { left: number; right: number; top: number; bottom: number; he
 /** One paragraph or table to write; spacing and extras can still change. */
 type Node = { kind: 'p'; para: Para | null; extras: ParaExtras; content?: string } | { kind: 'raw'; xml: string };
 
-function writeDocx(models: PageModel[], title: string): Uint8Array {
+function writeDocx(models: PageModel[], title: string, fonts: EmbeddedFont[]): Uint8Array {
   const repeats = extractRepeats(models);
   const defaults = bodyStyle(models);
   const media = new Map<string, { path: string; media: Media }>();
@@ -74,14 +85,23 @@ function writeDocx(models: PageModel[], title: string): Uint8Array {
 
   // ── Lay out every page ──
   const margins = pageMargins(models, repeats);
+  const placed = new Map<number, PlacedBox[]>();
   const laid = models.map((model, i) => {
     const m = margins[i];
     const box = { left: m.left, right: model.width - m.right };
+    const whole = copyOf(model);
     const tables = ruledTables(model);
     picturesInCells(model, tables.map(t => t.table));
     boxedLabels(model);
     const regions = layoutPage(model, tables, box);
     openLastRow(model, regions, model.height - m.bottom);
+    const { off, end } = strain(regions, m.top, fitLine);
+    if (off > 0.03 || end > model.height - m.bottom + 1.5) {
+      const page = placedPage(whole, fitLine);
+      Object.assign(model, page.model);
+      placed.set(i, page.boxes);
+      return [{ columns: [{ box, blocks: [] }], top: m.top, bottom: m.top }];
+    }
     if (regions.length === 0) regions.push({ columns: [{ box, blocks: [] }], top: m.top, bottom: m.top });
     return regions;
   });
@@ -153,13 +173,13 @@ function writeDocx(models: PageModel[], title: string): Uint8Array {
         if (c > 0) nodes.push({ kind: 'p', para: null, extras: { before: 0, after: 0, line: 1 }, content: '<w:r><w:br w:type="column"/></w:r>' });
         const end = writeBlocks(column.blocks, column.box, c > 0 ? cursor + 1 : cursor, nodes, ctx, lists, breakPage,
           region.columns.length > 1 ? nodes.length : from);
-        breakPage = false;
+        if (column.blocks.length > 0) breakPage = false;
         lowest = Math.max(lowest, end);
       });
       cursor = lowest;
     });
     // Everything placed freely hangs on the page's first paragraph.
-    const drawings = freeDrawings(model);
+    const drawings: Drawing[] = [...freeDrawings(model), ...(placed.get(page) ?? [])];
     if (nodes.length === from) nodes.push(spacer(1, breakPage));
     const host = nodes.slice(from).find((n): n is Extract<Node, { kind: 'p' }> => n.kind === 'p');
     if (drawings.length === 0) return;
@@ -183,10 +203,18 @@ function writeDocx(models: PageModel[], title: string): Uint8Array {
 
   const override = (part: string, type: string) => `<Override PartName="${part}" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.${type}+xml"/>`;
   const types = `${HEAD}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>`
-    + '<Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Default Extension="jpeg" ContentType="image/jpeg"/>'
+    + '<Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Default Extension="jpeg" ContentType="image/jpeg"/><Default Extension="odttf" ContentType="application/vnd.openxmlformats-officedocument.obfuscatedFont"/>'
     + override('/word/document.xml', 'document.main') + override('/word/styles.xml', 'styles') + override('/word/settings.xml', 'settings') + override('/word/fontTable.xml', 'fontTable')
     + (lists.used ? override('/word/numbering.xml', 'numbering') : '') + parts.map(p => override(`/word/${p.name}`, p.type)).join('')
     + '<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/></Types>';
+  // Only fonts some text ended up in.
+  const used = [documentXml, ...parts.map(p => p.xml), lists.toXml(), stylesXml(defaults)].join('');
+  const carried = fonts.filter(f => used.includes(`"${esc(f.name)}"`));
+  const fontRels = new Relations();
+  const fontFiles = carried.flatMap(f => f.files.map((file) => {
+    const name = `fonts/font${fontRels.entries.length + 1}.odttf`;
+    return { ...file, font: f.name, name, rel: fontRels.add('font', name) };
+  }));
   const rootRels = `${HEAD}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>`
     + '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/></Relationships>';
   return zip([
@@ -196,8 +224,10 @@ function writeDocx(models: PageModel[], title: string): Uint8Array {
     { name: 'word/document.xml', data: documentXml },
     { name: 'word/_rels/document.xml.rels', data: ctx.rels.toXml() },
     { name: 'word/styles.xml', data: stylesXml(defaults) },
-    { name: 'word/settings.xml', data: SETTINGS },
-    { name: 'word/fontTable.xml', data: fontTableXml(documentXml, defaults) },
+    { name: 'word/settings.xml', data: settingsXml(fontFiles.length > 0) },
+    { name: 'word/fontTable.xml', data: fontTableXml(used, defaults, fontFiles) },
+    ...(fontFiles.length ? [{ name: 'word/_rels/fontTable.xml.rels', data: fontRels.toXml() }] : []),
+    ...fontFiles.map(f => ({ name: `word/${f.name}`, data: f.data })),
     ...(lists.used ? [{ name: 'word/numbering.xml', data: lists.toXml() }] : []),
     ...parts.flatMap(p => [
       { name: `word/${p.name}`, data: p.xml },
@@ -246,7 +276,9 @@ function fitLine(p: Para, cursor: number, bottom = Infinity): { line: number; be
   // In the steps Word stores, or a page of paragraphs drifts by all the rounding.
   const step = (v: number) => tw(v) / 20;
   const line = step(lineOf(p, cursor, bottom));
-  return { line, before: Math.max(0, step(p.first - ASCENT * line - cursor)) };
+  // Rows of a table grow with their text: a hair in each of them moves everything below.
+  const room = Number.isFinite(bottom) ? Math.max(0, Math.floor((bottom - cursor - line * p.lines) * 20 - 1) / 20) : Infinity;
+  return { line, before: Math.max(0, Math.min(room, step(p.first - ASCENT * line - cursor))) };
 }
 
 function lineOf(p: Para, cursor: number, bottom: number): number {
@@ -301,6 +333,9 @@ function writeBlocks(
 /** Paragraphs of a shape's own text, measured from its top. */
 function boxText(d: Drawing, ctx: PartContext, lists: Numbering): string {
   if (d.kind !== 'shape' || !d.text) return '';
+  const { table } = d as PlacedBox;
+  // Word wants a paragraph after a table, however small.
+  if (table) return tableXml(table, { left: d.x, right: d.x + d.w }, ctx, lists) + paraXml(null, { before: 0, after: 0, line: 1 }, ctx);
   let cursor = d.y;
   return d.text.map((p) => {
     const { line, before } = fitLine(p, cursor, d.y + d.h);
@@ -563,12 +598,14 @@ function stylesXml(d: Defaults): string {
     + `${heading(1)}${heading(2)}${heading(3)}</w:styles>`;
 }
 
-const SETTINGS = `${HEAD}<w:settings ${NS}><w:zoom w:percent="100"/><w:defaultTabStop w:val="720"/><w:characterSpacingControl w:val="doNotCompress"/><w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat></w:settings>`;
+const settingsXml = (fonts: boolean) => `${HEAD}<w:settings ${NS}><w:zoom w:percent="100"/>${fonts ? '<w:embedTrueTypeFonts/><w:saveSubsetFonts/>' : ''}<w:defaultTabStop w:val="720"/><w:characterSpacingControl w:val="doNotCompress"/><w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat></w:settings>`;
 
-function fontTableXml(documentXml: string, d: Defaults): string {
-  const names = new Set([esc(d.font), ...[...documentXml.matchAll(/w:ascii="([^"]+)"/g)].map(m => m[1])]);
+function fontTableXml(xml: string, d: Defaults, files: Array<{ font: string; slot: string; key: string; rel: string }>): string {
+  const names = new Set([esc(d.font), ...[...xml.matchAll(/w:ascii="([^"]+)"/g)].map(m => m[1])]);
+  const slots = ['Regular', 'Bold', 'Italic', 'BoldItalic'];
   return `${HEAD}<w:fonts ${NS}>${[...names].map(n => {
     const other = otherName(n);
-    return other ? `<w:font w:name="${n}"><w:altName w:val="${other}"/></w:font>` : `<w:font w:name="${n}"/>`;
+    const own = files.filter(f => esc(f.font) === n).sort((a, b) => slots.indexOf(a.slot) - slots.indexOf(b.slot));
+    return `<w:font w:name="${n}">${other ? `<w:altName w:val="${other}"/>` : ''}${own.map(f => `<w:embed${f.slot} r:id="${f.rel}" w:fontKey="${f.key}"/>`).join('')}</w:font>`;
   }).join('')}</w:fonts>`;
 }

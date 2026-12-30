@@ -263,8 +263,9 @@ function alignedTable(rows: Row[], edges: number[], model: PageModel): Table {
     const l = spread(col.map(r => r.x0));
     const r = spread(col.map(x => x.x1));
     const m = spread(col.map(x => (x.x0 + x.x1) / 2));
-    if (l <= 1.5 || l <= Math.min(r, m)) return 'left';
-    return r <= m + 0.5 ? 'right' : 'center';
+    if (l <= 1.5) return 'left';
+    // Neither edge lines up: each keeps its own indent.
+    return r <= 1.5 ? 'right' : m <= 1.5 ? 'center' : 'left';
   });
   const cells = grid.flatMap((r, i) => r.map((content, col): Cell => ({
     row: i, col, rowSpan: 1, colSpan: 1,

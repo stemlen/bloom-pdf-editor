@@ -194,7 +194,7 @@ function repair(font: FontData, ttf: TTFFont): Uint8Array {
 
 const cffTables = new WeakMap<TTFFont, Uint8Array>();
 
-function cffTable(font: FontData): Uint8Array | null {
+export function cffTable(font: FontData): Uint8Array | null {
   const ttf = font.ttfFont;
   const t = ttf?.tables.get('CFF ');
   if (!ttf || !t) return null;
@@ -306,7 +306,7 @@ function completeCff(font: FontData): Uint8Array | null {
 const scaled = (per1000: number, ttf: TTFFont) => Math.round((per1000 * ttf.unitsPerEm) / 1000);
 
 /** A cmap with one format 12 subtable, plus format 4 for the BMP. */
-function buildCmap(map: Map<number, number>): Uint8Array {
+export function buildCmap(map: Map<number, number>): Uint8Array {
   const codes = [...map.keys()].sort((a, b) => a - b);
   const groups: Array<[number, number, number]> = [];
   for (const c of codes) {

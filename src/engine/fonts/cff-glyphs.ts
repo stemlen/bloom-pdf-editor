@@ -65,7 +65,7 @@ export function readCffGlyphs(cff: Uint8Array): CffGlyphs | null {
 }
 
 /** Where the entries of the INDEX at `at` start and end. */
-function readIndex(v: DataView, at: number): { items: Array<[number, number]>; end: number } {
+export function readIndex(v: DataView, at: number): { items: Array<[number, number]>; end: number } {
   const count = v.getUint16(at);
   if (count === 0) return { items: [], end: at + 2 };
   const size = v.getUint8(at + 2);
@@ -179,7 +179,7 @@ function read(d: Uint8Array): CffGlyphs | null {
 }
 
 /** Operator → operands; two-byte operators are 1200 + the second byte. `where` receives the operands' bytes. */
-function readDict(d: Uint8Array, from: number, to: number, where?: Map<number, [number, number]>): Map<number, number[]> {
+export function readDict(d: Uint8Array, from: number, to: number, where?: Map<number, [number, number]>): Map<number, number[]> {
   const out = new Map<number, number[]>();
   let stack: number[] = [];
   let begin = from;
