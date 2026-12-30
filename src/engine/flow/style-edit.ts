@@ -35,7 +35,9 @@ import {
   type EncodedText,
   type RunPositionShift,
 } from '../editor/text-editor';
-import { ensureFallbackFont } from '../fonts/font-augmentation';
+import { colorOpsAt, restyleLine } from '../editor/line-rebuild';
+import { loadFallbackFonts } from '../fonts/embedded-fallback';
+import { addObject, ensureFallbackFont, pageFonts } from '../fonts/font-augmentation';
 import { updatePageContent } from '../editor/stream-compiler';
 import { parseContentStream, type CSInstruction } from '../content/operator-lexer';
 import { isolateInstructionsForAppend } from '../content/append-isolation';
@@ -611,24 +613,13 @@ function findSiblingFontKey(
   return best;
 }
 
-function ensureStandard14Font(
+export function ensureStandard14Font(
   page: PDFPageInfo,
   objects: Map<string, PDFObject>,
   baseFont: string,
 ): string | null {
   const resourceKey = baseFont.replace(/[^A-Za-z0-9]/g, '').slice(0, 16) || 'FStyled';
-  const resourcesObj = page.dict.get('Resources');
-  let resources = resourcesObj instanceof PDFRef ? resolveRef(resourcesObj, objects) : resourcesObj;
-  if (!(resources instanceof PDFDict)) {
-    resources = new PDFDict();
-    page.dict.set('Resources', resources);
-  }
-  let fontDict = resources.get('Font');
-  if (fontDict instanceof PDFRef) fontDict = resolveRef(fontDict, objects);
-  if (!(fontDict instanceof PDFDict)) {
-    fontDict = new PDFDict();
-    resources.set('Font', fontDict);
-  }
+  const fontDict = pageFonts(page, objects);
   if (fontDict.has(resourceKey)) return resourceKey;
 
   const allowed = /^(Helvetica|Times-Roman|Times|Courier)/i.test(baseFont);
@@ -638,7 +629,8 @@ function ensureStandard14Font(
   dict.set('Type', new PDFName('Font'));
   dict.set('Subtype', new PDFName('Type1'));
   dict.set('BaseFont', new PDFName(baseFont));
-  fontDict.set(resourceKey, dict);
+  dict.set('Encoding', new PDFName('WinAnsiEncoding'));
+  fontDict.set(resourceKey, addObject(objects, dict));
   return resourceKey;
 }
 
@@ -673,6 +665,27 @@ export function applyStyleToSelection(
 ): StyleEditResult {
   const start = Math.max(0, Math.min(selectionStart, line.text.length));
   const end = Math.max(start, Math.min(selectionEnd, line.text.length));
+
+  // Colour and weight are set letter by letter, which touches nothing else on the page.
+  if (end > start && (style.color || ((style.bold != null || style.italic != null) && !style.fontFamily))) {
+    const { color, bold, italic, ...rest } = style;
+    const faces = style.fontFamily ? {} : { bold, italic };
+    const left: TextStylePatch = style.fontFamily ? { ...rest, bold, italic } : rest;
+    const restyled = restyleLine(contentBytes, page, objects, line, start, end, { color, ...faces });
+    if (restyled) {
+      const more = Object.values(left).some(v => v != null);
+      const now = more ? reconstructLines(interpretPage(restyled, page, objects).textRuns)
+        .filter(l => Math.abs(l.baseline - line.baseline) < 1 && l.rightEdge > line.x && l.x < line.rightEdge)
+        .sort((a, b) => Math.abs(a.x - line.x) - Math.abs(b.x - line.x))[0] : undefined;
+      // An underline drawn later in this change gets the new colour too.
+      if (now) return applyStyleToSelection(restyled, page, objects, now, start, end, left, options);
+      return {
+        newContentBytes: restyled, needsFontAugmentation: false, missingCharCodes: [],
+        usedSyntheticItalic: false, addedUnderline: false, removedUnderline: false,
+      };
+    }
+  }
+
   // Collapsed ranges are a no-op here — callers must expand to a segment/line first.
   const hits = end > start ? mapSelectionToSegments(line, start, end) : [];
   if (hits.length === 0) {
@@ -779,6 +792,13 @@ export async function applyStyleToSelectionOnPage(
 ): Promise<StyleEditResult> {
   const page = doc.pages[pageIndex];
   const contentBytes = getPageContentBytes(page, doc.objects);
+  if (style.bold != null || style.italic != null) {
+    await Promise.all([...new Set(line.runs.map(r => r.fontName))].map(name => {
+      const font = loadFontForName(name, page, doc.objects);
+      const now = resolveRunStyleFlags(name, font);
+      return loadFallbackFonts(font, { bold: style.bold ?? now.bold, italic: style.italic ?? now.italic }, line.text);
+    }));
+  }
   let opts = options;
   if (style.align && !opts?.alignBounds) {
     const lines = reconstructLines(interpretPage(contentBytes, page, doc.objects).textRuns);
@@ -997,23 +1017,8 @@ function patchRunStyle(
   const clampEnd = Math.max(clampStart, Math.min(localEnd, run.text.length));
   const isPartial = clampStart > 0 || clampEnd < run.text.length;
 
-  // Color: patch or insert rg just after BT (whole-run; partial color uses split path)
-  if (style.color && !isPartial) {
-    const [r, g, b] = style.color;
-    let found = false;
-    for (let i = range.bt + 1; i < textIndex; i++) {
-      if (instructions[i].operator === 'rg' || instructions[i].operator === 'RG') {
-        instructions[i].operands = [new PDFNumber(r), new PDFNumber(g), new PDFNumber(b)];
-        found = true;
-        break;
-      }
-    }
-    if (!found) {
-      instructions.splice(range.bt + 1, 0, op('rg', [
-        new PDFNumber(r), new PDFNumber(g), new PDFNumber(b),
-      ]));
-    }
-  }
+  const firstShow = instructions[textIndex];
+  const lastShow = instructions[Math.max(textIndex, ...indices.filter(i => SHOWING_OPS.has(instructions[i]?.operator)))];
 
   // Font size / face: patch existing Tf / Tm only
   if (style.fontSize != null || style.bold != null || style.italic != null || style.fontFamily != null) {
@@ -1062,6 +1067,17 @@ function patchRunStyle(
       }
     } else {
       applyWholeRunFontPatch(instructions, run, textIndex, range, style, fontKey);
+    }
+  }
+
+  // Whole pieces only; what comes after keeps the colour it had.
+  if (style.color && !isPartial) {
+    const from = instructions.indexOf(firstShow);
+    const to = instructions.indexOf(lastShow);
+    if (from >= 0 && to >= from) {
+      const before = colorOpsAt(instructions, from);
+      instructions.splice(to + 1, 0, ...before);
+      instructions.splice(from, 0, op('rg', style.color.map(v => new PDFNumber(v))));
     }
   }
 

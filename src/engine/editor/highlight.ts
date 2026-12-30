@@ -83,7 +83,8 @@ export function addHighlightFromMultiLineSelection(
   );
 }
 
-function addMarkupAnnotation(
+/** Mark the given places on a page, four corners each. */
+export function addMarkupAnnotation(
   doc: PDFDocumentData,
   pageIndex: number,
   quadPoints: number[],
@@ -97,11 +98,13 @@ function addMarkupAnnotation(
   // that previously painted a full-width bar at the page bottom).
   const pageH = page.mediaBox.height || 792;
   const pageW = page.mediaBox.width || 612;
+  let tallest = 0;
+  for (let i = 0; i + 7 < quadPoints.length; i += 8) tallest = Math.max(tallest, quadPointsToRect(quadPoints.slice(i, i + 8)).height);
   if (
     !Number.isFinite(bounds.x) ||
     !Number.isFinite(bounds.y) ||
     bounds.width > pageW * 1.2 ||
-    bounds.height > pageH * 0.25 ||
+    tallest > pageH * 0.25 ||
     bounds.height < 0.5
   ) {
     throw new Error(

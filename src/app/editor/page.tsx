@@ -101,13 +101,13 @@ export interface SearchMatch {
 
 
 /**
- * Find & Replace writes the replacement with the matched text's font, or Helvetica when that
- * font lacks a letter. Neither has Devanagari, CJK and similar scripts, so those letters
- * would come out as "?" boxes. Returns the message to show instead, or null if all is fine.
+ * Find & Replace writes the replacement with the matched text's font, or a bundled one when
+ * that font lacks a letter. None has CJK and similar scripts, so those letters would come out
+ * as "?" boxes. Returns the message to show instead, or null if all is fine.
  */
 function missingGlyphsMessage(replacement: string, missingCharCodes: number[]): string | null {
   if (missingCharCodes.length === 0) return null;
-  return `Can't replace with "${replacement}": this PDF's fonts can't show some of its letters, so they would appear as "?". Nothing was changed.`;
+  return `Can't replace with "${replacement}": none of the fonts here can show some of its letters, so they would appear as "?". Nothing was changed.`;
 }
 
 /**
@@ -2372,6 +2372,10 @@ export default function EditorPage() {
           const samePatch = prev && JSON.stringify(prev.patch) === JSON.stringify(item.patch);
           if (samePatch && prev.end >= item.start) {
             prev.end = Math.max(prev.end, item.end);
+          } else if (prev && prev.start === item.start && prev.end === item.end) {
+            // Bold and a colour on the same words go in together: bold alone could
+            // move the last word to the next line, out of the colour's reach.
+            prev.patch = { ...prev.patch, ...item.patch };
           } else {
             queued.push({ ...item, patch: { ...item.patch } });
           }
@@ -2992,6 +2996,7 @@ export default function EditorPage() {
       const occurrence = searchResults
         .slice(0, activeMatchIndex)
         .filter((m) => m.pageIndex === currentMatch.pageIndex).length;
+      await engine.loadReplaceFonts(bytes, page, doc.objects, findText.trim(), replaceText, caseSensitive);
       const result = engine.findAndReplace(bytes, page, doc.objects, findText.trim(), replaceText, caseSensitive, occurrence);
       const unshowable = missingGlyphsMessage(replaceText, result.missingCharCodes);
       if (unshowable) {
@@ -3025,6 +3030,7 @@ export default function EditorPage() {
         await makeUpright(doc, p);
         const page = doc.pages[p];
         const bytes = engine.getPageContentBytes(page, doc.objects);
+        await engine.loadReplaceFonts(bytes, page, doc.objects, findText.trim(), replaceText, caseSensitive);
         const result = engine.findAndReplace(bytes, page, doc.objects, findText.trim(), replaceText, caseSensitive);
         missing.push(...result.missingCharCodes);
         if (result.newContentBytes && result.newContentBytes !== bytes) {
@@ -4517,6 +4523,29 @@ export default function EditorPage() {
       // Drag produced a freehand stroke — suppress the trailing click annotation
       if (activeTool === 'highlight') {
         skipNextHighlightClickRef.current = true;
+        // Over text, the highlighter marks the words like selecting them would.
+        const engine = engineRef.current;
+        const page = doc?.pages[currentPage];
+        if (engine && doc && page && renderResult) {
+          const stroke = currentDrawPath.current.map(pt => {
+            const { pdfX, pdfY } = canvasToPdf(pt.x, pt.y, scale, renderResult.pageWidth, renderResult.pageHeight, page.mediaBox.x, page.mediaBox.y, page.rotate);
+            return { x: pdfX, y: pdfY };
+          });
+          const quads = engine.strokeToTextQuads(stroke, renderResult.textLines);
+          if (quads) {
+            try {
+              engine.addMarkupAnnotation(doc, currentPage, quads, hexToRGB(highlightColor), 'Highlight');
+              pushEditorHistory('highlight');
+              setIsDirty(true);
+              setRenderKey(k => k + 1);
+              currentDrawPath.current = [];
+              drawDraggedRef.current = false;
+              return;
+            } catch (err) {
+              console.warn('[Editor] Highlight on the words failed, keeping the stroke:', err);
+            }
+          }
+        }
       }
       const newPath: DrawnPath = {
         id: Math.random().toString(36).substr(2, 9),

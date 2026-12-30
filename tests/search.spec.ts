@@ -44,7 +44,7 @@ test("find text across pages, replace one match, then replace all", async ({ pag
   expect(errors).toEqual([]);
 });
 
-test("finds words drawn as several text runs (Hindi and Latin) and won't write letters the fonts lack", async ({ page }) => {
+test("finds words drawn as several text runs (Hindi and Latin) and borrows letters the fonts lack", async ({ page }) => {
   const errors = trackErrors(page);
   // "M"+"eeting" and "नोट"+"्स" are separate text runs in this file.
   await openInEditor(page, fx("hindi-mixed-en.pdf"));
@@ -66,17 +66,25 @@ test("finds words drawn as several text runs (Hindi and Latin) and won't write l
   await page.getByRole("button", { name: "Replace All" }).click();
   await expect(count).toHaveText("No matches");
 
-  // ...letters they lack are refused with a message, not written as "?".
+  // ...letters they lack come from a bundled font...
   await find.fill("भारत");
   await expect(count).toHaveText("1/5");
   await replace.fill("हिंदुस्तान");
   await page.getByRole("button", { name: "Replace All" }).click();
-  await expect(page.getByText(/Can't replace with "हिंदुस्तान"/)).toBeVisible();
+  await expect(count).toHaveText("No matches");
+  await find.fill("हिंदुस्तान");
+  await expect(count).toHaveText("1/5");
+
+  // ...and letters no font here has are refused with a message, not written as "?".
+  await replace.fill("日本");
+  await page.getByRole("button", { name: "Replace All" }).click();
+  await expect(page.getByText(/Can't replace with "日本"/)).toBeVisible();
   await expect(count).toHaveText("1/5");
 
   const { bytes } = await downloadPdf(page);
   const { text: txt } = await openWithPdfJs(bytes);
-  expect(txt).toMatch(/Session\s*Notes/);
+  // The "S" and the rest can come from different fonts of the file, which this reader sets apart.
+  expect(txt.replace(/\s/g, "")).toContain("SessionNotes");
   expect(txt).not.toContain("बजट");
   expect(txt).not.toContain("?");
   expect(errors).toEqual([]);

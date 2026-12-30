@@ -3,8 +3,8 @@
  */
 
 import type { TextLine } from './types';
-import { lineXFromCaretIndex } from './hit-test';
-import { visualFontSize } from './metrics';
+import { caretIndexFromLineX, findNearestTextLine, lineXFromCaretIndex } from './hit-test';
+import { runSlant, visualFontSize } from './metrics';
 
 /**
  * Tight vertical span for a line highlight/link, derived from glyph matrices
@@ -145,6 +145,63 @@ export function multiLineSelectionToQuadPoints(
     quads.push(...lineSelectionToQuadPoints(line, from, to));
   }
   return quads;
+}
+
+/** The whole words of `line` between two places across the page. */
+function wordsBetween(line: TextLine, left: number, right: number): [number, number] {
+  let a = caretIndexFromLineX(left, line);
+  let b = caretIndexFromLineX(right, line);
+  const space = (i: number) => /\s/.test(line.text[i] ?? ' ');
+  while (a < b && space(a)) a++;
+  while (b > a && space(b - 1)) b--;
+  if (a === b) return [a, b];
+  while (a > 0 && !space(a - 1)) a--;
+  while (b < line.text.length && !space(b)) b++;
+  return [a, b];
+}
+
+/**
+ * Quads for a highlighter stroke drawn over text, snapped to whole words the way
+ * selecting text would be. Null when the stroke isn't on text (a picture, a
+ * margin, slanted text): it then stays the shape that was drawn.
+ */
+export function strokeToTextQuads(stroke: Array<{ x: number; y: number }>, lines: TextLine[]): number[] | null {
+  if (stroke.length < 2) return null;
+  const level = lines.filter(l => l.text.trim() && l.runs.every(r => !runSlant(r)));
+  const near = (p: { x: number; y: number }) => findNearestTextLine(p.x, p.y, level, 8);
+  let from = stroke[0];
+  let to = stroke[stroke.length - 1];
+  let first = near(from);
+  let last = near(to);
+  if (!first || !last) return null;
+
+  if (first === last) {
+    // Back and forth over the same words counts once.
+    const xs = stroke.map(p => p.x);
+    const [a, b] = wordsBetween(first, Math.min(...xs), Math.max(...xs));
+    const quads = lineSelectionToQuadPoints(first, a, b);
+    return quads.length ? quads : null;
+  }
+
+  if (first.baseline < last.baseline || (first.baseline === last.baseline && from.x > to.x)) {
+    [first, last, from, to] = [last, first, to, from];
+  }
+  const top = first;
+  const bottom = last;
+  const [left, right] = [Math.min(top.x, bottom.x), Math.max(top.rightEdge, bottom.rightEdge)];
+  const quads: number[] = [];
+  const add = (l: TextLine, x0: number, x1: number) => {
+    const [a, b] = wordsBetween(l, x0, x1);
+    quads.push(...lineSelectionToQuadPoints(l, a, b));
+  };
+  add(top, from.x, Infinity);
+  for (const l of level) {
+    // Lines of the same column only, not the one beside it.
+    if (l !== top && l !== bottom && l.baseline < top.baseline && l.baseline > bottom.baseline
+      && l.x + l.width / 2 > left && l.x + l.width / 2 < right) add(l, -Infinity, Infinity);
+  }
+  add(bottom, -Infinity, to.x);
+  return quads.length ? quads : null;
 }
 
 export { caretIndexFromLineX } from './hit-test';

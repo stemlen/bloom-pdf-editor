@@ -6,6 +6,8 @@ import type { PDFDocumentData, PDFObject } from '../types';
 import { serializeDocument } from './serializer';
 import { saveIncremental } from './incremental-writer';
 import { garbageCollect, rootsFromTrailer, deduplicateStreams, applyRefMap } from '../optimize';
+import { trimFallbackFonts } from '../optimize/trim-fallback-fonts';
+import { separateFonts } from '../optimize/separate-fonts';
 import { withoutDeletedPages } from './page-operations';
 import { needsWriteEncryption } from '../security/encryption/write-encryption';
 
@@ -40,6 +42,12 @@ export async function saveQuick(
  */
 export async function saveOptimized(doc: PDFDocumentData): Promise<Uint8Array> {
   doc = withoutDeletedPages(doc);
+  try {
+    doc = await trimFallbackFonts(doc);
+  } catch (err) {
+    console.warn('[Save] Kept the bundled fonts whole:', err);
+  }
+  doc = { ...doc, objects: separateFonts(doc.objects) };
   let objectsToSerialize = doc.objects;
   try {
     const extraRoots: import('../types').PDFRef[] = [];

@@ -3,7 +3,7 @@ import * as hb from 'harfbuzzjs';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { interpretPage, type TextRun } from '../content/interpreter';
 import { parseContentStream } from '../content/operator-lexer';
-import { inlineTextForms } from '../editor/inline-forms';
+import { inlineDocumentForms, inlineTextForms } from '../editor/inline-forms';
 import { diffKeep, rebuildLineEdit } from '../editor/line-rebuild';
 import { buildDocumentFlow } from '../flow';
 import { registerFallbackFace } from '../fonts/embedded-fallback';
@@ -165,5 +165,26 @@ describe('inlineTextForms', () => {
     const run = interpretPage(bytes, page, objects).textRuns.find(r => r.text === 'Letterhead')!;
     expect([run.x, run.y]).toEqual([65, 725]);
     expect(run.fontName).not.toBe('F1');
+  });
+
+  it('takes forms nothing draws any more off the list, and only those', async () => {
+    const { page, objects } = makePage('/Fm0 Do /Pic Do\n');
+    const form = (text: string) => { const c = enc(text); return new PDFStream(new PDFDict([['Subtype', new PDFName('Form')], ['BBox', nums(0, 0, 612, 792)], ['Resources', new PDFDict([['Font', page.resources.get('Font')!]])]]), c, c); };
+    objects.set('9_0', form(at(50, 700, 'Chart label')));
+    objects.set('10_0', form('0 0 10 10 re f'));
+    const list = new PDFDict([['Fm0', new PDFRef(9, 0)], ['Pic', new PDFRef(10, 0)]]);
+    page.resources.set('XObject', list);
+    await inlineDocumentForms({ pages: [page], objects });
+    expect([...list.entries()].map(([k]) => k)).toEqual(['Pic']);
+
+    // Another form still draws it, so it stays.
+    const other = makePage('/Fm0 Do\n');
+    other.objects.set('9_0', form(at(50, 700, 'Chart label')));
+    const shared = new PDFDict([['Fm0', new PDFRef(9, 0)]]);
+    other.page.resources.set('XObject', shared);
+    const user = enc('/Fm0 Do');
+    other.objects.set('11_0', new PDFStream(new PDFDict([['Subtype', new PDFName('Form')], ['Resources', new PDFDict([['XObject', shared]])]]), user, user));
+    await inlineDocumentForms({ pages: [other.page], objects: other.objects });
+    expect(shared.has('Fm0')).toBe(true);
   });
 });

@@ -60,7 +60,7 @@ export interface FontSubsetResult {
  * XObjects and annotation appearance streams: a glyph drawn anywhere must
  * survive, or it disappears from the optimized file.
  */
-function collectUsedGlyphs(
+export function collectUsedGlyphs(
   doc: PDFDocumentData,
 ): Map<string, { glyphIds: Set<number>; font: TTFFont; streamKey: string; stream: PDFStream }> {
   const result = new Map<string, {
@@ -444,7 +444,7 @@ function getGlyphOffsets(ttf: TTFFont, glyphId: number): [number, number] {
 /**
  * Rebuild a TrueType font binary, zeroing out unused glyph outlines.
  */
-function buildSubsetFont(ttf: TTFFont, usedGlyphIds: Set<number>): Uint8Array {
+export function buildSubsetFont(ttf: TTFFont, usedGlyphIds: Set<number>, only?: readonly string[]): Uint8Array {
   const data = ttf.rawData;
   const glyfTable = ttf.tables.get('glyf');
   const locaTable = ttf.tables.get('loca');
@@ -546,7 +546,7 @@ function buildSubsetFont(ttf: TTFFont, usedGlyphIds: Set<number>): Uint8Array {
     tables.push({ tag, data: data.slice(table.offset, table.offset + table.length) });
   }
 
-  return assembleSfnt(data, tables);
+  return assembleSfnt(data, only ? tables.filter(t => only.includes(t.tag)) : tables);
 }
 
 /**

@@ -31,11 +31,11 @@ import {
   type PDFPageInfo,
 } from '../types';
 import { resolveRef } from '../parser/parser';
-import { loadFont, loadPageFonts, type FontData, charCodeToUnicode } from '../fonts/font-parser';
+import { loadFont, loadPageFonts, type FontData, charCodeToUnicode, glyphNameToUnicode } from '../fonts/font-parser';
+import { drawsCode } from '../fonts/font-repair';
 import { ensureFallbackFont } from '../fonts/font-augmentation';
 import { resolveRunStyleFlags, computeBaseline } from '../flow/metrics';
 import { serializeToString } from './stream-compiler';
-import { findTextMatches, replaceInChainRuns, type TextChain, type TextMatch } from './text-search';
 import {
   buildClusterInventory,
   encodeTextFromClusters,
@@ -986,7 +986,7 @@ export function encodeTextForFont(text: string, fontData: FontData | null): Enco
     for (let i = 0; i < text.length; i++) {
       const char = text[i];
       const code = reverseMap.get(char);
-      if (code !== undefined && code !== 0) {
+      if (code !== undefined && code !== 0 && drawsCode(fontData, code, char)) {
         hex += code.toString(16).padStart(4, '0');
       } else {
         // Character not in subset — do NOT write CID 0 (.notdef / invisible)
@@ -1008,7 +1008,7 @@ export function encodeTextForFont(text: string, fontData: FontData | null): Enco
     for (let i = 0; i < text.length; i++) {
       const char = text[i];
       const code = reverseMap.get(char);
-      if (code !== undefined && code !== 0) {
+      if (code !== undefined && code !== 0 && drawsCode(fontData, code, char)) {
         result += String.fromCharCode(code & 0xff);
       } else {
         const cp = char.codePointAt(0)!;
@@ -1017,7 +1017,8 @@ export function encodeTextForFont(text: string, fontData: FontData | null): Enco
         if (fontData.toUnicode.size > 0) {
           missing.push(cp);
           result += '?';
-        } else if (cp < 256) {
+        } else if (code === undefined && cp < 256 && fontData.encoding === 'WinAnsiEncoding' && !fontData.differences.has(cp) && drawsCode(fontData, cp, char)) {
+          // Other encodings have something else, or nothing, at these places.
           result += char;
         } else {
           missing.push(cp);
@@ -1211,7 +1212,10 @@ function buildReverseUnicodeMap(fontData: FontData): Map<string, number> {
     // Simple: if the glyph name is a single character, map it
     if (glyphName.length === 1) {
       reverse.set(glyphName, code);
+      continue;
     }
+    const text = glyphNameToUnicode(glyphName);
+    if (text && !fontData.isComposite && !reverse.has(text)) reverse.set(text, code);
   }
 
   // For simple fonts, add standard ASCII mapping — but NOT for Type3.
@@ -1221,7 +1225,7 @@ function buildReverseUnicodeMap(fontData: FontData): Map<string, number> {
   if (!fontData.isComposite && !isType3) {
     for (let i = 0x20; i <= 0x7e; i++) {
       const char = String.fromCharCode(i);
-      if (!reverse.has(char)) {
+      if (!reverse.has(char) && !fontData.differences.has(i)) {
         reverse.set(char, i);
       }
     }
@@ -1631,41 +1635,4 @@ export function findTextInPage(
   }
 
   return results;
-}
-
-/**
- * Find and replace text in a page's content stream.
- *
- * @param occurrence When set, replace only that match (0-based, in the order
- *   `findTextMatches` lists the page's matches); otherwise replace every match.
- */
-export function findAndReplace(
-  contentBytes: Uint8Array,
-  page: PDFPageInfo,
-  objects: Map<string, PDFObject>,
-  searchText: string,
-  replaceText: string,
-  caseSensitive: boolean = false,
-  occurrence?: number,
-): EditResult {
-  const unchanged: EditResult = { newContentBytes: contentBytes, needsFontAugmentation: false, missingCharCodes: [] };
-  const runs = interpretPage(contentBytes, page, objects).textRuns;
-  let matches = findTextMatches(runs, searchText, caseSensitive);
-  if (occurrence !== undefined) {
-    const one = matches[occurrence];
-    if (!one) return unchanged;
-    matches = [one];
-  }
-
-  // A match may span several runs (see text-search.ts); edit every run it touches.
-  const byChain = new Map<TextChain, TextMatch[]>();
-  for (const m of matches) byChain.set(m.chain, [...(byChain.get(m.chain) ?? []), m]);
-  const edits: TextEdit[] = [];
-  for (const [chain, chainMatches] of byChain) {
-    for (const { run, newText } of replaceInChainRuns(chain, chainMatches, replaceText)) {
-      edits.push({ targetRun: run, newText });
-    }
-  }
-  if (edits.length === 0) return unchanged;
-  return applyTextEdits(contentBytes, page, objects, edits);
 }

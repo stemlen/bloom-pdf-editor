@@ -382,7 +382,7 @@ function buildHighlightAppearance(annot: HighlightAnnotation): PDFStream {
       break;
   }
 
-  return buildAppearanceStream(lines.join('\n'), rect, opacity);
+  return buildAppearanceStream(lines.join('\n'), rect, opacity, annot.type === 'Highlight');
 }
 
 function buildFreeTextAppearance(annot: FreeTextAnnotation): PDFStream {
@@ -452,7 +452,7 @@ function buildInkAppearance(annot: InkAnnotation): PDFStream {
     lines.push('S');
   }
 
-  return buildAppearanceStream(lines.join('\n'), rect, annot.opacity);
+  return buildAppearanceStream(lines.join('\n'), rect, annot.opacity, annot.opacity < 1);
 }
 
 function arrowHeadPath(
@@ -597,11 +597,13 @@ function buildStampAppearance(annot: StampAnnotation): PDFStream {
 function buildAppearanceStream(
   content: string,
   rect: PDFRectangle,
-  _opacity: number,
+  opacity: number,
+  /** Highlighter ink: darkens what is under it, never covers it. */
+  marker = false,
 ): PDFStream {
-  // Opacity is stored on the annotation dict as /CA and applied by the
-  // renderer (and by Acrobat). Baking it into the appearance stream as well
-  // would double-dim translucent highlights.
+  // Readers draw the appearance as it is and pay no heed to the annotation's
+  // /CA, so the see-through ink has to be part of it (and words stay readable).
+  if (opacity < 1) content = `/GS0 gs\n${content}`;
   const bytes = new Uint8Array(content.length);
   for (let i = 0; i < content.length; i++) {
     bytes[i] = content.charCodeAt(i) & 0xff;
@@ -619,6 +621,12 @@ function buildAppearanceStream(
   // Do NOT set an identity Matrix — viewers (and our renderer) map BBox → Rect.
   // An identity Matrix previously caused highlights to render at the page origin.
   dict.set('Length', new PDFNumber(bytes.length));
+  if (opacity < 1) {
+    dict.set('Resources', new PDFDict([['ExtGState', new PDFDict([['GS0', new PDFDict([
+      ['Type', new PDFName('ExtGState')], ['CA', new PDFNumber(opacity)], ['ca', new PDFNumber(opacity)],
+      ...(marker ? [['BM', new PDFName('Multiply')] as [string, PDFObject]] : []),
+    ])]])]]));
+  }
 
   return new PDFStream(dict, bytes, bytes);
 }

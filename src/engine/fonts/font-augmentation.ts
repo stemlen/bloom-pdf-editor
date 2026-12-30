@@ -46,30 +46,42 @@ export function ensureFallbackFont(
     baseFont = 'Helvetica-Oblique';
   }
 
-  const resourcesObj = page.dict.get('Resources');
-  let resources = resourcesObj instanceof PDFRef ? resolveRef(resourcesObj, objects) : resourcesObj;
-  if (!(resources instanceof PDFDict)) {
-    resources = new PDFDict();
-    page.dict.set('Resources', resources);
-  }
-
-  let fontDict = resources.get('Font');
-  if (fontDict instanceof PDFRef) fontDict = resolveRef(fontDict, objects);
-  if (!(fontDict instanceof PDFDict)) {
-    fontDict = new PDFDict();
-    resources.set('Font', fontDict);
-  }
-
+  const fontDict = pageFonts(page, objects);
   if (!fontDict.has(resourceName)) {
     const helvetica = new PDFDict();
     helvetica.set('Type', new PDFName('Font'));
     helvetica.set('Subtype', new PDFName('Type1'));
     helvetica.set('BaseFont', new PDFName(baseFont));
     helvetica.set('Encoding', new PDFName('WinAnsiEncoding'));
-    fontDict.set(resourceName, helvetica);
+    fontDict.set(resourceName, addObject(objects, helvetica));
   }
 
   return resourceName;
+}
+
+/** The page's font list; a page that shares its parent's resources keeps them. */
+export function pageFonts(page: PDFPageInfo, objects: Map<string, PDFObject>): PDFDict {
+  const own = page.dict.get('Resources');
+  let resources = own instanceof PDFRef ? resolveRef(own, objects) : own;
+  if (!(resources instanceof PDFDict)) {
+    resources = page.resources instanceof PDFDict ? page.resources : new PDFDict();
+    page.dict.set('Resources', resources);
+  }
+  let fonts = (resources as PDFDict).get('Font');
+  if (fonts instanceof PDFRef) fonts = resolveRef(fonts, objects);
+  if (fonts instanceof PDFDict) return fonts;
+  const created = new PDFDict();
+  (resources as PDFDict).set('Font', created);
+  return created;
+}
+
+/** Fonts are objects of their own: some readers complain about ones written in place. */
+export function addObject(objects: Map<string, PDFObject>, obj: PDFObject): PDFRef {
+  let last = 0;
+  for (const key of objects.keys()) last = Math.max(last, parseInt(key, 10) || 0);
+  const ref = new PDFRef(last + 1, 0);
+  objects.set(ref.toKey(), obj);
+  return ref;
 }
 
 /**

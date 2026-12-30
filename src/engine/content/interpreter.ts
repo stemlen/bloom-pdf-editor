@@ -37,6 +37,7 @@ import {
   ZAPF_DINGBATS_GLYPH_TO_UNICODE,
 } from '../fonts/dingbat-encodings';
 import { parseTTF, isTrueTypeFontData } from '../fonts/truetype-parser';
+import { glyphNameToUnicode as knownGlyphName } from '../fonts/font-parser';
 import { isCFFData, wrapCFFInOTF } from '../fonts/cff-wrapper';
 import {
   normalizeIndicText,
@@ -475,12 +476,8 @@ function glyphNameToUnicode(name: string): string {
   // Direct lookup
   if (GLYPH_NAME_TO_UNICODE[name]) return GLYPH_NAME_TO_UNICODE[name];
   if (ZAPF_DINGBATS_GLYPH_TO_UNICODE[name]) return ZAPF_DINGBATS_GLYPH_TO_UNICODE[name];
-  // Try uniXXXX format (e.g., uni2022 → U+2022)
-  if (name.startsWith('uni') && name.length === 7) {
-    const code = parseInt(name.substring(3), 16);
-    if (!isNaN(code) && code > 0) return String.fromCodePoint(code);
-  }
-  return '';
+  // Greek, maths and uniXXXX names
+  return knownGlyphName(name) ?? '';
 }
 
 /** Symbols that broken ToUnicode cmaps often emit instead of quotes/punctuation. */
@@ -1183,8 +1180,10 @@ function mergeAdjacentTextRuns(displayList: DisplayItem[], rawTextRuns: TextRun[
     // Merge B into A — must keep BOTH runs' content-stream indices so edits
     // clear every Tj/TJ fragment. Dropping B's indices leaves ghost text
     // (e.g. "SHASHANK …RATHOUR" + leftover " KUMAR RATHOUR").
-    const mergedGlyphs = [...runA.glyphs, ...runB.glyphs];
-    const mergedText = runA.text + runB.text;
+    // Words drawn one by one keep the gap between them as a space.
+    const gap = isWordGap(runA, runB, gapX) ? [virtualSpaceAfter(lastGlyphA, gapX)] : [];
+    const mergedGlyphs = [...runA.glyphs, ...gap, ...runB.glyphs];
+    const mergedText = runA.text + (gap.length > 0 ? ' ' : '') + runB.text;
     const minX = Math.min(runA.x, runB.x);
     const minY = Math.min(runA.y, runB.y);
     const maxX = Math.max(runA.x + runA.width, runB.x + runB.width);
@@ -1219,6 +1218,16 @@ function mergeAdjacentTextRuns(displayList: DisplayItem[], rawTextRuns: TextRun[
 
     // Don't advance i — check if the merged run can merge with the next one too
   }
+}
+
+/** Whether the gap between two pieces of text parts words, rather than evenly spread letters. */
+function isWordGap(a: TextRun, b: TextRun, gap: number): boolean {
+  const last = a.glyphs[a.glyphs.length - 1];
+  const em = Math.hypot(last.tRm.a, last.tRm.b) || a.fontSize || 12;
+  if (gap <= em * VIRTUAL_SPACE_EM || !needsVirtualSpace(last, b.glyphs[0])) return false;
+  if (a.glyphs.length === 1 && b.glyphs.length === 1) return false;
+  return !a.glyphs.some((g, i) => i > 0 && !g.virtual && !a.glyphs[i - 1].virtual && !/^\s*$/.test(g.unicode + a.glyphs[i - 1].unicode)
+    && g.tRm.e - (a.glyphs[i - 1].tRm.e + a.glyphs[i - 1].width) > em * 0.1);
 }
 
 // ─── Clip path helpers ──────────────────────────────────────────────────────
